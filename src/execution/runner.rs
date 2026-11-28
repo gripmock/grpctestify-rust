@@ -4673,6 +4673,7 @@ mod tests {
         assert!(message.contains("requires a positive timeout"), "{message}");
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn an_http_contract_rejects_a_response_body_that_violates_its_schema() {
         let directory = tempfile::tempdir().unwrap();
@@ -4717,6 +4718,7 @@ mod tests {
         assert!(message.contains("/id"), "{message}");
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn a_remote_contract_reference_is_rejected_before_the_http_call() {
         let directory = tempfile::tempdir().unwrap();

@@ -788,6 +788,7 @@ fn source_for_installed_official(
 mod tests {
     use super::*;
 
+    #[cfg(not(miri))]
     fn test_catalog_plugin(commit: &str, path: &str, sha256: String) -> marketplace::CatalogPlugin {
         marketplace::CatalogPlugin {
             name: "example".to_string(),
@@ -803,6 +804,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn invalid_catalog_refresh_keeps_the_last_valid_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -825,6 +827,7 @@ mod tests {
         assert!(matching_catalog_plugins(&catalog, "missing").is_empty());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn official_release_requires_the_catalogued_commit() {
         let dir = tempfile::tempdir().unwrap();
@@ -845,6 +848,7 @@ mod tests {
         assert!(err.to_string().contains("commit mismatch"));
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn official_release_requires_exact_files_and_hashes() {
         let dir = tempfile::tempdir().unwrap();
@@ -930,6 +934,7 @@ mod tests {
         assert_eq!(failures[0].0, "first");
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn failed_upgrade_commit_does_not_change_the_in_memory_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -967,6 +972,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn failed_staged_replacement_preserves_plugin_and_lockfile() {
         let dir = tempfile::tempdir().unwrap();
@@ -995,6 +1001,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn staged_replacement_commits_plugin_and_lockfile_together() {
         let dir = tempfile::tempdir().unwrap();

@@ -884,6 +884,7 @@ fn has_credential_markers(set: &prost_types::FileDescriptorSet) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(miri))]
     use clap::Parser;
     use std::collections::HashMap;
 
@@ -956,6 +957,7 @@ mod tests {
         assert_eq!(required.into_iter().collect::<Vec<_>>(), ["API_TOKEN"]);
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn failure_bundle_keeps_typed_rows_and_hashes_descriptor_artifacts() {
@@ -1071,6 +1073,7 @@ mod tests {
         assert_eq!(saved_rows[0]["count"], "[REDACTED]");
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn external_dataset_bundle_keeps_source_name_and_one_typed_row() {

@@ -998,6 +998,7 @@ mod tests {
         })
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn watcher_fallback_invalidates_once_per_snapshot_change() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1019,6 +1020,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn watcher_fallback_does_not_invalidate_unchanged_snapshot() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1031,6 +1033,7 @@ mod tests {
         assert_eq!(response.0.collections_mtime, 0);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn watcher_fallback_handles_partial_registration_failure() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1056,6 +1059,7 @@ mod tests {
         assert!(!watcher_state.available.load(Ordering::Acquire));
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn watcher_fallback_stops_after_watcher_recovers() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1090,6 +1094,7 @@ mod tests {
         assert_eq!(response.0.collections_mtime, 0);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn watcher_fallback_reconciles_snapshot_before_enabling_watcher() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1114,6 +1119,7 @@ mod tests {
         assert_eq!(mtime.load(Ordering::Relaxed), 1);
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn watcher_fallback_deduplicates_events_from_partial_registration() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1139,6 +1145,7 @@ mod tests {
         assert_eq!(info_handler(State(state)).await.0.collections_mtime, 1);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn watcher_fallback_snapshot_ignores_unrelated_files() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1164,6 +1171,7 @@ mod tests {
         assert!(missing.is_empty());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn watcher_fallback_snapshot_detects_create_modify_delete() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1186,6 +1194,7 @@ mod tests {
         assert_ne!(modified, deleted);
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn watcher_fallback_snapshot_uses_initial_baseline_and_invalidates_changes_once() {
         let dir = tempfile::tempdir().expect("tempdir");

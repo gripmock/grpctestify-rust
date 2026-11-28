@@ -2277,6 +2277,7 @@ mod tests {
     use crate::parser::ast::{
         GctfAttribute, GctfDocument, Section, SectionContent, SectionSpan, SectionType,
     };
+    #[cfg(not(miri))]
     use clap::Parser;
     use std::sync::{Arc, Mutex};
 
@@ -2355,6 +2356,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn request_environment_layers_private_and_file_values_over_public_values() {
         let dir = tempfile::tempdir().unwrap();
@@ -2431,6 +2433,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn a_closed_lifecycle_receiver_does_not_change_run_results() {
         let dir = tempfile::tempdir().unwrap();
@@ -2453,6 +2456,7 @@ mod tests {
         assert!(results.all_passed());
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn request_files_emit_lifecycle_events_per_request() {
         let dir = tempfile::tempdir().unwrap();
@@ -2554,6 +2558,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn cancelling_a_request_run_does_not_start_later_requests() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2620,6 +2625,7 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn pre_hook_failure_skips_request() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2672,6 +2678,7 @@ mod tests {
         assert!(!server.await.unwrap());
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn pre_hook_variables_resolve_in_current_and_later_requests() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2742,6 +2749,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn request_local_variables_do_not_leak_to_later_requests() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2808,6 +2816,7 @@ mod tests {
         assert_eq!(server.await.unwrap(), "GET /local HTTP/1.1");
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn http_response_hook_exposes_response_and_updates_later_request() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2874,6 +2883,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn response_tests_are_recorded_on_their_request_and_fail_the_cli_result() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2945,6 +2955,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn response_hook_failure_does_not_stop_later_requests() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3017,6 +3028,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn dry_run_runs_pre_hook_but_skips_response_hook() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3053,6 +3065,7 @@ mod tests {
         assert!(listener.accept().is_err());
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn request_files_run_each_request_in_source_order() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3107,6 +3120,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn graphql_requests_use_http_and_report_response_assertions() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3198,6 +3212,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn websocket_requests_preserve_message_order_and_run_response_tests() {
         use futures::{SinkExt, StreamExt};
@@ -3250,6 +3265,7 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn websocket_wait_for_server_obeys_the_request_deadline() {
         use futures::StreamExt;
@@ -3308,6 +3324,7 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn cancelling_a_websocket_request_closes_its_connection() {
         use futures::StreamExt;
@@ -3376,6 +3393,7 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn websocket_response_assertion_failure_fails_the_request() {
         use futures::{SinkExt, StreamExt};
@@ -3423,6 +3441,7 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn request_file_runner_loads_pre_request_and_response_scripts() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3499,6 +3518,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn failing_pre_request_script_marks_request_failed_without_sending_it() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3552,6 +3572,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn handler_script_paths_cannot_escape_the_request_file_directory() {
         let directory = tempfile::tempdir().unwrap();
@@ -3586,6 +3607,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn request_file_runner_applies_redirect_directives_and_writes_response_bytes() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3663,6 +3685,7 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn request_file_runner_keeps_cookies_run_local_and_honors_no_cookie_jar() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3721,6 +3744,7 @@ mod tests {
         assert!(!requests[2].contains("cookie:"));
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn malformed_request_file_fails_without_running_requests() {
         let dir = tempfile::tempdir().unwrap();
@@ -3751,6 +3775,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn request_file_dry_run_does_not_send_requests() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3779,6 +3804,7 @@ mod tests {
         assert!(listener.accept().is_err());
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn request_files_are_discovered_when_running_a_directory() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3825,6 +3851,7 @@ mod tests {
         assert_eq!(server.await.unwrap(), "GET /health HTTP/1.1");
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn request_file_continues_after_a_transport_failure() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3963,6 +3990,7 @@ mod tests {
         assert!(error.to_string().contains("invalid GraphQL variables JSON"));
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn request_file_binary_body_accepts_non_utf8_bytes() {
         let directory = tempfile::tempdir().unwrap();
@@ -4076,6 +4104,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn multipart_file_parts_keep_the_declared_boundary_and_exact_bytes() {
         use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
@@ -4181,6 +4210,7 @@ mod tests {
         assert_eq!(options.timeout, Duration::from_secs(30));
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn response_file_write_preserves_bytes_and_uses_unique_suffixes() {
         let directory = tempfile::tempdir().unwrap();

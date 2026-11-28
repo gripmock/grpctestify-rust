@@ -1752,6 +1752,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn web_transports_load_local_proto_files_through_the_shared_descriptor_path() {
         let dir = tempfile::tempdir().expect("tempdir");

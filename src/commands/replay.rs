@@ -395,6 +395,7 @@ fn shell_quote(value: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn rejects_manifest_paths_that_escape_bundle() {
@@ -416,6 +417,7 @@ mod tests {
         assert!(!sanitized.contains("replay-secret"));
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn incomplete_bundle_is_rejected_before_replay() {
@@ -446,6 +448,7 @@ mod tests {
         assert!(error.to_string().contains("bundle is incomplete"));
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn validates_the_single_selected_inline_dataset_row() {
@@ -467,6 +470,7 @@ mod tests {
         assert!(validate_inline_dataset(&scenario, &row).is_err());
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn external_dataset_row_has_exactly_one_typed_record() {
@@ -481,6 +485,7 @@ mod tests {
         assert!(validate_dataset_row(&file, &manifest).is_err());
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn rejects_unsupported_manifest_before_reading_artifacts() {
@@ -498,6 +503,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn version_drift_requires_explicit_override() {
@@ -530,6 +536,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn replay_uses_the_captured_descriptor_file() {
@@ -556,6 +563,7 @@ mod tests {
         assert!(!config.contains_key("files"));
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn rejects_tampered_descriptors_and_out_of_order_fixtures() {

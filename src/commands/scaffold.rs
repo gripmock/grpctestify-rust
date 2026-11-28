@@ -543,6 +543,7 @@ mod tests {
         crate::parser::validate_document_chain(&doc).expect("scaffold should validate");
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn emit_refuses_overwrite_without_force() {

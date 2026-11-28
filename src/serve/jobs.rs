@@ -1413,6 +1413,7 @@ mod tests {
         assert_eq!(file_name_of("a/b/_setup.httf"), "_setup.httf");
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn a_setup_seeds_the_directory_it_sits_in() {
@@ -1671,6 +1672,7 @@ mod tests {
         assert!(summary.tls);
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn a_file_the_command_line_refuses_is_refused_here() {
@@ -1693,6 +1695,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn a_file_that_parses_is_not_refused() {

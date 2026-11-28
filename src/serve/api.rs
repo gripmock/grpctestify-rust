@@ -5337,6 +5337,7 @@ mod tests {
         client_streaming.unwrap_or(messages > 1)
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_folder_is_asked_about_as_a_whole() {
@@ -5395,6 +5396,7 @@ mod tests {
         assert!(probe_target("localhost").is_none());
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn the_rail_finds_a_file_by_the_tag_the_runner_selects_it_with() {
@@ -5416,6 +5418,7 @@ mod tests {
         assert_eq!(extract_tags(&both), vec!["api"]);
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn the_panels_run_refuses_what_the_command_line_refuses() {
@@ -5458,6 +5461,7 @@ mod tests {
         assert!(said.contains("tags"), "{said}");
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn versions_answer_for_the_files_that_are_asked_about() {
@@ -5659,7 +5663,6 @@ mod tests {
         assert!(resolve_file(&state, "foo.gctf").is_none());
     }
 
-    #[cfg(not(miri))]
     #[cfg_attr(miri, ignore)]
     #[test]
     fn get_collection_returns_404_for_directory() {
@@ -5689,7 +5692,6 @@ mod tests {
         assert_eq!(result.unwrap_err().0, StatusCode::NOT_FOUND);
     }
 
-    #[cfg(not(miri))]
     #[cfg_attr(miri, ignore)]
     #[test]
     fn get_collection_ok_for_gctf_file() {
@@ -5720,7 +5722,6 @@ mod tests {
         assert!(resp.path.contains("test.gctf"));
     }
 
-    #[cfg(not(miri))]
     #[cfg_attr(miri, ignore)]
     #[test]
     fn only_a_missing_symbol_is_worth_re_dialling_for() {
@@ -5805,7 +5806,6 @@ mod tests {
         assert!(!file_item.unwrap().is_dir, "file must have is_dir: false");
     }
 
-    #[cfg(not(miri))]
     #[cfg_attr(miri, ignore)]
     #[test]
     fn list_collections_empty_dir_with_gitkeep() {
@@ -6741,6 +6741,7 @@ mod tests {
         assert_eq!(timeout_for_call(Some(0), Some(5)), 5);
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn a_copied_line_carries_the_schema_the_file_names() {

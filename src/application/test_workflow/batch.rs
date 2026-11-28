@@ -1690,12 +1690,14 @@ async fn run_batch_fixture(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        WorkItem, WorkItemRun, execute_fixture, execute_single_test, execute_work_item, plan_batch,
-    };
+    use super::{WorkItem, WorkItemRun, execute_work_item};
+    #[cfg(not(miri))]
+    use super::{execute_fixture, execute_single_test, plan_batch};
+    #[cfg(not(miri))]
     use crate::application::test_workflow::BatchTestRunOptions;
     use crate::execution::TestRunner;
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn fixture_execution_returns_parse_failures_without_cli_reporting() {
         let dir = tempfile::tempdir().unwrap();
@@ -1714,6 +1716,7 @@ mod tests {
         assert!(descriptors.is_empty());
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn single_test_execution_returns_parse_failures_without_cli_arguments() {
         let dir = tempfile::tempdir().unwrap();
@@ -1761,6 +1764,7 @@ mod tests {
         assert!(execution.descriptor_capture.is_none());
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn planning_expands_only_selected_dataset_files_and_counts_fixtures() {
         let dir = tempfile::tempdir().unwrap();

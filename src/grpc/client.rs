@@ -304,6 +304,7 @@ fn request_payload_to_json(payload: RequestPayload) -> Result<Value> {
 mod convert_result_tests {
     use super::*;
 
+    #[cfg(not(miri))]
     #[tokio::test]
     async fn http_client_loads_editions_proto_without_reflection() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
