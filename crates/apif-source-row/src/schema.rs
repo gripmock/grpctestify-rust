@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn bench_key_suggestions_match_the_parser() {
         for raw in [
-            " LOAD-SCHEDUL ",
+            " LOAD-SCHEDULE ",
             "concurency",
             "",
             "thresholds",

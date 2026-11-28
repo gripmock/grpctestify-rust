@@ -142,7 +142,8 @@ Reports include metadata from the `META` section:
 
 - **JUnit**: `<property>` elements for tags/owner/summary/links, display name from `META.name`
 - **Allure**: labels for tags, owner, package/service/method trees; `description` from `META.summary`; `links` from `META.links`
-- **HTML**: display name, tags, owner, summary, and links shown on each test's card; the source test ID is available as the display name's title
+- **HTML**: display name, tags, owner, summary, and links shown on each test's card; the source test
+  ID is available as the display name's title
 - **Console**: tags shown in error output
 - **JSON / YAML**: `metadata` object in each test record
 

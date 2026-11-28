@@ -72,7 +72,8 @@ reflection, provide one of:
 Do not provide both descriptor-set fields. Client-streaming and bidirectional
 methods use the request array as their request stream.
 
-TLS files are also workspace-relative. The optional `tls` object accepts `ca_cert`, `client_cert`, `client_key`, `server_name`, and `insecure_skip_verify`.
+TLS files are also workspace-relative. The optional `tls` object accepts `ca_cert`, `client_cert`,
+`client_key`, `server_name`, and `insecure_skip_verify`.
 
 HTTP headers and gRPC `headers` are supplied per call; include authorization
 or other credentials explicitly. HTTP redirects are not followed. Values from

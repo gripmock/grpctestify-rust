@@ -166,13 +166,20 @@ encoding but before transport compression (and after decompression for responses
 
 ## Report fields
 
-- `latency_excludes_errors` (report, boolean): `true` when latency statistics and per-endpoint percentiles count only passing requests. `false` when `count_errors_in_latency` is set. Read percentiles with this flag in mind when most requests fail.
-- `details_truncated` (report, boolean): `true` when detail collection reached the 100,000-record cap and later records were dropped.
+- `latency_excludes_errors` (report, boolean): `true` when latency statistics and per-endpoint
+  percentiles count only passing requests. `false` when `count_errors_in_latency` is set. Read
+  percentiles with this flag in mind when most requests fail.
+- `details_truncated` (report, boolean): `true` when detail collection reached the 100,000-record
+  cap and later records were dropped.
 - `details[].endpoint` (detail record): the RPC endpoint of the document that produced the record, or `unknown`.
-- `details[].concurrency` (detail record): the effective concurrency used for the level that produced the record. Use it to place a detail row on its sweep level.
-- `error_examples` (report, object): one example error message per error category in `error_distribution`, the first seen, truncated to 200 characters. Use it to learn what a category such as `other` means.
+- `details[].concurrency` (detail record): the effective concurrency used for the level that
+  produced the record. Use it to place a detail row on its sweep level.
+- `error_examples` (report, object): one example error message per error category in
+  `error_distribution`, the first seen, truncated to 200 characters. Use it to learn what a category
+  such as `other` means.
 
-Reports written before schema `bench_report_schema_v3` lack `endpoint` and `concurrency` on detail records; readers treat a missing endpoint as `unknown` and a missing concurrency as `0`.
+Reports written before schema `bench_report_schema_v3` lack `endpoint` and `concurrency` on detail
+records; readers treat a missing endpoint as `unknown` and a missing concurrency as `0`.
 
 ## Thresholds
 

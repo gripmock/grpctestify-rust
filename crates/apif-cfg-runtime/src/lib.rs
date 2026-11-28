@@ -50,6 +50,7 @@ impl Clock for SystemClock {
 }
 
 #[allow(clippy::expect_used)]
+#[cfg(not(miri))]
 fn format_utc_rfc3339(timestamp: OffsetDateTime) -> String {
     let formatted = timestamp
         .format(&Rfc3339)

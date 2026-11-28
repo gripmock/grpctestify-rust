@@ -1,6 +1,8 @@
 # gRPC Testify (Rust)
 
-<img align="right" width="150" height="150" src="https://github.com/user-attachments/assets/d331a8db-4f4c-4296-950c-86b91ea5540a" alt="gRPC Testify logo">
+<img align="right" width="150" height="150"
+  src="https://github.com/user-attachments/assets/d331a8db-4f4c-4296-950c-86b91ea5540a"
+  alt="gRPC Testify logo">
 
 [![Coverage Status](https://coveralls.io/repos/github/gripmock/grpctestify-rust/badge.svg?branch=master)](https://coveralls.io/github/gripmock/grpctestify-rust?branch=master)
 [![Release](https://img.shields.io/github/v/release/gripmock/grpctestify-rust?logo=github)](https://github.com/gripmock/grpctestify-rust/releases/latest)

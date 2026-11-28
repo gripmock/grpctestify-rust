@@ -28,7 +28,8 @@ grpctestify [OPTIONS] [PATH]... [COMMAND]
 ## Commands
 
 - `run [TEST_PATHS]...` - run tests (default command)
-- `replay <BUNDLE>` - validate and replay a captured failure bundle (`--allow-version-drift` overrides a recorded/current version mismatch)
+- `replay <BUNDLE>` - validate and replay a captured failure bundle
+  (`--allow-version-drift` overrides a recorded/current version mismatch)
 - `bench [TEST_PATHS]...` - run load benchmark mode for `.gctf` scenarios
 - `bench-compare <BASELINE> <CURRENT>` - compare two bench JSON reports and gate on regressions
 - `bench-aggregate <FILES...>` - fold many bench reports into one matrix document (`json` or `csv`)
@@ -45,11 +46,16 @@ grpctestify [OPTIONS] [PATH]... [COMMAND]
 - `health <ADDRESS>` - check gRPC service health
 - `lsp` - start language server protocol mode
 - `index <PATH...>` - build/rebuild data source indexes (`--force` rebuilds; `--stats` shows index statistics)
-- `query [PATH...]` - query data sources with `-q, --query`, or use `-s, --shell` for interactive mode; supports `-f, --format` (`json`, `csv`, `table`, `line`, `tsv`; default `table`), `-n, --limit`, `-o, --offset`, `-c, --columns`, `--order-by`, `--output`, and `--no-header`
+- `query [PATH...]` - query data sources with `-q, --query`, or use `-s, --shell` for interactive
+  mode; supports `-f, --format` (`json`, `csv`, `table`, `line`, `tsv`; default `table`),
+  `-n, --limit`, `-o, --offset`, `-c, --columns`, `--order-by`, `--output`, and `--no-header`
 - `gen grpcurl [--execute] <grpcurl-args>` - generate a `.gctf` file from a grpcurl invocation
-- `docs [PATH]...` - generate Markdown API docs from `.gctf` test files (`-o, --output <DIR>`; default `docs/api`, `--coverage <PATH>` to embed coverage from a prior JSON report)
+- `docs [PATH]...` - generate Markdown API docs from `.gctf` test files
+  (`-o, --output <DIR>`; default `docs/api`, `--coverage <PATH>` to embed coverage from a prior
+  JSON report)
 - `plugins <COMMAND>` - install, list, search, inspect, remove, update, or upgrade `.rhai` plugins
-- `mcp` - run the local MCP server over stdio, scoped to the process current directory with loopback-only network access; see [MCP setup and tools](../../features/mcp)
+- `mcp` - run the local MCP server over stdio, scoped to the process current directory with
+  loopback-only network access; see [MCP setup and tools](../../features/mcp)
 - `play` - launch the web UI playground (proto reflection, saved requests, history, environments)
 - `scaffold --endpoint <SERVICE/METHOD>` - generate a runnable `.gctf` test from a proto file, descriptor, or server reflection
 
@@ -91,7 +97,8 @@ above.
 - `-p, --parallel <N|auto>` - parallel workers (`auto` by default)
 - `-d, --dry-run` - print execution plan without running requests
 - `-s, --sort <TYPE>` - sort discovered test files (default `path`)
-- `--log-format <FORMAT>` - file report format (`json`, `junit`, `allure`, `yaml`, `html`); for Allure 3 generation, see [Report formats](report-formats.md#allure)
+- `--log-format <FORMAT>` - file report format (`json`, `junit`, `allure`, `yaml`, `html`); for
+  Allure 3 generation, see [Report formats](report-formats.md#allure)
 - `--log-output <OUTPUT_FILE>` - output path for file report
 - `--stream` - emit streaming JSON events for integration
 - `-t, --timeout <SECONDS>` - per-test timeout (default `30`)
@@ -136,12 +143,16 @@ directory that receives one file per format.
   `--list-methods`, `--filter <SUBSTRING>`, `--describe <SERVICE/METHOD>`,
   `--tls-ca <FILE>`, `--tls-cert <FILE>`, `--tls-key <FILE>`
 - `lsp`: `--stdio`
-- `call [FILE]`: `-e <SERVICE/METHOD>` + `-d <BODY>` (inline call without a file), `--address`, `--protocol`, repeatable `-H, --header`, `-i, --include`, `-v, --verbose`, `--vv`, `-o, --output`, `-D, --dump-header`, `-s, --silent`, `-S, --show-error`, `-f, --fail`, `-L, --location`,
+- `call [FILE]`: `-e <SERVICE/METHOD>` + `-d <BODY>` (inline call without a file), `--address`,
+  `--protocol`, repeatable `-H, --header`, `-i, --include`, `-v, --verbose`, `--vv`, `-o, --output`,
+  `-D, --dump-header`, `-s, --silent`, `-S, --show-error`, `-f, --fail`, `-L, --location`,
   `--connect-timeout` (default `30` seconds), and `--max-time` (default `60` seconds), plus `--insecure`, `--plaintext`,
   `--tls-ca <FILE>`, `--tls-cert <FILE>`, `--tls-key <FILE>` (TLS flags override the file's TLS section, and
   are the sole TLS source in inline `-e` mode), `--bench`, `--concurrency <N>`, `--requests <N>`,
   `--duration <DURATION>`
-- `health <ADDRESS>`: `--protocol`, repeatable `--service <NAME>`, `--format <text|json>` (default `text`), `--tls`, `--insecure`, `--timeout <SECONDS>` (default `10`), `--watch`, `--interval` (default `1` second), and `--watch-timeout` (default `60` seconds)
+- `health <ADDRESS>`: `--protocol`, repeatable `--service <NAME>`, `--format <text|json>` (default
+  `text`), `--tls`, `--insecure`, `--timeout <SECONDS>` (default `10`), `--watch`, `--interval`
+  (default `1` second), and `--watch-timeout` (default `60` seconds)
 - `replay`: `--allow-version-drift` to allow replaying a bundle produced by another grpctestify version
 - `scaffold`: required `--endpoint <SERVICE/METHOD>`, `--proto <FILE_OR_DIR>`, `--descriptor <FILE>`, `--reflect`,
   `--address <ADDR>`, `-o, --output <FILE>` (stdout if omitted), `--force`, `--protocol`, `--tls`, `--insecure`, `--plaintext`
@@ -152,10 +163,14 @@ directory that receives one file per format.
   - concurrency sweep (second axis): `--concurrency-schedule <const|step|line>`, `--concurrency-start`,
     `--concurrency-end`, `--concurrency-step`, `--concurrency-step-duration`
   - methodology: `--warmup`, `--ramp-up`, `--duration-stop`, `--skip-first`, `--count-errors-in-latency`, `--latency-percentiles`
-  - runtime/transport: `--protocol`, `--address`, `-c, --concurrency`, `--connections`, `--connect-timeout`, `--request-timeout`, `--keepalive`, `--cpus` (defaults to min(cores, 4); also honors `TOKIO_WORKER_THREADS`)
+  - runtime/transport: `--protocol`, `--address`, `-c, --concurrency`, `--connections`,
+    `--connect-timeout`, `--request-timeout`, `--keepalive`, `--cpus` (defaults to min(cores, 4);
+    also honors `TOKIO_WORKER_THREADS`)
   - validation/progress: `--assert-mode`, `--no-assert`, `--sample-rate`, `--progress-interval`
   - profiles: `--profile <name>`, `--list-profiles`, `--profile-file <path>` (see [BENCH § Profiles](../sections/bench#profiles))
-  - metadata/output: `--name`, `--log-format` (`console`/`json`/`csv`/`ndjson`/`prometheus`/`detail-json`), `--output`, `--collect-details` (per-request details in the report for any format)
+  - metadata/output: `--name`, `--log-format`
+    (`console`/`json`/`csv`/`ndjson`/`prometheus`/`detail-json`), `--output`, `--collect-details`
+    (per-request details in the report for any format)
     `--allure-output-dir <dir>` (emits the shared `allure-results` contract — one result per benchmarked
     endpoint — plus a raw `benchmark-report.json`)
 
