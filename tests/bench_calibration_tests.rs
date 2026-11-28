@@ -626,8 +626,9 @@ async fn the_calibration_target_serves_streaming_methods() {
             .expect("failed to run");
         assert!(
             output.status.success(),
-            "{name} failed against the calibration target:\n{}",
-            String::from_utf8_lossy(&output.stdout)
+            "{name} failed against the calibration target:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }
