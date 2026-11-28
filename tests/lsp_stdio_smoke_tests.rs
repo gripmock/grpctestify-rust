@@ -216,6 +216,15 @@ fn real_lsp_run_uses_batch_workflow_over_process_stdio() {
     assert_eq!(response["result"]["status"], "ok", "{response}");
     assert_eq!(response["result"]["testResults"]["total"], 1, "{response}");
 
+    while !client.notifications.iter().any(|message| {
+        message["method"] == "$/progress"
+            && message["params"]["token"] == 42
+            && message["params"]["value"]["kind"] == "end"
+    }) {
+        let message = client.read_message();
+        client.notifications.push(message);
+    }
+
     let progress: Vec<_> = client
         .notifications
         .iter()

@@ -69,6 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let target = std::env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
     println!("cargo:rustc-env=GRPCTESTIFY_BUILD_TARGET={target}");
+    if target.ends_with("-windows-msvc") {
+        println!("cargo:rustc-link-arg-bin=grpctestify=/STACK:8388608");
+    } else if target.ends_with("-windows-gnu") {
+        println!("cargo:rustc-link-arg-bin=grpctestify=-Wl,--stack,8388608");
+    }
 
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let version = Command::new(rustc)
