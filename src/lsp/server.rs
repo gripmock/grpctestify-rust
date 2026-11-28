@@ -1,7 +1,9 @@
 use anyhow::Result;
 use clap::Parser;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -896,13 +898,21 @@ impl GrpctestifyLsp {
             }
         }
         let (event_tx, mut event_rx) = mpsc::channel(32);
-        let run = crate::application::test_workflow::run_tests(
+        let run: Pin<
+            Box<
+                dyn Future<
+                        Output = anyhow::Result<
+                            crate::application::test_workflow::BatchTestRunOutput,
+                        >,
+                    > + Send,
+            >,
+        > = Box::pin(crate::application::test_workflow::run_tests(
             crate::application::test_workflow::BatchTestRunInput {
                 selected_paths,
                 options,
                 events: Some(event_tx),
             },
-        );
+        ));
         tokio::pin!(run);
         let started = Instant::now();
         let result = tokio::time::timeout(Duration::from_secs(60), async {
