@@ -494,11 +494,14 @@ fn read_test_source(workspace: &Path, relative_path: &str) -> Result<(String, St
         bail!("test path must end in .gctf, .httf, or .apif");
     }
 
-    let path = workspace
+    let root = workspace
+        .canonicalize()
+        .context("failed to resolve workspace root")?;
+    let path = root
         .join(relative)
         .canonicalize()
         .context("failed to resolve test file")?;
-    if !path.starts_with(workspace) || !path.is_file() {
+    if !path.starts_with(&root) || !path.is_file() {
         bail!("test path escapes the workspace or is not a file");
     }
 
