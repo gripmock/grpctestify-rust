@@ -3754,7 +3754,8 @@ mod tests {
     #[test]
     fn chart_samples_coalesce_repeatedly_without_losing_metrics_or_order() {
         let mut metrics = BenchMetrics::default();
-        for i in 0..1300u64 {
+        let sample_count = if cfg!(miri) { 1201 } else { 1300 };
+        for i in 0..sample_count {
             metrics.record_chart_sample(BenchSample {
                 interval_ms: 1000,
                 elapsed_ms: i * 1000,
@@ -3769,7 +3770,7 @@ mod tests {
         assert!(metrics.chart_samples.len() <= 600);
         assert_eq!(
             metrics.chart_samples.values().map(|s| s.count).sum::<u64>(),
-            1300
+            sample_count
         );
         assert_eq!(
             metrics
@@ -3777,7 +3778,7 @@ mod tests {
                 .values()
                 .map(|s| s.latency.total)
                 .sum::<u64>(),
-            1300
+            sample_count
         );
         assert_eq!(
             metrics
@@ -3785,7 +3786,7 @@ mod tests {
                 .values()
                 .map(|s| s.grpc_status_counts.values().sum::<u64>())
                 .sum::<u64>(),
-            1300
+            sample_count
         );
         assert_eq!(
             metrics
@@ -3793,7 +3794,7 @@ mod tests {
                 .values()
                 .map(|s| s.request_payload_bytes)
                 .sum::<u64>(),
-            3900
+            sample_count * 3
         );
         assert_eq!(
             metrics
@@ -3801,7 +3802,7 @@ mod tests {
                 .values()
                 .map(|s| s.response_payload_bytes)
                 .sum::<u64>(),
-            6500
+            sample_count * 5
         );
         assert!(
             metrics
@@ -5070,10 +5071,12 @@ mod tests {
     #[test]
     fn detail_collection_is_capped_and_marks_truncation() {
         let mut m = BenchMetrics::for_worker(0, false, 1, 0, true);
-        for i in 0..(MAX_LATENCY_SAMPLES as u64 + 1) {
+        let detail_cap = if cfg!(miri) { 256 } else { MAX_LATENCY_SAMPLES };
+        m.detail_budget = detail_cap;
+        for i in 0..=(detail_cap as u64) {
             m.record(i, "OK", None, "e", true);
         }
-        assert_eq!(m.details.len(), MAX_LATENCY_SAMPLES);
+        assert_eq!(m.details.len(), detail_cap);
         assert!(m.details_truncated);
     }
 
