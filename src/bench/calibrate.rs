@@ -256,6 +256,7 @@ mod tests {
     use tonic::transport::Endpoint;
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri isolation does not support socket operations")]
     async fn bytes_codec_accepts_prepared_protobuf_and_decodes_empty_response() {
         let target = CalibrationTarget::spawn().await.unwrap();
         let channel = Endpoint::from_shared(format!("http://{}", target.address()))
