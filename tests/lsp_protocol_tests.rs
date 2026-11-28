@@ -576,16 +576,15 @@ async fn initialize_advertises_ide_commands() {
 #[tokio::test]
 async fn code_actions_expose_current_file_operations_over_the_lsp_command_contract() {
     let mut client = start_and_open("--- ENDPOINT ---\ntest.Service/Method\n").await;
-    for (uri, path) in [
-        ("file:///test.gctf", "/test.gctf"),
-        ("file:///test.httf", "/test.httf"),
-        ("file:///test.apif", "/test.apif"),
-    ] {
+    let dir = tempfile::tempdir().unwrap();
+    for extension in ["gctf", "httf", "apif"] {
+        let path = dir.path().join(format!("test.{extension}"));
+        let uri = url::Url::from_file_path(&path).unwrap();
         let actions = client
             .request(
                 "textDocument/codeAction",
                 json!({
-                    "textDocument": {"uri": uri},
+                    "textDocument": {"uri": uri.as_str()},
                     "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
                     "context": {"diagnostics": []},
                 }),
@@ -605,7 +604,10 @@ async fn code_actions_expose_current_file_operations_over_the_lsp_command_contra
                 .find(|action| action["command"] == command)
                 .unwrap_or_else(|| panic!("missing {command} Code Action: {actions:?}"));
             assert!(action["title"].as_str().unwrap_or_default().contains(title));
-            assert_eq!(action["arguments"], json!([path]));
+            assert_eq!(
+                action["arguments"],
+                json!([path.to_string_lossy().as_ref()])
+            );
         }
     }
 
