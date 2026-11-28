@@ -1,7 +1,7 @@
 # Install
 
-Install `grpctestify` v1.11.0 for your operating system, then check that the
-executable is on your `PATH`.
+Install the latest `grpctestify` release for your operating system, then check
+that the executable is on your `PATH`.
 
 ## macOS
 
@@ -17,7 +17,7 @@ brew install --cask gripmock/tap/grpctestify
 
 Download `grpctestify-macos-amd64.tar.gz` for Intel or
 `grpctestify-macos-arm64.tar.gz` for Apple Silicon from the
-[v1.11.0 release](https://github.com/gripmock/grpctestify-rust/releases/tag/v1.11.0).
+[latest release](https://github.com/gripmock/grpctestify-rust/releases/latest).
 Extract the archive and place `grpctestify` in a directory on your `PATH`.
 The release includes `checksums.txt` for verifying downloaded assets.
 
@@ -28,21 +28,22 @@ x86-64 `.deb` and `.rpm` packages.
 
 ### Debian or Ubuntu (x86-64)
 
-Download `grpctestify_1.11.0_amd64.deb` from the
-[v1.11.0 release](https://github.com/gripmock/grpctestify-rust/releases/tag/v1.11.0),
-then install it:
+Download the `.deb` package from the
+[latest release](https://github.com/gripmock/grpctestify-rust/releases/latest),
+then install the downloaded file:
 
 ```bash
-sudo apt install ./grpctestify_1.11.0_amd64.deb
+sudo apt install ./grpctestify_*.deb
 ```
 
 ### RPM-based distributions (x86-64)
 
-Download `grpctestify-1.11.0-1.x86_64.rpm` from the release, then install it
-with your distribution's package manager. For example:
+Download the `.rpm` package from the
+[latest release](https://github.com/gripmock/grpctestify-rust/releases/latest),
+then install it with your distribution's package manager. For example:
 
 ```bash
-sudo dnf install ./grpctestify-1.11.0-1.x86_64.rpm
+sudo dnf install ./grpctestify-*.rpm
 ```
 
 ### Other supported Linux targets
@@ -55,16 +56,16 @@ Extract it and place `grpctestify` in a directory on your `PATH`.
 
 Download and extract `grpctestify-windows-amd64.zip` for x86-64 or
 `grpctestify-windows-arm64.zip` for ARM64 from the
-[v1.11.0 release](https://github.com/gripmock/grpctestify-rust/releases/tag/v1.11.0).
+[latest release](https://github.com/gripmock/grpctestify-rust/releases/latest).
 Place `grpctestify.exe` in a directory on `PATH`.
 
 ## Install with Cargo
 
-Cargo can install the v1.11.0 package on supported Rust targets. It requires
-Rust 1.100 or newer:
+Cargo can install the package on supported Rust targets. It requires Rust 1.100
+or newer:
 
 ```bash
-cargo install grpctestify --version 1.11.0
+cargo install grpctestify
 ```
 
 ## Verify

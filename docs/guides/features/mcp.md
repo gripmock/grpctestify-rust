@@ -4,8 +4,8 @@ Use the local MCP server to create, validate, and run grpctestify tests or make
 direct gRPC and HTTP calls from an MCP client. It communicates over stdio; it
 does not start or attach to the playground.
 
-The MCP server is included in v1.11.0. Configure it in an MCP-capable client;
-installing grpctestify alone does not connect a client automatically.
+The MCP server is included in `grpctestify`. Configure it in an MCP-capable
+client; installing grpctestify alone does not connect a client automatically.
 
 ## Start the server
 

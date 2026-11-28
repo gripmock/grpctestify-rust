@@ -9,7 +9,7 @@
 [![Documentation](https://img.shields.io/badge/Docs-VitePress-646CFF?logo=vitepress)](https://gripmock.github.io/grpctestify-rust/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-`grpctestify` v1.11.0 runs repeatable API tests against a running gRPC service.
+`grpctestify` runs repeatable API tests against a running gRPC service.
 Tests are plain-text `.gctf` files that describe requests and expected
 responses, errors, or assertions. The same files run locally and in CI.
 
