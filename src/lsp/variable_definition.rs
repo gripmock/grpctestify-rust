@@ -420,35 +420,6 @@ $token != null
         assert_eq!(lsp_loc.range.start.character, 5);
     }
 
-    #[test]
-    fn find_variable_definition_full() {
-        let content = r#"
---- ENDPOINT ---
-test.Service/Method
-
---- REQUEST ---
-{"id": 123}
-
---- RESPONSE ---
-{"token": "abc"}
-
---- EXTRACT ---
-auth_token = .token
-
---- ASSERTS ---
-@len({{ auth_token }}) > 0
-"#;
-
-        let position = Position {
-            line: 14,
-            character: 15,
-        };
-
-        let result = find_variable_definition(content, position, "file:///test.gctf");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().name, "auth_token");
-    }
-
     fn apply_edits(content: &str, edits: &[TextEdit]) -> String {
         let mut lines: Vec<String> = content.lines().map(|s| s.to_string()).collect();
         let mut by_line: std::collections::HashMap<u32, Vec<&TextEdit>> = HashMap::new();

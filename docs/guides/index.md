@@ -1,26 +1,36 @@
 # Guides
 
-Use this section as the shortest path from local setup to stable CI checks.
+Choose a guide by task:
 
-## Recommended path
+## Overview
 
-1. Install and verify the CLI: [Installation](getting-started/installation)
-2. Create and run a first test: [First Test](getting-started/first-test)
-3. Learn `.gctf` structure: [Basic Concepts](getting-started/basic-concepts)
-4. Use command details when needed: [CLI Reference](reference/api/command-line)
-5. Fix common failures fast: [Troubleshooting](troubleshooting)
-6. Explore data sources: [Data Sources](bench-sources)
-7. Query sources interactively: [Query](query)
+Read [why grpctestify](why).
 
-## Quick links by task
+## Install and start
 
-- CLI flags and commands: [Command Line](reference/api/command-line)
-- `.gctf` format rules: [Test File Format](reference/api/test-files)
-- HTTP tests in the same suite: [HTTP files (.httf)](reference/http-files)
-- One file that dials both, and steps that go out together: [Mixed files (.apif)](reference/apif-files)
-- One section per page: [Section Reference](reference/sections/)
-- Assertion language and helpers: [Assertions](reference/api/assertions)
-- Output for CI systems: [Report Formats](reference/api/report-formats)
-- Data sources for benchmarks: [Data Sources](bench-sources)
-- Interactive query shell: [Query](query)
-- Interactive playground UI: [Playground](playground)
+- [Install the CLI](getting-started/installation) for your platform.
+- Follow [your first test](getting-started/first-test) to validate and run a `.gctf`.
+- Learn the [basic test-file concepts](getting-started/basic-concepts) as needed.
+
+## Scenario guides
+
+[Choose by testing goal](scenarios/) for gRPC, HTTP, streaming, and mixed-protocol
+examples, with links to their format references.
+
+## Feature how-tos
+
+- [Playground](playground) for interactive calls and saved test files.
+- [Data sources](bench-sources) and [benchmark tuning](bench-tuning) for load tests.
+- [Query](query) and [indexes](features/indexes) for working with data files.
+- [Failure replay](features/failure-replay) and [mutation testing](features/mutation-testing).
+- [MCP](features/mcp), [LSP](features/lsp), and the [plugin system](plugins/).
+- [Troubleshooting](troubleshooting) for common errors.
+
+## Reference
+
+- [CLI commands and flags](reference/api/command-line)
+- [Test-file formats](reference/api/test-files), [HTTP request files](reference/http-files), and [mixed files](reference/apif-files)
+- [Assertions](reference/api/assertions) and the [section reference](reference/sections/)
+- [Report formats](reference/api/report-formats), [output forms](reference/api/output-forms), and [coverage](reference/api/coverage)
+
+For recovery steps, see [Troubleshooting](troubleshooting).

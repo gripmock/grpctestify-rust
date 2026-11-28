@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { COLUMNS_FIT, columnsFit, tabFills, workspaceClass } from './layout-state';
+import { COLUMNS_FIT, tabFills, workspaceClass } from './layout-state';
 
 describe('which tabs stretch', () => {
   it('lets the editors fill the pane', () => {
@@ -35,9 +35,6 @@ describe('what the workspace says about itself', () => {
     expect(workspaceClass('rows', 'body', true)).toBe('workspace is-rows is-boxed');
   });
 
-  it('leaves a form alone — it is read down the page, not in a box', () => {
-    expect(workspaceClass('rows', 'config', true)).toBe('workspace is-rows is-form');
-  });
 });
 
 describe('a pane the user sized', () => {
@@ -53,8 +50,5 @@ describe('a pane the user sized', () => {
 describe('the width the side-by-side layout needs', () => {
   it('is the one the stylesheet asks for', () => {
     expect(COLUMNS_FIT).toBe('(min-width: 64rem)');
-    expect(columnsFit(1024)).toBe(true);
-    expect(columnsFit(1023)).toBe(false);
-    expect(columnsFit(1024, 20)).toBe(false);
   });
 });

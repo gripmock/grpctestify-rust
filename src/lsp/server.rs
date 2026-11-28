@@ -1,12 +1,15 @@
 use anyhow::Result;
+use clap::Parser;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, mpsc};
 use tower_lsp::jsonrpc::Result as LspResult;
 use tower_lsp::{Client, LanguageServer, LspService, Server, lsp_types::*};
 
+use crate::cli::Cli;
 use crate::config;
 use crate::grpc::client::{GrpcClient, GrpcClientConfig};
 use crate::grpc::{ProtoConfig, WireProtocol};
@@ -17,12 +20,71 @@ use crate::parser::ast::SectionType;
 use crate::parser::{self, GctfDocument};
 use crate::plugins::PluginPurity;
 
+static IDE_PROGRESS_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TestRunEventNotification;
+
+impl tower_lsp::lsp_types::notification::Notification for TestRunEventNotification {
+    type Params = serde_json::Value;
+    const METHOD: &'static str = "grpctestify/testRunEvent";
+}
+
+struct WorkDoneEndGuard {
+    client: Client,
+    token: ProgressToken,
+    ended: bool,
+}
+
+impl WorkDoneEndGuard {
+    async fn finish(&mut self) {
+        send_work_done_end(&self.client, self.token.clone()).await;
+        self.ended = true;
+    }
+}
+
+impl Drop for WorkDoneEndGuard {
+    fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
+        let client = self.client.clone();
+        let token = self.token.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                send_work_done_end(&client, token).await;
+            });
+        }
+    }
+}
+
+async fn send_work_done_end(client: &Client, token: ProgressToken) {
+    let _ = client
+        .send_notification::<tower_lsp::lsp_types::notification::Progress>(ProgressParams {
+            token,
+            value: ProgressParamsValue::WorkDone(WorkDoneProgress::End(WorkDoneProgressEnd {
+                message: None,
+            })),
+        })
+        .await;
+}
+
+const IDE_COMMANDS: &[&str] = &[
+    "grpctestify.run",
+    "grpctestify.check",
+    "grpctestify.fmt",
+    "grpctestify.inspect",
+    "grpctestify.explain",
+    "grpctestify.reflect",
+    "grpctestify.health",
+];
+
 type DocumentMap<T> = Arc<RwLock<HashMap<String, T>>>;
 type VersionedMap<T> = Arc<RwLock<HashMap<String, (i32, T)>>>;
 type EndpointCompletionCache = Arc<RwLock<HashMap<String, (Instant, Vec<CompletionItem>)>>>;
 
 pub struct GrpctestifyLsp {
     client: Client,
+    cli_path: Arc<RwLock<PathBuf>>,
     documents: DocumentMap<String>,
     doc_versions: DocumentMap<i32>,
     parsed_docs: DocumentMap<GctfDocument>,
@@ -36,6 +98,9 @@ impl GrpctestifyLsp {
     pub fn new(client: Client) -> Self {
         Self {
             client,
+            cli_path: Arc::new(RwLock::new(
+                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("grpctestify")),
+            )),
             documents: Arc::new(RwLock::new(HashMap::new())),
             doc_versions: Arc::new(RwLock::new(HashMap::new())),
             parsed_docs: Arc::new(RwLock::new(HashMap::new())),
@@ -108,6 +173,7 @@ impl GrpctestifyLsp {
             files,
             import_paths,
             descriptor,
+            descriptor_set_bytes: None,
         })
     }
 
@@ -129,15 +195,17 @@ impl GrpctestifyLsp {
 
         let config = GrpcClientConfig {
             address: address.to_string(),
+            authority: None,
             timeout_seconds: 3,
             tls_config: None,
-            proto_config,
+            proto_config: proto_config.map(std::sync::Arc::new),
             metadata: None,
             target_service,
             compression: Default::default(),
             connection_id: 0,
             protocol,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            resolved_addresses: None,
         };
 
         let created = tokio::time::timeout(SCHEMA_TIMEOUT, GrpcClient::new(config)).await;
@@ -304,6 +372,66 @@ impl GrpctestifyLsp {
         items
     }
 
+    fn document_json_key_completions(
+        doc: &GctfDocument,
+        section_type: &SectionType,
+    ) -> Vec<CompletionItem> {
+        fn collect_keys(value: &serde_json::Value, keys: &mut std::collections::BTreeSet<String>) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    for (key, value) in object {
+                        keys.insert(key.clone());
+                        collect_keys(value, keys);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for value in values {
+                        collect_keys(value, keys);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut keys = std::collections::BTreeSet::new();
+        for section in doc
+            .sections
+            .iter()
+            .filter(|section| &section.section_type == section_type)
+        {
+            match &section.content {
+                crate::parser::ast::SectionContent::Json(value) => {
+                    collect_keys(value, &mut keys);
+                }
+                crate::parser::ast::SectionContent::JsonLines(values) => {
+                    for value in values {
+                        collect_keys(value, &mut keys);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        keys.into_iter()
+            .map(|key| {
+                let json_key = serde_json::Value::String(key).to_string();
+                let snippet_key = json_key
+                    .replace('\\', "\\\\")
+                    .replace('$', "\\$")
+                    .replace('}', "\\}");
+
+                CompletionItem {
+                    label: format!("{json_key}:"),
+                    kind: Some(CompletionItemKind::PROPERTY),
+                    detail: Some("Key from document".to_string()),
+                    insert_text: Some(format!("{snippet_key}: $1")),
+                    insert_text_format: Some(InsertTextFormat::SNIPPET),
+                    ..CompletionItem::default()
+                }
+            })
+            .collect()
+    }
+
     fn resolve_message_path(
         root: &prost_reflect::MessageDescriptor,
         path: &[String],
@@ -335,56 +463,46 @@ impl GrpctestifyLsp {
         let mut pending_key: Option<String> = None;
 
         for line in lines.iter().take(end + 1).skip(start) {
-            let mut chars = line.chars().peekable();
-            let mut in_string = false;
-            let mut escaped = false;
             let mut string_buf = String::new();
+            let mut previous_state = crate::parser::text_scanner::TextState::InCode;
+            let mut escaped = false;
 
-            while let Some(ch) = chars.next() {
-                if in_string {
-                    if escaped {
+            for item in crate::parser::text_scanner::TextScanner::new(
+                line,
+                crate::parser::text_scanner::CommentRules {
+                    hash: true,
+                    slash_slash: true,
+                    ..crate::parser::text_scanner::CommentRules::default()
+                },
+            ) {
+                if item.state == crate::parser::text_scanner::TextState::InString {
+                    if previous_state != crate::parser::text_scanner::TextState::InString {
+                        string_buf.clear();
                         escaped = false;
-                        string_buf.push(ch);
-                        continue;
-                    }
-                    match ch {
-                        '\\' => escaped = true,
-                        '"' => {
-                            in_string = false;
-
-                            let mut lookahead = chars.clone();
-                            while lookahead
-                                .next_if_map(|next| {
-                                    if next.is_whitespace() {
-                                        Ok(())
-                                    } else {
-                                        Err(next)
-                                    }
-                                })
-                                .is_some()
-                            {}
-                            if lookahead.next_if_eq(&':').is_some() {
-                                pending_key = Some(string_buf.clone());
-                            }
-                            string_buf.clear();
+                    } else if escaped {
+                        escaped = false;
+                        string_buf.push(item.ch);
+                    } else if item.ch == '\\' {
+                        escaped = true;
+                    } else if item.ch == '"' {
+                        if line[item.position + 1..].trim_start().starts_with(':') {
+                            pending_key = Some(string_buf.clone());
                         }
-                        _ => string_buf.push(ch),
+                        string_buf.clear();
+                    } else {
+                        string_buf.push(item.ch);
                     }
+                    previous_state = item.state;
                     continue;
                 }
 
-                if ch == '#' {
+                if item.state == crate::parser::text_scanner::TextState::InComment {
                     break;
                 }
 
-                if ch == '/' && chars.next_if_eq(&'/').is_some() {
-                    break;
-                }
-
-                match ch {
+                previous_state = item.state;
+                match item.ch {
                     '"' => {
-                        in_string = true;
-                        escaped = false;
                         string_buf.clear();
                     }
                     '{' => {
@@ -583,6 +701,9 @@ impl GrpctestifyLsp {
     }
 
     async fn document_snapshot(&self, uri: &Url) -> Option<(String, i32)> {
+        if is_request_file_uri(uri) {
+            return None;
+        }
         let docs = self.documents.read().await;
         let vers = self.doc_versions.read().await;
         let content = docs.get(&uri.to_string())?.clone();
@@ -607,6 +728,9 @@ impl GrpctestifyLsp {
         content: &str,
         version: i32,
     ) -> Option<GctfDocument> {
+        if is_request_file_uri(uri) {
+            return None;
+        }
         let uri_key = uri.to_string();
 
         {
@@ -640,6 +764,34 @@ impl GrpctestifyLsp {
     }
 
     async fn publish_diagnostics(&self, uri: &Url, content: &str, version: i32) {
+        if is_request_file_uri(uri) {
+            let parsed = apif_request_file::parse(content);
+            self.parsed_docs.write().await.remove(&uri.to_string());
+            self.parsed_doc_versions
+                .write()
+                .await
+                .remove(&uri.to_string());
+            let diagnostics = parsed
+                .diagnostics
+                .into_iter()
+                .map(|diagnostic| Diagnostic {
+                    range: Range::new(
+                        byte_offset_to_position(content, diagnostic.span.start),
+                        byte_offset_to_position(content, diagnostic.span.end),
+                    ),
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    code: Some(NumberOrString::String("REQUEST_FILE_PARSE".to_string())),
+                    source: Some("grpctestify".to_string()),
+                    message: diagnostic.message,
+                    ..Diagnostic::default()
+                })
+                .collect();
+            self.client
+                .publish_diagnostics(uri.clone(), diagnostics, Some(version))
+                .await;
+            return;
+        }
+
         let file_name = uri
             .to_file_path()
             .ok()
@@ -662,18 +814,413 @@ impl GrpctestifyLsp {
             .publish_diagnostics(uri.clone(), lsp_diags, None)
             .await;
     }
+
+    async fn forward_test_run_event(
+        &self,
+        token: &ProgressToken,
+        event: crate::application::test_workflow::BatchTestRunEvent,
+    ) {
+        let event = match event {
+            crate::application::test_workflow::BatchTestRunEvent::Started {
+                lifecycle: Some(event),
+                ..
+            }
+            | crate::application::test_workflow::BatchTestRunEvent::Lifecycle(event) => event,
+            _ => return,
+        };
+        if let crate::application::test_workflow::TestRunEvent::Started {
+            index,
+            total,
+            label,
+            ..
+        } = &event
+        {
+            let percentage = ((*index * 100) / (*total).max(1)).min(100) as u32;
+            self.client
+                .send_notification::<tower_lsp::lsp_types::notification::Progress>(ProgressParams {
+                    token: token.clone(),
+                    value: ProgressParamsValue::WorkDone(WorkDoneProgress::Report(
+                        WorkDoneProgressReport {
+                            percentage: Some(percentage),
+                            message: Some(label.clone()),
+                            ..Default::default()
+                        },
+                    )),
+                })
+                .await;
+        }
+        let Ok(mut params) = serde_json::to_value(event) else {
+            return;
+        };
+        let (Some(params), Ok(run_id)) = (params.as_object_mut(), serde_json::to_value(token))
+        else {
+            return;
+        };
+        params.insert("runId".to_string(), run_id);
+        let _ = self
+            .client
+            .send_notification::<TestRunEventNotification>(serde_json::Value::Object(
+                std::mem::take(params),
+            ))
+            .await;
+    }
+
+    async fn execute_run_with_events(
+        &self,
+        arguments: Vec<String>,
+        token: ProgressToken,
+    ) -> serde_json::Value {
+        if let Err(message) = validate_ide_run_arguments(&arguments) {
+            return serde_json::json!({
+                "status": "error",
+                "exitCode": 2,
+                "stdout": "",
+                "stderr": message,
+                "durationMs": 0,
+                "message": message,
+            });
+        }
+        let mut options = crate::application::test_workflow::BatchTestRunOptions::default();
+        let mut selected_paths = Vec::new();
+        let mut arguments = arguments.into_iter();
+        while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+                "--dry-run" => options.dry_run = true,
+                "--stream" => options.stream = true,
+                "--verbose" => options.verbose = true,
+                "--coverage" => options.coverage = true,
+                "--coverage-format" => {
+                    let _ = arguments.next();
+                }
+                path => selected_paths.push(PathBuf::from(path)),
+            }
+        }
+        let (event_tx, mut event_rx) = mpsc::channel(32);
+        let run = crate::application::test_workflow::run_tests(
+            crate::application::test_workflow::BatchTestRunInput {
+                selected_paths,
+                options,
+                events: Some(event_tx),
+            },
+        );
+        tokio::pin!(run);
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                tokio::select! {
+                    result = &mut run => {
+                        while let Some(event) = event_rx.recv().await {
+                            self.forward_test_run_event(&token, event).await;
+                        }
+                        break result;
+                    },
+                    event = event_rx.recv() => {
+                        let Some(event) = event else {
+                            continue;
+                        };
+                        self.forward_test_run_event(&token, event).await;
+                    }
+                }
+            }
+        })
+        .await;
+
+        match result {
+            Ok(Ok(output)) => {
+                let passed = output.results.all_passed();
+                let mut response = serde_json::json!({
+                    "status": if passed { "ok" } else { "failed" },
+                    "exitCode": if passed { 0 } else { 1 },
+                    "stdout": serde_json::to_string(&output.results).unwrap_or_default(),
+                    "testResults": output.results,
+                    "stderr": "",
+                    "durationMs": started.elapsed().as_millis(),
+                });
+                if let Some(coverage) = output.coverage {
+                    response["coverage"] =
+                        serde_json::to_value(coverage).unwrap_or(serde_json::Value::Null);
+                }
+                response
+            }
+            Ok(Err(error)) => serde_json::json!({
+                "status": "failed",
+                "exitCode": 1,
+                "stdout": "",
+                "stderr": error.to_string(),
+                "durationMs": started.elapsed().as_millis(),
+                "message": error.to_string(),
+            }),
+            Err(_) => serde_json::json!({
+                "status": "timeout",
+                "exitCode": 124,
+                "stdout": "",
+                "stderr": "",
+                "durationMs": started.elapsed().as_millis(),
+                "message": "run timed out after 60 seconds",
+            }),
+        }
+    }
+
+    async fn execute_file_command(subcommand: &str, arguments: &[String]) -> serde_json::Value {
+        let started = Instant::now();
+        let result = async {
+            let (path, options) = arguments
+                .split_first()
+                .ok_or_else(|| anyhow::anyhow!("{subcommand} requires a file path"))?;
+            let source = tokio::fs::read_to_string(path).await?;
+            let stdout = match subcommand {
+                "check" => {
+                    if !options.is_empty() && options != ["--format", "json"] {
+                        anyhow::bail!("check only supports --format json in LSP requests");
+                    }
+                    let report = crate::application::test_workflow::check_content(&source, path)?;
+                    let serialized = serde_json::to_string_pretty(&report)?;
+                    let failed = report.summary.total_errors > 0;
+                    return Ok((
+                        if failed { "failed" } else { "ok" },
+                        if failed { 1 } else { 0 },
+                        serialized,
+                    ));
+                }
+                "fmt" => {
+                    let write = match options {
+                        [] => false,
+                        [option] if option == "--write" => true,
+                        _ => anyhow::bail!("fmt only supports --write in LSP requests"),
+                    };
+                    let formatted = crate::application::test_workflow::format_test(&source, path)?;
+                    if write {
+                        tokio::fs::write(path, formatted).await?;
+                        String::new()
+                    } else {
+                        formatted
+                    }
+                }
+                "inspect" => {
+                    if !options.is_empty() {
+                        anyhow::bail!("inspect does not accept additional LSP arguments");
+                    }
+                    serde_json::to_string_pretty(
+                        &crate::application::test_workflow::inspect_content(&source, path)?,
+                    )?
+                }
+                "explain" => {
+                    if !options.is_empty() {
+                        anyhow::bail!("explain does not accept additional LSP arguments");
+                    }
+                    let explanation =
+                        crate::application::test_workflow::explain_content(&source, path);
+                    let failed = explanation.error.is_some();
+                    let serialized = serde_json::to_string_pretty(&explanation)?;
+                    return Ok((
+                        if failed { "failed" } else { "ok" },
+                        if failed { 1 } else { 0 },
+                        serialized,
+                    ));
+                }
+                _ => unreachable!(),
+            };
+            Ok(("ok", 0, stdout))
+        }
+        .await;
+
+        match result {
+            Ok((status, exit_code, stdout)) => serde_json::json!({
+                "status": status,
+                "exitCode": exit_code,
+                "stdout": stdout,
+                "stderr": "",
+                "durationMs": started.elapsed().as_millis(),
+            }),
+            Err(error) => serde_json::json!({
+                "status": "error",
+                "exitCode": 1,
+                "stdout": "",
+                "stderr": error.to_string(),
+                "durationMs": started.elapsed().as_millis(),
+                "message": error.to_string(),
+            }),
+        }
+    }
+
+    async fn execute_reflect_command(arguments: &[String]) -> serde_json::Value {
+        let started = Instant::now();
+        let result = async {
+            let cli = Cli::try_parse_from(
+                ["grpctestify", "reflect"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .chain(arguments.iter().cloned()),
+            )?;
+            let Some(crate::cli::Commands::Reflect(args)) = cli.command else {
+                anyhow::bail!("invalid reflect arguments");
+            };
+            let address = args.address.unwrap_or_else(|| {
+                std::env::var(config::ENV_GRPCTESTIFY_ADDRESS)
+                    .unwrap_or_else(|_| config::default_address())
+            });
+            if args.format != "json" && args.format != "text" {
+                anyhow::bail!("reflect format must be text or json");
+            }
+            if args.plaintext && address.starts_with("https://") {
+                anyhow::bail!("--plaintext cannot be used with an https:// address");
+            }
+            let tls_config = if args.plaintext {
+                None
+            } else {
+                Some(crate::commands::tls_config_from_flags(
+                    args.tls_ca,
+                    args.tls_cert,
+                    args.tls_key,
+                    args.insecure || !address.starts_with("https://"),
+                ))
+            };
+            let client = GrpcClient::new(GrpcClientConfig {
+                address: address.clone(),
+                authority: None,
+                timeout_seconds: 30,
+                tls_config: tls_config.map(Arc::new),
+                proto_config: None,
+                metadata: None,
+                target_service: None,
+                compression: Default::default(),
+                connection_id: 0,
+                protocol: args.protocol.parse().unwrap_or_default(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                resolved_addresses: None,
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("Failed to connect to {address}: {error}"))?;
+
+            let stdout = if let Some(symbol) = args.symbol.as_deref() {
+                client.describe(Some(symbol))?
+            } else if let Some(symbol) = args.describe.as_deref() {
+                client.describe(Some(symbol))?
+            } else {
+                let mut methods = Vec::new();
+                for service in client.descriptor_pool().services() {
+                    let service_name = service.full_name().to_string();
+                    for method in service.methods() {
+                        let method_name = method.name().to_string();
+                        if args.filter.as_deref().is_some_and(|filter| {
+                            let filter = filter.to_lowercase();
+                            !service_name.to_lowercase().contains(&filter)
+                                && !method_name.to_lowercase().contains(&filter)
+                        }) {
+                            continue;
+                        }
+                        methods.push(serde_json::json!({
+                            "service": service_name,
+                            "method": method_name,
+                            "rpc_mode": match (method.is_client_streaming(), method.is_server_streaming()) {
+                                (false, false) => "unary",
+                                (false, true) => "server_stream",
+                                (true, false) => "client_stream",
+                                (true, true) => "bidi",
+                            },
+                            "input": method.input().full_name(),
+                            "output": method.output().full_name(),
+                        }));
+                    }
+                }
+                if args.format == "json" {
+                    if args.list_methods {
+                        serde_json::to_string_pretty(&methods)?
+                    } else {
+                        let mut services: Vec<_> = methods
+                            .iter()
+                            .filter_map(|method| method["service"].as_str())
+                            .map(str::to_string)
+                            .collect();
+                        services.sort();
+                        services.dedup();
+                        serde_json::to_string_pretty(&services)?
+                    }
+                } else {
+                    let mut output = String::new();
+                    for method in methods {
+                        let service = method["service"].as_str().unwrap_or_default();
+                        let name = method["method"].as_str().unwrap_or_default();
+                        let input = method["input"].as_str().unwrap_or_default();
+                        let response = method["output"].as_str().unwrap_or_default();
+                        use std::fmt::Write as _;
+                        if args.list_methods {
+                            writeln!(output, "{service}/{name} ({input} -> {response})")?;
+                        } else {
+                            writeln!(output, "{service}")?;
+                            writeln!(output, "  {name} ({input} -> {response})")?;
+                        }
+                    }
+                    output
+                }
+            };
+            Ok::<_, anyhow::Error>(stdout)
+        }
+        .await;
+
+        match result {
+            Ok(stdout) => serde_json::json!({
+                "status": "ok",
+                "exitCode": 0,
+                "stdout": stdout,
+                "stderr": "",
+                "durationMs": started.elapsed().as_millis(),
+            }),
+            Err(error) => serde_json::json!({
+                "status": "error",
+                "exitCode": 1,
+                "stdout": "",
+                "stderr": error.to_string(),
+                "durationMs": started.elapsed().as_millis(),
+                "message": error.to_string(),
+            }),
+        }
+    }
+}
+
+fn validate_ide_run_arguments(arguments: &[String]) -> Result<(), String> {
+    let mut coverage = false;
+    let mut coverage_format = false;
+    let mut args = arguments.iter();
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--stream" | "--dry-run" | "--verbose" => {}
+            "--coverage" => coverage = true,
+            "--coverage-format" => {
+                if args.next().is_none_or(|format| format != "json") {
+                    return Err("--coverage-format only supports json in IDE runs".to_string());
+                }
+                coverage_format = true;
+            }
+            value if value.starts_with('-') => {
+                return Err(format!("Unsupported IDE run argument: {value}"));
+            }
+            _ => {}
+        }
+    }
+    if coverage != coverage_format {
+        return Err("--coverage requires --coverage-format json".to_string());
+    }
+    Ok(())
 }
 
 #[tower_lsp::async_trait]
 impl LanguageServer for GrpctestifyLsp {
-    async fn initialize(&self, _: InitializeParams) -> LspResult<InitializeResult> {
-        apif_semantics::register_extra_plugin_names(crate::commands::check::rhai_plugin_names());
+    async fn initialize(&self, params: InitializeParams) -> LspResult<InitializeResult> {
+        if let Some(path) = params
+            .initialization_options
+            .as_ref()
+            .and_then(|value| value.get("grpctestifyPath"))
+            .and_then(serde_json::Value::as_str)
+        {
+            *self.cli_path.write().await = PathBuf::from(path);
+        }
+        let plugin_metadata = crate::plugins::rhai_plugin::configured_plugin_metadata();
+        apif_semantics::register_extra_plugin_names(plugin_metadata.plugin_names);
         apif_optimizer::register_extra_boolean_plugins(
-            crate::commands::check::rhai_boolean_plugin_names(),
+            plugin_metadata.optimizer_safe_boolean_names,
         );
-        crate::parser::register_extra_inline_option_keys(
-            crate::plugins::rhai_plugin::load_all_inline_option_keys(),
-        );
+        crate::parser::register_extra_inline_option_keys(plugin_metadata.inline_option_keys);
 
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
@@ -736,6 +1283,13 @@ impl LanguageServer for GrpctestifyLsp {
                 ),
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 inlay_hint_provider: Some(OneOf::Left(true)),
+                execute_command_provider: Some(ExecuteCommandOptions {
+                    commands: IDE_COMMANDS
+                        .iter()
+                        .map(|command| command.to_string())
+                        .collect(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             ..Default::default()
@@ -750,6 +1304,122 @@ impl LanguageServer for GrpctestifyLsp {
 
     async fn shutdown(&self) -> LspResult<()> {
         Ok(())
+    }
+
+    async fn execute_command(
+        &self,
+        params: ExecuteCommandParams,
+    ) -> LspResult<Option<serde_json::Value>> {
+        let subcommand = match params.command.as_str() {
+            "grpctestify.run" => "run",
+            "grpctestify.check" => "check",
+            "grpctestify.fmt" => "fmt",
+            "grpctestify.inspect" => "inspect",
+            "grpctestify.explain" => "explain",
+            "grpctestify.reflect" => "reflect",
+            "grpctestify.health" => "health",
+            _ => {
+                return Err(tower_lsp::jsonrpc::Error::invalid_params(
+                    "Unsupported gRPCTestify command",
+                ));
+            }
+        };
+        let arguments = params
+            .arguments
+            .into_iter()
+            .map(|value| {
+                value.as_str().map(ToOwned::to_owned).ok_or_else(|| {
+                    tower_lsp::jsonrpc::Error::invalid_params(
+                        "gRPCTestify command arguments must be strings",
+                    )
+                })
+            })
+            .collect::<LspResult<Vec<_>>>()?;
+        if params.command == "grpctestify.health" {
+            if !arguments.is_empty() {
+                return Err(tower_lsp::jsonrpc::Error::invalid_params(
+                    "gRPCTestify health does not accept arguments",
+                ));
+            }
+            return Ok(Some(serde_json::json!({
+                "status": "ok",
+                "binaryPath": self.cli_path.read().await.display().to_string(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "commands": IDE_COMMANDS,
+            })));
+        }
+        let token = params
+            .work_done_progress_params
+            .work_done_token
+            .unwrap_or_else(|| {
+                ProgressToken::String(format!(
+                    "grpctestify-{}",
+                    IDE_PROGRESS_ID.fetch_add(1, Ordering::Relaxed)
+                ))
+            });
+        self.client
+            .send_notification::<tower_lsp::lsp_types::notification::Progress>(ProgressParams {
+                token: token.clone(),
+                value: ProgressParamsValue::WorkDone(WorkDoneProgress::Begin(
+                    WorkDoneProgressBegin {
+                        title: "gRPCTestify".to_string(),
+                        message: Some(format!("Running {subcommand}")),
+                        ..Default::default()
+                    },
+                )),
+            })
+            .await;
+        let mut progress = WorkDoneEndGuard {
+            client: self.client.clone(),
+            token: token.clone(),
+            ended: false,
+        };
+        if subcommand == "run" {
+            let value = self.execute_run_with_events(arguments, token.clone()).await;
+            progress.finish().await;
+            return Ok(Some(value));
+        }
+
+        if subcommand == "reflect" {
+            let value = tokio::time::timeout(
+                Duration::from_secs(60),
+                Self::execute_reflect_command(&arguments),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "status": "timeout",
+                    "exitCode": 124,
+                    "stdout": "",
+                    "stderr": "",
+                    "message": "reflect timed out after 60 seconds",
+                })
+            });
+            progress.finish().await;
+            return Ok(Some(value));
+        }
+
+        if ["check", "fmt", "inspect", "explain"].contains(&subcommand) {
+            let value = tokio::time::timeout(
+                Duration::from_secs(60),
+                Self::execute_file_command(subcommand, &arguments),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "status": "timeout",
+                    "exitCode": 124,
+                    "stdout": "",
+                    "stderr": "",
+                    "message": format!("{subcommand} timed out after 60 seconds"),
+                })
+            });
+            progress.finish().await;
+            return Ok(Some(value));
+        }
+        Err(tower_lsp::jsonrpc::Error::invalid_params(
+            "Unsupported gRPCTestify command",
+        ))
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
@@ -829,11 +1499,17 @@ impl LanguageServer for GrpctestifyLsp {
             items.extend(handlers::section_completions_for(family));
         }
 
-        if let Some(doc) = self
+        if let Some(document) = self
             .get_or_parse_document(&uri, &content, doc_version)
             .await
         {
             let line0 = position.line as usize;
+            let doc = document
+                .iter_chain()
+                .find(|candidate| {
+                    handlers::section_index_at_line(&candidate.sections, line0).is_some()
+                })
+                .unwrap_or(&document);
 
             let in_any_section = handlers::section_index_at_line(&doc.sections, line0).is_some();
             if current_line.is_empty() && !in_any_section {
@@ -865,23 +1541,27 @@ impl LanguageServer for GrpctestifyLsp {
                                 ..CompletionItem::default()
                             });
 
-                            let proto = Self::protocol_from_document(&doc);
+                            let proto = Self::protocol_from_document(doc);
                             let address = handlers::get_address_from_document(&content)
                                 .or_else(|| std::env::var(config::ENV_GRPCTESTIFY_ADDRESS).ok())
                                 .unwrap_or_else(|| {
                                     crate::grpc::default_address_for(proto).to_string()
                                 });
-                            let proto_config = Self::proto_config_from_document(&doc, &uri);
+                            let proto_config = Self::proto_config_from_document(doc, &uri);
                             items.extend(
                                 self.schema_endpoint_completions(&address, proto_config)
                                     .await,
                             );
                         }
                         SectionType::Request if !on_section_header => {
-                            items.extend(get_variable_completions(&doc, position.line as usize));
+                            items.extend(get_variable_completions(doc, position.line as usize));
+                            items.extend(Self::document_json_key_completions(
+                                doc,
+                                &SectionType::Request,
+                            ));
                             items.extend(
                                 self.schema_message_field_completions(
-                                    &doc,
+                                    doc,
                                     &uri,
                                     &content,
                                     section.start_line,
@@ -892,9 +1572,13 @@ impl LanguageServer for GrpctestifyLsp {
                             );
                         }
                         SectionType::Response if !on_section_header => {
+                            items.extend(Self::document_json_key_completions(
+                                doc,
+                                &SectionType::Response,
+                            ));
                             items.extend(
                                 self.schema_message_field_completions(
-                                    &doc,
+                                    doc,
                                     &uri,
                                     &content,
                                     section.start_line,
@@ -905,11 +1589,11 @@ impl LanguageServer for GrpctestifyLsp {
                             );
                         }
                         SectionType::RequestHeaders if !on_section_header => {
-                            items.extend(get_variable_completions(&doc, position.line as usize));
+                            items.extend(get_variable_completions(doc, position.line as usize));
                         }
                         SectionType::Asserts if !on_section_header => {
                             items.extend(handlers::assertion_completions_for(family));
-                            items.extend(self.schema_assert_path_completions(&doc, &uri).await);
+                            items.extend(self.schema_assert_path_completions(doc, &uri).await);
                         }
                         SectionType::Extract if !on_section_header => {
                             items.extend(handlers::get_extract_completions())
@@ -1098,6 +1782,13 @@ impl LanguageServer for GrpctestifyLsp {
     async fn code_action(&self, params: CodeActionParams) -> LspResult<Option<CodeActionResponse>> {
         let mut actions = Vec::new();
         let uri = params.text_document.uri.clone();
+        if is_request_file_uri(&uri) {
+            return Ok(None);
+        }
+
+        if let Some(path) = operation_path(&uri) {
+            actions.extend(current_file_operation_actions(path));
+        }
 
         for diagnostic in &params.context.diagnostics {
             if diagnostic.code == Some(NumberOrString::String("DEPRECATED_SECTION".to_string()))
@@ -1240,6 +1931,9 @@ impl LanguageServer for GrpctestifyLsp {
 
     async fn references(&self, params: ReferenceParams) -> LspResult<Option<Vec<Location>>> {
         let uri = params.text_document_position.text_document.uri;
+        if is_request_file_uri(&uri) {
+            return Ok(None);
+        }
         let position = params.text_document_position.position;
 
         let docs = self.documents.read().await;
@@ -1278,6 +1972,9 @@ impl LanguageServer for GrpctestifyLsp {
         params: TextDocumentPositionParams,
     ) -> LspResult<Option<PrepareRenameResponse>> {
         let uri = params.text_document.uri;
+        if is_request_file_uri(&uri) {
+            return Ok(None);
+        }
         let position = params.position;
 
         let docs = self.documents.read().await;
@@ -1326,6 +2023,9 @@ impl LanguageServer for GrpctestifyLsp {
 
     async fn rename(&self, params: RenameParams) -> LspResult<Option<WorkspaceEdit>> {
         let uri = params.text_document_position.text_document.uri;
+        if is_request_file_uri(&uri) {
+            return Ok(None);
+        }
         let position = params.text_document_position.position;
         let new_name = params.new_name;
 
@@ -1370,6 +2070,9 @@ impl LanguageServer for GrpctestifyLsp {
         params: SignatureHelpParams,
     ) -> LspResult<Option<SignatureHelp>> {
         let uri = params.text_document_position_params.text_document.uri;
+        if is_request_file_uri(&uri) {
+            return Ok(None);
+        }
         let position = params.text_document_position_params.position;
 
         let docs = self.documents.read().await;
@@ -1449,6 +2152,9 @@ impl LanguageServer for GrpctestifyLsp {
         params: FoldingRangeParams,
     ) -> LspResult<Option<Vec<FoldingRange>>> {
         let uri = params.text_document.uri;
+        if is_request_file_uri(&uri) {
+            return Ok(None);
+        }
 
         let docs = self.documents.read().await;
         let content = match docs.get(&uri.to_string()) {
@@ -1498,6 +2204,55 @@ fn family_of(uri: &Url) -> crate::parser::ast::Family {
         .and_then(|p| p.to_str().map(ToOwned::to_owned))
         .unwrap_or_else(|| uri.to_string());
     crate::parser::ast::Family::of(&name)
+}
+
+fn is_request_file_uri(uri: &Url) -> bool {
+    uri.path()
+        .rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("http") || ext.eq_ignore_ascii_case("rest"))
+}
+
+fn byte_offset_to_position(source: &str, offset: usize) -> Position {
+    let prefix = source.get(..offset).unwrap_or(source);
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count();
+    let line_text = prefix.rsplit('\n').next().unwrap_or_default();
+    Position::new(
+        u32::try_from(line).unwrap_or(u32::MAX),
+        u32::try_from(line_text.encode_utf16().count()).unwrap_or(u32::MAX),
+    )
+}
+
+fn operation_path(uri: &Url) -> Option<String> {
+    let path = uri.to_file_path().ok()?;
+    let extension = path.extension()?.to_str()?;
+    if !["gctf", "httf", "apif"]
+        .iter()
+        .any(|supported| extension.eq_ignore_ascii_case(supported))
+    {
+        return None;
+    }
+    Some(path.to_string_lossy().into_owned())
+}
+
+fn current_file_operation_actions(path: String) -> Vec<CodeActionOrCommand> {
+    [
+        ("Run this file", "grpctestify.run"),
+        ("Check this file", "grpctestify.check"),
+        ("Format this file", "grpctestify.fmt"),
+        ("Inspect this file", "grpctestify.inspect"),
+        ("Explain this file", "grpctestify.explain"),
+    ]
+    .into_iter()
+    .map(|(title, command)| {
+        CodeActionOrCommand::Command(tower_lsp::lsp_types::Command {
+            title: title.to_string(),
+            command: command.to_string(),
+            arguments: Some(vec![serde_json::Value::String(path.clone())]),
+        })
+    })
+    .collect()
 }
 
 fn get_plugin_signatures() -> std::collections::HashMap<String, LspPluginSignature> {
@@ -1561,33 +2316,17 @@ fn infer_active_parameter(line: &str, open_paren_abs: usize, cursor_idx: usize) 
         return 0;
     }
 
-    let mut depth = 0;
-    let mut in_string = false;
-    let mut escaped = false;
     let mut commas = 0u32;
 
-    for ch in line[start..end].chars() {
-        if in_string {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-
-        match ch {
-            '"' => in_string = true,
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' if depth > 0 => depth -= 1,
-            ',' if depth == 0 => commas += 1,
-            _ => {}
+    for item in crate::parser::text_scanner::TextScanner::new(
+        &line[start..end],
+        crate::parser::text_scanner::CommentRules::default(),
+    ) {
+        if item.state == crate::parser::text_scanner::TextState::InCode
+            && item.ch == ','
+            && item.bracket_depth == 0
+        {
+            commas += 1;
         }
     }
 

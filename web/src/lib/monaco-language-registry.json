@@ -1,0 +1,4 @@
+{
+  "editorLanguageIds": ["gctf", "json", "plaintext", "html", "xml", "css", "javascript"],
+  "grammarIds": ["html", "xml", "css", "javascript"]
+}

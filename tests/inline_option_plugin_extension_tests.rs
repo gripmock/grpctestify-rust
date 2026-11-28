@@ -32,7 +32,7 @@ fn plugin_declared_inline_option_key_is_accepted() {
         std::env::set_var("GRPCTESTIFY_PROJECT_DIR", dir.path());
     }
 
-    let keys = grpctestify::plugins::rhai_plugin::load_all_inline_option_keys();
+    let keys = grpctestify::plugins::rhai_plugin::configured_plugin_metadata().inline_option_keys;
     assert!(
         keys.contains("priority"),
         "expected `priority` in plugin-declared inline-option keys: {keys:?}"

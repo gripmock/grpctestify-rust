@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package echo;
+
+service EchoService {
+  rpc SayHello(HelloRequest) returns (HelloResponse);
+  rpc Repeat(stream RepeatRequest) returns (RepeatResponse);
+  rpc ServerStream(StreamRequest) returns (stream StreamResponse);
+}
+
+message HelloRequest {
+  string message = 1;
+}
+
+message HelloResponse {
+  string message = 1;
+}
+
+message RepeatRequest {
+  string message = 1;
+}
+
+message RepeatResponse {
+  int32 total_messages = 1;
+  string concatenated = 2;
+}
+
+message StreamRequest {
+  string prefix = 1;
+  int32 count = 2;
+}
+
+message StreamResponse {
+  int32 index = 1;
+  string message = 2;
+}

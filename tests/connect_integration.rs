@@ -54,6 +54,29 @@ fn decode_first_envelope(data: &[u8]) -> Option<&[u8]> {
     data.get(5..5 + len)
 }
 
+fn decode_envelopes(data: &[u8]) -> Vec<&[u8]> {
+    let mut frames = Vec::new();
+    let mut offset = 0;
+    while offset + 5 <= data.len() {
+        let flag = data[offset];
+        let len = u32::from_be_bytes([
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+            data[offset + 4],
+        ]) as usize;
+        let end = offset + 5 + len;
+        if end > data.len() {
+            break;
+        }
+        if flag == 0 {
+            frames.push(&data[offset + 5..end]);
+        }
+        offset = end;
+    }
+    frames
+}
+
 fn wants_proto(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
@@ -200,13 +223,45 @@ async fn server_stream(headers: HeaderMap, body: Bytes) -> Response {
         .unwrap()
 }
 
+async fn client_stream(headers: HeaderMap, body: Bytes) -> Response {
+    let messages: Vec<String> = decode_envelopes(&body)
+        .into_iter()
+        .filter_map(|frame| serde_json::from_slice::<Value>(frame).ok())
+        .filter_map(|value| {
+            value
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let response = json!({
+        "totalMessages": messages.len(),
+        "concatenated": messages.join(" "),
+    });
+    let mut out = encode_envelope(0, &serde_json::to_vec(&response).unwrap());
+    out.extend_from_slice(&encode_envelope(0x02, br#"{"metadata":{}}"#));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            if wants_proto(&headers) {
+                "application/connect+proto"
+            } else {
+                "application/connect+json"
+            },
+        )
+        .body(Body::from(out))
+        .unwrap()
+}
+
 /// Spawn the minimal Connect server on an ephemeral port, returning its
 /// `http://host:port` base address. Built on axum/hyper (already workspace deps);
 /// the Connect framing is hand-serialized in the handlers above.
 async fn spawn_connect_server() -> String {
     let app = Router::new()
         .route("/echo.EchoService/SayHello", post(say_hello))
-        .route("/echo.EchoService/ServerStream", post(server_stream));
+        .route("/echo.EchoService/ServerStream", post(server_stream))
+        .route("/echo.EchoService/Repeat", post(client_stream));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -233,12 +288,16 @@ fn descriptor_file() -> NamedTempFile {
 fn connect_config(address: &str, descriptor: Option<&str>) -> GrpcClientConfig {
     GrpcClientConfig {
         address: address.to_string(),
+        authority: None,
         timeout_seconds: 5,
         tls_config: None,
-        proto_config: descriptor.map(|d| ProtoConfig {
-            files: vec![],
-            import_paths: vec![],
-            descriptor: Some(d.to_string()),
+        proto_config: descriptor.map(|d| {
+            std::sync::Arc::new(ProtoConfig {
+                files: vec![],
+                import_paths: vec![],
+                descriptor: Some(d.to_string()),
+                descriptor_set_bytes: None,
+            })
         }),
         metadata: None,
         target_service: None,
@@ -246,6 +305,7 @@ fn connect_config(address: &str, descriptor: Option<&str>) -> GrpcClientConfig {
         connection_id: 0,
         protocol: WireProtocol::ConnectRpc,
         version: "test".to_string(),
+        resolved_addresses: None,
     }
 }
 
@@ -292,6 +352,46 @@ async fn connect_unary_proto_success() {
     assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
     assert_eq!(resp.messages.len(), 1, "messages: {:?}", resp.messages);
     assert_eq!(resp.messages[0]["message"], json!("Hello, Proto!"));
+}
+
+#[tokio::test]
+async fn connect_client_stream_sends_every_request_from_an_editions_schema() {
+    let address = spawn_connect_server().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let proto = dir.path().join("echo.proto");
+    std::fs::write(
+        &proto,
+        "edition = \"2023\";\npackage echo;\nmessage RepeatRequest { string message = 1; }\nmessage RepeatResponse { int32 total_messages = 1; string concatenated = 2; }\nservice EchoService { rpc Repeat(stream RepeatRequest) returns (RepeatResponse); }\n",
+    )
+    .expect("write schema");
+    let mut config = connect_config(&address, None);
+    config.proto_config = Some(Arc::new(ProtoConfig {
+        files: vec![proto.to_string_lossy().into_owned()],
+        import_paths: vec![dir.path().to_string_lossy().into_owned()],
+        descriptor: None,
+        descriptor_set_bytes: None,
+    }));
+    let mut transport = grpctestify::grpc::TransportRef::new(&config)
+        .await
+        .expect("create Connect transport");
+
+    let result = transport
+        .execute_streaming(
+            &config,
+            "echo.EchoService",
+            "Repeat",
+            vec![json!({"message": "first"}), json!({"message": "second"})],
+            Some(grpctestify::grpc::RpcMode::ClientStream),
+        )
+        .await;
+
+    assert!(
+        result.error.is_none(),
+        "unexpected error: {:?}",
+        result.error
+    );
+    assert_eq!(result.messages[0]["totalMessages"], 2);
+    assert_eq!(result.messages[0]["concatenated"], "first second");
 }
 
 #[tokio::test]

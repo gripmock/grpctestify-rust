@@ -1,0 +1,7 @@
+GRAPHQL https://example.test/graphql
+Content-Type: application/json
+
+query Greeting($name: String!) {
+  greeting(name: $name)
+}
+{"name":"Ada"}

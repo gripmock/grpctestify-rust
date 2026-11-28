@@ -92,10 +92,6 @@ fn parse_single_with_recovery(content: &str, file_path: &str) -> ErrorRecoveryRe
     let tokens = gctf_tokenizer::tokenize_gctf(content);
     let line_offsets = crate::ast::line_start_byte_offsets(content);
 
-    for diag in crate::deprecations::detect_deprecations(&tokens) {
-        diagnostics.push(diag);
-    }
-
     let mut current: Option<PendingSection> = None;
     let mut pending_attributes: Vec<crate::ast::GctfAttribute> = Vec::new();
 
@@ -132,18 +128,41 @@ fn parse_single_with_recovery(content: &str, file_path: &str) -> ErrorRecoveryRe
                         });
                     }
                     None => {
-                        warn_unknown_section(name, token.line, &mut diagnostics);
+                        if name == "HEADERS" {
+                            diagnostics.error(
+                                DiagnosticCode::InvalidSyntax,
+                                "HEADERS is no longer accepted; use REQUEST_HEADERS",
+                                Range::at_line(token.line),
+                            );
+                        } else {
+                            warn_unknown_section(name, token.line, &mut diagnostics);
+                        }
                     }
                 }
             }
             gctf_tokenizer::GctfTokenKind::AttributeBlock(attr_content) => {
                 match crate::content_parser::parse_attribute(attr_content) {
                     Some(attr) => pending_attributes.push(attr),
-                    None => diagnostics.warning(
-                        DiagnosticCode::InvalidSyntax,
-                        format!("Malformed attribute: #[{}]", attr_content),
-                        Range::at_line(token.line),
-                    ),
+                    None => {
+                        let name = attr_content
+                            .trim()
+                            .split(|ch: char| ch == '(' || ch.is_ascii_whitespace())
+                            .next()
+                            .unwrap_or_default();
+                        if crate::ast::canonical_key_spelling(name) != name {
+                            diagnostics.error(
+                                DiagnosticCode::InvalidSyntax,
+                                format!("Deprecated attribute '#[{name}]' is not accepted"),
+                                Range::at_line(token.line),
+                            );
+                        } else {
+                            diagnostics.warning(
+                                DiagnosticCode::InvalidSyntax,
+                                format!("Malformed attribute: #[{}]", attr_content),
+                                Range::at_line(token.line),
+                            );
+                        }
+                    }
                 }
             }
             gctf_tokenizer::GctfTokenKind::Comment(text)
@@ -163,6 +182,8 @@ fn parse_single_with_recovery(content: &str, file_path: &str) -> ErrorRecoveryRe
                     pending.last_line = token.line;
                 }
             }
+            gctf_tokenizer::GctfTokenKind::CommentSpan
+            | gctf_tokenizer::GctfTokenKind::ContentSpan => {}
         }
     }
 
@@ -372,10 +393,7 @@ fn parse_section_content(
                 .collect();
             SectionContent::Assertions(assertions)
         }
-        SectionType::RequestHeaders
-        | SectionType::Tls
-        | SectionType::Proto
-        | SectionType::Options => {
+        SectionType::RequestHeaders | SectionType::Tls | SectionType::Proto => {
             let mut key_values = crate::ast::OrderedStringMap::new();
             for (i, line) in content.iter().enumerate() {
                 let trimmed = line.trim();
@@ -384,6 +402,40 @@ fn parse_section_content(
                 }
 
                 if let Some((key, value)) = gctf_tokenizer::tokenize_kv_line(line) {
+                    if key_values.contains_key(&key) {
+                        diagnostics.warning(
+                            DiagnosticCode::DuplicateKey,
+                            format!("Duplicate key '{key}' — only the last value is kept"),
+                            Range::at_line(start_line + i),
+                        );
+                    }
+                    key_values.insert(key, value);
+                } else {
+                    diagnostics.warning(
+                        DiagnosticCode::InvalidSyntax,
+                        "Invalid key-value syntax, expected: key: value",
+                        Range::at_line(start_line + i),
+                    );
+                }
+            }
+            SectionContent::KeyValues(key_values)
+        }
+        SectionType::Options => {
+            let mut key_values = crate::ast::OrderedStringMap::new();
+            for (i, line) in content.iter().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                    continue;
+                }
+
+                if let Some((key, value)) = gctf_tokenizer::tokenize_kv_line(line) {
+                    if crate::ast::canonical_key_spelling(&key) != key {
+                        diagnostics.error(
+                            DiagnosticCode::InvalidSyntax,
+                            format!("Deprecated OPTIONS key '{key}' is not accepted"),
+                            Range::at_line(start_line + i),
+                        );
+                    }
                     if key_values.contains_key(&key) {
                         diagnostics.warning(
                             DiagnosticCode::DuplicateKey,
@@ -433,7 +485,7 @@ fn parse_section_content(
         }
         SectionType::Meta => {
             let cleaned = gctf_tokenizer::strip_gctf_comment_lines(&content.join("\n"));
-            let meta = match serde_yaml_ng::from_str::<FileMeta>(&cleaned) {
+            let meta = match yaml_serde::from_str::<FileMeta>(&cleaned) {
                 Ok(meta) => meta,
                 Err(e) => {
                     let said = e.to_string();
@@ -464,7 +516,7 @@ fn parse_section_content(
         }
         SectionType::Dataset => {
             let cleaned = gctf_tokenizer::strip_gctf_comment_lines(&content.join("\n"));
-            let rows: Vec<serde_json::Value> = match serde_yaml_ng::from_str(&cleaned) {
+            let rows: Vec<serde_json::Value> = match yaml_serde::from_str(&cleaned) {
                 Ok(rows) => rows,
                 Err(e) => {
                     diagnostics.error(
@@ -931,10 +983,10 @@ content-type: application/grpc
 
 --- RESPONSE ---
 {}
-"#;
+        "#;
         let result = parse_content_with_recovery(content, "test.gctf");
-        assert!(result.diagnostics.has_warnings());
-        assert_eq!(result.recovered_sections, 4);
+        assert!(result.diagnostics.has_errors());
+        assert_eq!(result.recovered_sections, 3);
     }
 
     #[test]
@@ -997,6 +1049,15 @@ svc/Method
         } else {
             panic!("expected key-values content");
         }
+    }
+
+    #[test]
+    fn parse_with_recovery_rejects_deprecated_options_keys() {
+        let result = parse_content_with_recovery(
+            "--- OPTIONS ---\nretry-delay: 0.2\nno-retry: true\n",
+            "test.gctf",
+        );
+        assert!(result.diagnostics.has_errors());
     }
 
     #[test]

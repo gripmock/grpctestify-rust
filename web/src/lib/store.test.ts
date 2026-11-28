@@ -1022,6 +1022,32 @@ describe('the tab strip at its cap', () => {
     expect(useStore.getState().addTab({ label: 'new.gctf' })).toBeNull();
     expect(useStore.getState().tabs).toHaveLength(50);
   });
+
+  it('rejects an imported batch that does not fit without replacing existing tabs', () => {
+    const tabs = Array.from({ length: 49 }, (_, i) => clean(i));
+    useStore.setState({ tabs, activeTabId: 't48' });
+
+    expect(useStore.getState().addTabs([
+      { label: 'one', endpoint: 'a.A/One' },
+      { label: 'two', endpoint: 'a.A/Two' },
+    ])).toBe(false);
+    expect(useStore.getState().tabs).toBe(tabs);
+    expect(useStore.getState().activeTabId).toBe('t48');
+  });
+
+  it('adds a fitting batch in order and activates its final tab', () => {
+    const tabs = [clean(0), clean(1)];
+    useStore.setState({ tabs, activeTabId: 't0' });
+
+    expect(useStore.getState().addTabs([
+      { label: 'one', endpoint: 'a.A/One' },
+      { label: 'two', endpoint: 'a.A/Two' },
+    ])).toBe(true);
+    const after = useStore.getState();
+    expect(after.tabs.map(tab => tab.label)).toEqual(['f0.gctf', 'f1.gctf', 'one', 'two']);
+    expect(after.request.endpoint).toBe('a.A/Two');
+    expect(after.activeTabId).toBe(after.tabs[3].id);
+  });
 });
 
 describe('moving a tab in the strip', () => {
@@ -1078,10 +1104,11 @@ describe('the curl a request writes out', () => {
         endpoint: 'POST /v1/users',
         headers: { 'content-type': 'application/json' },
         bodies: ['{"name":"Ada"}'],
+        options: {},
       },
     });
     expect(useStore.getState().getCurlCommand())
-      .toBe(`curl -L -X POST 'http://127.0.0.1:8099/v1/users' -H 'content-type: application/json' -d '{"name":"Ada"}'`);
+      .toBe(`curl -X POST 'http://127.0.0.1:8099/v1/users' -H 'content-type: application/json' -d '{"name":"Ada"}'`);
   });
 
   it('dials the file\'s own address when the header was never typed', () => {
@@ -1092,7 +1119,31 @@ describe('the curl a request writes out', () => {
       collectionParsed: makeParsed({ address: 'https://api.example.com', endpoint: 'GET /health' }),
       request: { endpoint: 'GET /health', headers: {}, bodies: [] },
     });
+    expect(useStore.getState().getCurlCommand()).toBe(`curl 'https://api.example.com/health'`);
+  });
+
+  it('exports redirect following when the request has it enabled', () => {
+    useStore.setState({
+      workspacePath: null,
+      address: 'https://api.example.com',
+      request: { endpoint: 'GET /health', headers: {}, bodies: [], options: { follow_redirects: 'true' } },
+    });
     expect(useStore.getState().getCurlCommand()).toBe(`curl -L 'https://api.example.com/health'`);
+  });
+});
+
+describe('common options in saved tabs', () => {
+  it('defaults old tabs to not following and round-trips an enabled setting', () => {
+    const stored = serializeTab(makeTab({ collectionPath: null, options: { follow_redirects: 'true' } }));
+    expect(deserializeTab({ ...stored, o: undefined }).options).toEqual({});
+    expect(deserializeTab(stored).options).toEqual({ follow_redirects: 'true' });
+  });
+
+  it('keeps section options in the active request options map', () => {
+    useStore.getState().newWorkspace();
+    useStore.getState().setSectionKv('options', { follow_redirects: 'true' });
+
+    expect(useStore.getState().request.options).toEqual({ follow_redirects: 'true' });
   });
 });
 

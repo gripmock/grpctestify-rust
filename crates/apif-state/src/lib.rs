@@ -2,7 +2,9 @@ pub mod metrics;
 pub mod result;
 
 pub use metrics::ExecutionMetrics;
-pub use result::{AssertionRecord, CapturedExchange, ConfigSummary, TestMeta, TestResult};
+pub use result::{
+    AssertionRecord, CapturedExchange, ConfigSummary, TestMeta, TestResult, TestStepResult,
+};
 
 use serde::Serialize;
 
@@ -155,6 +157,7 @@ mod tests {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         });

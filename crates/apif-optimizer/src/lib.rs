@@ -20,7 +20,7 @@ impl OptimizeLevel {
 
 use apif_parser as parser;
 use apif_parser::assertions::strip_assertion_comments;
-use apif_plugins::{PluginSignature, TypeInfo, extract_plugin_call_name};
+use apif_plugins::{PluginSignature, TypeInfo};
 use apif_utils::section_content_line;
 
 fn likely_needs_assertion_rewrite(expr: &str) -> bool {
@@ -94,7 +94,9 @@ fn ast_to_if_string(expr: &parser::assertion_ast::AssertionExpr, out: &mut Strin
                     out.push(')');
                 }
             }
-            AssertionExpr::Binary { op, left, right } => {
+            AssertionExpr::Binary {
+                op, left, right, ..
+            } => {
                 if prec > 3 {
                     out.push('(');
                 }
@@ -214,7 +216,6 @@ rule_id_table! {
     P002 => "OPT_P002",
     T001 => "OPT_T001",
     T002 => "OPT_T002",
-    R001 => "OPT_R001",
     R002 => "OPT_R002",
     C001 => "OPT_C001",
 }
@@ -400,12 +401,6 @@ const REWRITE_RULES: &[RewriteRuleMetadata] = &[
         proof_note: "Type annotation is redundant when the type is already known",
     },
     RewriteRuleMetadata {
-        id: rule_ids::R001,
-        preconditions: "deprecated plugin call (uuid/email/ip/url/timestamp/empty)",
-        negative_cases: "already using canonical name",
-        proof_note: "Use canonical plugin name instead of deprecated one",
-    },
-    RewriteRuleMetadata {
         id: rule_ids::C001,
         preconditions: "expression differs from the canonical form its own AST renders",
         negative_cases: "expression does not parse, so there is no canonical form to offer",
@@ -479,292 +474,233 @@ fn boolean_plugins() -> &'static HashSet<String> {
     &BOOLEAN_PLUGINS
 }
 
-fn is_boolean_plugin_expr(expr: &str, bool_plugins: &HashSet<String>) -> bool {
-    let Some(plugin_name) = extract_plugin_call_name(expr) else {
-        return false;
-    };
-
-    bool_plugins.contains(plugin_name.as_str())
-        || EXTRA_BOOLEAN_PLUGINS
-            .get()
-            .is_some_and(|extra| extra.contains(plugin_name.as_str()))
-}
-
 fn suggest_boolean_rewrite(
-    expr: &str,
+    ast: &parser::assertion_ast::AssertionExpr,
     bool_plugins: &HashSet<String>,
     level: OptimizeLevel,
 ) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Advisory) {
         return None;
     }
-    let (lhs, rhs) = expr.split_once("==")?;
-    let lhs = lhs.trim();
-    let rhs = rhs.trim();
+    let parser::assertion_ast::AssertionExpr::Binary {
+        op, left, right, ..
+    } = ast
+    else {
+        return None;
+    };
+    (*op == parser::assertion_ast::BinaryOp::Eq).then_some(())?;
+    boolean_comparison_rewrite(left, right, bool_plugins, true)
+}
 
-    if is_boolean_plugin_expr(lhs, bool_plugins) && rhs == "true" {
-        return Some((rule_ids::B001, lhs.to_string()));
-    }
-    if is_boolean_plugin_expr(lhs, bool_plugins) && rhs == "false" {
-        return Some((rule_ids::B002, format!("!{}", lhs)));
-    }
-    if lhs == "true" && is_boolean_plugin_expr(rhs, bool_plugins) {
-        return Some((rule_ids::B003, rhs.to_string()));
-    }
-    if lhs == "false" && is_boolean_plugin_expr(rhs, bool_plugins) {
-        return Some((rule_ids::B004, format!("!{}", rhs)));
+fn boolean_comparison_rewrite(
+    left: &parser::assertion_ast::AssertionExpr,
+    right: &parser::assertion_ast::AssertionExpr,
+    bool_plugins: &HashSet<String>,
+    equal: bool,
+) -> Option<(RuleId, String)> {
+    use parser::assertion_ast::{AssertionExpr, Expr, Literal};
+
+    fn plugin_name(expr: &AssertionExpr) -> Option<&str> {
+        match expr {
+            AssertionExpr::Atom(Expr::PluginCall { name, .. }) => Some(name),
+            _ => None,
+        }
     }
 
-    None
+    fn literal(expr: &AssertionExpr) -> Option<bool> {
+        match expr {
+            AssertionExpr::Atom(Expr::Literal(Literal::Bool(value))) => Some(*value),
+            _ => None,
+        }
+    }
+
+    let known_plugin = |expr: &AssertionExpr| {
+        plugin_name(expr).is_some_and(|name| {
+            bool_plugins.contains(name)
+                || EXTRA_BOOLEAN_PLUGINS
+                    .get()
+                    .is_some_and(|extra| extra.contains(name))
+        })
+    };
+    let (plugin, value, plugin_left) = if known_plugin(left) {
+        (left, literal(right)?, true)
+    } else if known_plugin(right) {
+        (right, literal(left)?, false)
+    } else {
+        return None;
+    };
+    let (rule, negate) = match (equal, value, plugin_left) {
+        (true, true, true) => (rule_ids::B001, false),
+        (true, false, true) => (rule_ids::B002, true),
+        (true, true, false) => (rule_ids::B003, false),
+        (true, false, false) => (rule_ids::B004, true),
+        (false, true, true) => (rule_ids::B013, true),
+        (false, false, true) => (rule_ids::B014, false),
+        (false, true, false) => (rule_ids::B015, true),
+        (false, false, false) => (rule_ids::B016, false),
+    };
+    let rendered = render_expr(plugin);
+    Some((
+        rule,
+        if negate {
+            format!("!{rendered}")
+        } else {
+            rendered
+        },
+    ))
 }
 
 fn suggest_not_not_rewrite(
-    expr: &str,
+    ast: &parser::assertion_ast::AssertionExpr,
     bool_plugins: &HashSet<String>,
     level: OptimizeLevel,
 ) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Safe) {
         return None;
     }
-    let trimmed = expr.trim();
-    if !trimmed.starts_with("not not ") {
+    let parser::assertion_ast::AssertionExpr::NotNot(inner) = ast else {
         return None;
-    }
+    };
+    boolean_plugin_ast(inner, bool_plugins).then(|| (rule_ids::B017, render_expr(inner)))
+}
 
-    let inner = trimmed[8..].trim();
-    if is_boolean_plugin_expr(inner, bool_plugins) {
-        return Some((rule_ids::B017, inner.to_string()));
-    }
+fn boolean_plugin_ast(
+    expr: &parser::assertion_ast::AssertionExpr,
+    bool_plugins: &HashSet<String>,
+) -> bool {
+    use parser::assertion_ast::{AssertionExpr, Expr};
 
-    None
+    matches!(expr, AssertionExpr::Atom(Expr::PluginCall { name, .. }) if
+        bool_plugins.contains(name)
+            || EXTRA_BOOLEAN_PLUGINS.get().is_some_and(|extra| extra.contains(name)))
 }
 
 fn suggest_inequality_rewrite(
-    expr: &str,
+    ast: &parser::assertion_ast::AssertionExpr,
     bool_plugins: &HashSet<String>,
     level: OptimizeLevel,
 ) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Advisory) {
         return None;
     }
-    let (lhs, rhs) = expr.split_once("!=")?;
-    let lhs = lhs.trim();
-    let rhs = rhs.trim();
-
-    if is_boolean_plugin_expr(lhs, bool_plugins) && rhs == "true" {
-        return Some((rule_ids::B013, format!("!{}", lhs)));
-    }
-    if is_boolean_plugin_expr(lhs, bool_plugins) && rhs == "false" {
-        return Some((rule_ids::B014, lhs.to_string()));
-    }
-    if lhs == "true" && is_boolean_plugin_expr(rhs, bool_plugins) {
-        return Some((rule_ids::B015, format!("!{}", rhs)));
-    }
-    if lhs == "false" && is_boolean_plugin_expr(rhs, bool_plugins) {
-        return Some((rule_ids::B016, rhs.to_string()));
-    }
-
-    None
+    let parser::assertion_ast::AssertionExpr::Binary {
+        op, left, right, ..
+    } = ast
+    else {
+        return None;
+    };
+    (*op == parser::assertion_ast::BinaryOp::Ne).then_some(())?;
+    boolean_comparison_rewrite(left, right, bool_plugins, false)
 }
 
-fn suggest_redundant_parens(expr: &str, level: OptimizeLevel) -> Option<(RuleId, String)> {
+fn suggest_redundant_parens(
+    ast: &parser::assertion_ast::AssertionExpr,
+    level: OptimizeLevel,
+) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Layout) {
         return None;
     }
-    let trimmed = expr.trim();
-    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+    let parser::assertion_ast::AssertionExpr::Paren(inner) = ast else {
         return None;
-    }
-
-    let inner = &trimmed[1..trimmed.len() - 1].trim();
-    if inner.is_empty() {
-        return None;
-    }
-
-    let mut depth = 0i32;
-    for c in inner.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return None;
-    }
-
-    Some((rule_ids::P002, inner.to_string()))
+    };
+    Some((rule_ids::P002, render_expr(inner)))
 }
 
 fn suggest_double_negation_rewrite(
-    expr: &str,
+    ast: &parser::assertion_ast::AssertionExpr,
     bool_plugins: &HashSet<String>,
     level: OptimizeLevel,
 ) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Safe) {
         return None;
     }
-    let trimmed = expr.trim();
-    if !trimmed.starts_with("!!") {
+    let parser::assertion_ast::AssertionExpr::Not(inner) = ast else {
         return None;
-    }
-
-    let inner = trimmed[2..].trim();
-    if is_boolean_plugin_expr(inner, bool_plugins) {
-        return Some((rule_ids::B017, inner.to_string()));
-    }
-
-    None
-}
-
-fn replace_outside_string_literals(expr: &str, needle: &str, replacement: &str) -> Option<String> {
-    let mut result = String::with_capacity(expr.len());
-    let mut in_quotes = false;
-    let mut quote_char = '\0';
-    let mut escaped = false;
-    let mut replaced = false;
-    let mut chars = expr.char_indices().peekable();
-
-    while let Some((i, c)) = chars.next() {
-        if in_quotes {
-            result.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == quote_char {
-                in_quotes = false;
-            }
-            continue;
-        }
-
-        if c == '"' || c == '\'' {
-            in_quotes = true;
-            quote_char = c;
-            result.push(c);
-            continue;
-        }
-
-        if expr[i..].starts_with(needle) {
-            result.push_str(replacement);
-            replaced = true;
-            let end = i + needle.len();
-            while let Some(&(j, _)) = chars.peek() {
-                if j < end {
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        result.push(c);
-    }
-
-    if replaced { Some(result) } else { None }
+    };
+    let parser::assertion_ast::AssertionExpr::Not(inner) = &**inner else {
+        return None;
+    };
+    boolean_plugin_ast(inner, bool_plugins).then(|| (rule_ids::B017, render_expr(inner)))
 }
 
 fn suggest_operator_canonicalization(expr: &str, level: OptimizeLevel) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Layout) {
         return None;
     }
-    for (alias, canonical) in [
-        (" startswith ", " startsWith "),
-        (" endswith ", " endsWith "),
-    ] {
-        if let Some(rewritten) = replace_outside_string_literals(expr, alias, canonical) {
-            return Some((rule_ids::N001, rewritten));
-        }
-    }
-    let is_operator_grammar = !matches!(
-        parser::assertion_ast::parse_assertion(expr.trim()),
-        parser::assertion_ast::AssertionExpr::Raw(_)
-    );
-    if !is_operator_grammar {
+    let tokens = parser::tokenizer::tokenize_assertion(expr);
+    if tokens
+        .iter()
+        .any(|token| matches!(token.kind, parser::tokenizer::TokenKind::Pipe))
+    {
         return None;
     }
-    for (alias, canonical) in [
-        (" startswith(", " startsWith("),
-        (" endswith(", " endsWith("),
-    ] {
-        if let Some(rewritten) = replace_outside_string_literals(expr, alias, canonical) {
-            return Some((rule_ids::N001, rewritten));
+    let token = tokens.into_iter().find(|token| {
+        matches!(
+            &token.kind,
+            parser::tokenizer::TokenKind::Op(name)
+                if matches!(name.as_str(), "startswith" | "endswith")
+        ) && expr[..token.byte_span.start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+    })?;
+    let (alias, canonical) = match &token.kind {
+        parser::tokenizer::TokenKind::Op(name) if name == "startswith" => {
+            ("startswith", "startsWith")
         }
-    }
-    None
-}
-
-fn parse_literal(expr: &str) -> Option<serde_json::Value> {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() {
+        parser::tokenizer::TokenKind::Op(name) if name == "endswith" => ("endswith", "endsWith"),
+        _ => return None,
+    };
+    let range = token.byte_span;
+    if &expr[range.start..range.end] != alias {
         return None;
     }
 
-    if trimmed == "true" {
-        return Some(serde_json::Value::Bool(true));
-    }
-    if trimmed == "false" {
-        return Some(serde_json::Value::Bool(false));
-    }
-    if trimmed == "null" {
-        return Some(serde_json::Value::Null);
-    }
-
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        return serde_json::from_str(trimmed).ok();
-    }
-
-    if let Ok(i) = trimmed.parse::<i64>() {
-        return Some(serde_json::Value::Number(serde_json::Number::from(i)));
-    }
-
-    if let Ok(f) = trimmed.parse::<f64>() {
-        return serde_json::Number::from_f64(f).map(serde_json::Value::Number);
-    }
-
-    None
+    let mut rewritten = String::with_capacity(expr.len() + 1);
+    rewritten.push_str(&expr[..range.start]);
+    rewritten.push_str(canonical);
+    rewritten.push_str(&expr[range.end..]);
+    Some((rule_ids::N001, rewritten))
 }
 
-fn suggest_constant_folding(expr: &str, level: OptimizeLevel) -> Option<(RuleId, String)> {
+fn suggest_constant_folding(
+    ast: &parser::assertion_ast::AssertionExpr,
+    level: OptimizeLevel,
+) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Aggressive) {
         return None;
     }
-    let operators = ["==", "!=", ">=", "<=", ">", "<"];
-    for op in operators {
-        let Some(idx) = expr.find(op) else {
-            continue;
-        };
+    use parser::assertion_ast::{AssertionExpr, BinaryOp, Expr, Literal};
 
-        let lhs_raw = expr[..idx].trim();
-        let rhs_raw = expr[idx + op.len()..].trim();
-        if lhs_raw.is_empty() || rhs_raw.is_empty() {
-            continue;
+    fn literal_value(expr: &AssertionExpr) -> Option<serde_json::Value> {
+        let AssertionExpr::Atom(Expr::Literal(literal)) = expr else {
+            return None;
+        };
+        match literal {
+            Literal::Bool(value) => Some(serde_json::Value::Bool(*value)),
+            Literal::Number(value) => serde_json::from_str(value).ok(),
+            Literal::Str(value) => Some(serde_json::Value::String(value.clone())),
+            Literal::Null => Some(serde_json::Value::Null),
         }
-
-        let Some(lhs) = parse_literal(lhs_raw) else {
-            continue;
-        };
-        let Some(rhs) = parse_literal(rhs_raw) else {
-            continue;
-        };
-
-        let folded = match op {
-            "==" => Some(lhs == rhs),
-            "!=" => Some(lhs != rhs),
-            ">" | "<" | ">=" | "<=" => compare_literal_numbers(&lhs, &rhs, op),
-            _ => None,
-        }?;
-
-        return Some((rule_ids::B006, folded.to_string()));
     }
 
-    None
+    let AssertionExpr::Binary {
+        op, left, right, ..
+    } = ast
+    else {
+        return None;
+    };
+    let lhs = literal_value(left)?;
+    let rhs = literal_value(right)?;
+    let folded = match op {
+        BinaryOp::Eq => Some(lhs == rhs),
+        BinaryOp::Ne => Some(lhs != rhs),
+        BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le => {
+            compare_literal_numbers(&lhs, &rhs, op.as_str())
+        }
+        _ => None,
+    }?;
+    Some((rule_ids::B006, folded.to_string()))
 }
 
 fn compare_literal_numbers(
@@ -804,85 +740,66 @@ fn compare_literal_numbers(
     })
 }
 
-fn is_idempotent_expr(expr: &str, signatures: &HashMap<String, PluginSignature>) -> bool {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
+fn is_idempotent_expr(
+    expr: &parser::assertion_ast::AssertionExpr,
+    signatures: &HashMap<String, PluginSignature>,
+) -> bool {
+    use parser::assertion_ast::{AssertionExpr, Expr};
 
-    if parse_literal(trimmed).is_some() {
-        return true;
+    match expr {
+        AssertionExpr::Paren(inner) => is_idempotent_expr(inner, signatures),
+        AssertionExpr::Atom(Expr::JqPath(path)) => !path.is_empty(),
+        AssertionExpr::Atom(Expr::Variable(_) | Expr::TemplateVar(_)) => true,
+        AssertionExpr::Atom(Expr::PluginCall { name, .. }) => signatures
+            .get(name)
+            .is_some_and(|signature| signature.idempotent),
+        AssertionExpr::Atom(Expr::As(inner, _)) => match &**inner {
+            Expr::JqPath(path) => !path.is_empty(),
+            Expr::Variable(_) | Expr::TemplateVar(_) => true,
+            Expr::PluginCall { name, .. } => signatures
+                .get(name)
+                .is_some_and(|signature| signature.idempotent),
+            _ => false,
+        },
+        _ => false,
     }
-
-    if (trimmed.starts_with("{{") && trimmed.ends_with("}}"))
-        || trimmed.starts_with('$')
-        || trimmed.starts_with('.')
-    {
-        return true;
-    }
-
-    if trimmed.starts_with('(') && trimmed.ends_with(')') && trimmed.len() >= 2 {
-        return is_idempotent_expr(&trimmed[1..trimmed.len() - 1], signatures);
-    }
-
-    if let Some(plugin_name) = extract_plugin_call_name(trimmed) {
-        return signatures
-            .get(plugin_name.as_str())
-            .is_some_and(|sig| sig.idempotent);
-    }
-
-    false
 }
 
 fn suggest_reflexive_idempotent(
-    expr: &str,
+    ast: &parser::assertion_ast::AssertionExpr,
     signatures: &HashMap<String, PluginSignature>,
     level: OptimizeLevel,
 ) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Aggressive) {
         return None;
     }
-    let (_op, lhs, rhs, rule_id, result) = if let Some((l, r)) = expr.split_once("==") {
-        ("==", l, r, rule_ids::B007, "true")
-    } else if let Some((l, r)) = expr.split_once("!=") {
-        ("!=", l, r, rule_ids::B008, "false")
-    } else {
+    let parser::assertion_ast::AssertionExpr::Binary {
+        op, left, right, ..
+    } = ast
+    else {
         return None;
     };
-
-    let lhs = lhs.trim();
-    let rhs = rhs.trim();
-
-    if lhs.is_empty() || rhs.is_empty() || lhs != rhs {
+    let (rule_id, result) = match op {
+        parser::assertion_ast::BinaryOp::Eq => (rule_ids::B007, "true"),
+        parser::assertion_ast::BinaryOp::Ne => (rule_ids::B008, "false"),
+        _ => return None,
+    };
+    if left != right {
         return None;
     }
 
-    if parse_literal(lhs).is_some() && parse_literal(rhs).is_some() {
+    if matches!(
+        &**left,
+        parser::assertion_ast::AssertionExpr::Atom(parser::assertion_ast::Expr::Literal(_))
+    ) {
         return None;
     }
 
-    if !is_idempotent_expr(lhs, signatures) {
+    if !is_idempotent_expr(left, signatures) {
         return None;
     }
 
     Some((rule_id, result.to_string()))
-}
-
-fn if_parts(ast: &parser::assertion_ast::AssertionExpr) -> Option<(String, String, String)> {
-    use parser::assertion_ast::AssertionExpr;
-
-    match ast {
-        AssertionExpr::IfThenElse {
-            condition,
-            then_branch,
-            else_branch,
-        } => Some((
-            render_expr(condition),
-            render_expr(then_branch),
-            render_expr(else_branch),
-        )),
-        _ => None,
-    }
 }
 
 fn suggest_dead_branch_elimination(
@@ -892,17 +809,22 @@ fn suggest_dead_branch_elimination(
     if !level.is_enabled(OptimizeLevel::Safe) {
         return None;
     }
-    let (condition, then_expr, else_expr) = if_parts(ast)?;
-
-    if condition == "true" {
-        return Some((rule_ids::I001, then_expr));
-    }
-
-    if condition == "false" {
-        return Some((rule_ids::I001, else_expr));
-    }
-
-    None
+    let parser::assertion_ast::AssertionExpr::IfThenElse {
+        condition,
+        then_branch,
+        else_branch,
+    } = ast
+    else {
+        return None;
+    };
+    let condition = match &**condition {
+        parser::assertion_ast::AssertionExpr::Atom(parser::assertion_ast::Expr::Literal(
+            parser::assertion_ast::Literal::Bool(value),
+        )) => *value,
+        _ => return None,
+    };
+    let branch = if condition { then_branch } else { else_branch };
+    Some((rule_ids::I001, render_expr(branch)))
 }
 
 fn suggest_branch_merging(
@@ -912,13 +834,15 @@ fn suggest_branch_merging(
     if !level.is_enabled(OptimizeLevel::Advisory) {
         return None;
     }
-    let (_condition, then_expr, else_expr) = if_parts(ast)?;
-
-    if then_expr == else_expr {
-        return Some((rule_ids::I002, then_expr));
-    }
-
-    None
+    let parser::assertion_ast::AssertionExpr::IfThenElse {
+        then_branch,
+        else_branch,
+        ..
+    } = ast
+    else {
+        return None;
+    };
+    (then_branch == else_branch).then(|| (rule_ids::I002, render_expr(then_branch)))
 }
 
 fn suggest_nested_if_simplification(
@@ -943,13 +867,21 @@ fn suggest_nested_if_simplification(
         AssertionExpr::Paren(inner) => &**inner,
         other => other,
     };
-    let (inner_cond, inner_then, _inner_else) = if_parts(inner)?;
-    let (outer_cond, else_expr) = (render_expr(condition), render_expr(else_branch));
+    let AssertionExpr::IfThenElse {
+        condition: inner_condition,
+        then_branch: inner_then,
+        ..
+    } = inner
+    else {
+        return None;
+    };
 
-    if outer_cond == inner_cond {
+    if render_expr(condition) == render_expr(inner_condition) {
         let result = format!(
             "if {} then {} else {} end",
-            outer_cond, inner_then, else_expr
+            render_expr(condition),
+            render_expr(inner_then),
+            render_expr(else_branch)
         );
         return Some((rule_ids::I003, result));
     }
@@ -964,38 +896,38 @@ fn suggest_boolean_simplification(
     if !level.is_enabled(OptimizeLevel::Advisory) {
         return None;
     }
-    let (condition, then_expr, else_expr) = if_parts(ast)?;
-
-    if then_expr == "true" && else_expr == "false" {
-        return Some((rule_ids::I004, condition));
-    }
-
-    None
+    let parser::assertion_ast::AssertionExpr::IfThenElse {
+        condition,
+        then_branch,
+        else_branch,
+    } = ast
+    else {
+        return None;
+    };
+    let is_bool = |expr: &parser::assertion_ast::AssertionExpr, value| {
+        matches!(expr, parser::assertion_ast::AssertionExpr::Atom(
+            parser::assertion_ast::Expr::Literal(parser::assertion_ast::Literal::Bool(actual))
+        ) if *actual == value)
+    };
+    (is_bool(then_branch, true) && is_bool(else_branch, false))
+        .then(|| (rule_ids::I004, render_expr(condition)))
 }
 
-fn needs_parens_for_prefix_not(expr: &str) -> bool {
-    use apif_parser::assertion_ast::AssertionExpr;
-
-    let parsed = parser::assertion_ast::parse_assertion(expr.trim());
-    let reduced = parser::assertion_ast::remove_redundant_parens(&parsed);
-
-    !matches!(reduced, AssertionExpr::Atom(_))
+fn needs_parens_for_prefix_not_ast(expr: &parser::assertion_ast::AssertionExpr) -> bool {
+    let reduced = parser::assertion_ast::remove_redundant_parens(expr);
+    !matches!(reduced, parser::assertion_ast::AssertionExpr::Atom(_))
 }
 
-fn negate_condition_expr(condition: &str) -> String {
-    if let Some(negated) = negate_comparison_expr(condition) {
+fn negate_condition_expr(condition: &parser::assertion_ast::AssertionExpr) -> String {
+    if let Some(negated) = negate_comparison_ast(condition) {
         return negated;
     }
 
-    let c = condition.trim();
-    if c.starts_with('(') && c.ends_with(')') {
-        return format!("!{}", c);
-    }
-
-    if needs_parens_for_prefix_not(c) {
-        format!("!({})", c)
+    let rendered = render_expr(condition);
+    if needs_parens_for_prefix_not_ast(condition) {
+        format!("!({rendered})")
     } else {
-        format!("!{}", c)
+        format!("!{rendered}")
     }
 }
 
@@ -1006,13 +938,21 @@ fn suggest_condition_inversion(
     if !level.is_enabled(OptimizeLevel::Advisory) {
         return None;
     }
-    let (condition, then_expr, else_expr) = if_parts(ast)?;
-
-    if then_expr == "false" && else_expr == "true" {
-        Some((rule_ids::I005, negate_condition_expr(&condition)))
-    } else {
-        None
-    }
+    let parser::assertion_ast::AssertionExpr::IfThenElse {
+        condition,
+        then_branch,
+        else_branch,
+    } = ast
+    else {
+        return None;
+    };
+    let is_bool = |expr: &parser::assertion_ast::AssertionExpr, value| {
+        matches!(expr, parser::assertion_ast::AssertionExpr::Atom(
+            parser::assertion_ast::Expr::Literal(parser::assertion_ast::Literal::Bool(actual))
+        ) if *actual == value)
+    };
+    (is_bool(then_branch, false) && is_bool(else_branch, true))
+        .then(|| (rule_ids::I005, negate_condition_expr(condition)))
 }
 
 fn bool_literal(expr: &parser::assertion_ast::AssertionExpr) -> Option<bool> {
@@ -1069,176 +1009,89 @@ fn suggest_plugin_length_simplification(
     if !level.is_enabled(OptimizeLevel::Advisory) {
         return None;
     }
-    fn extract_len_inner(s: &str) -> Option<&str> {
-        let rest = s.strip_prefix("@len(")?;
-        let mut depth = 1usize;
-        for (i, c) in rest.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return if i == rest.len() - 1 {
-                            Some(&rest[..i])
-                        } else {
-                            None
-                        };
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+    use parser::assertion_ast::{AssertionExpr, BinaryOp, Expr, Literal, parse_assertion};
+
+    let AssertionExpr::Binary {
+        op, left, right, ..
+    } = parse_assertion(expr.trim())
+    else {
+        return None;
+    };
+    let is_zero = |node: &AssertionExpr| matches!(node, AssertionExpr::Atom(Expr::Literal(Literal::Number(n))) if n == "0");
+    let (plugin, len_on_left) = if is_zero(&right) {
+        (&*left, true)
+    } else if is_zero(&left) {
+        (&*right, false)
+    } else {
+        return None;
+    };
+    let AssertionExpr::Atom(Expr::PluginCall {
+        name,
+        args,
+        closed: true,
+    }) = plugin
+    else {
+        return None;
+    };
+    if name != "len" {
+        return None;
     }
-
-    fn rewrite_len_zero_cmp(
-        op: &str,
-        inner: &str,
-        len_on_left: bool,
-        level: OptimizeLevel,
-    ) -> Option<String> {
-        let folds_to_a_constant = level.is_enabled(OptimizeLevel::Aggressive);
-        match (op, len_on_left) {
-            ("==", _) => Some(format!("@is_empty({})", inner)),
-            ("<=", true) => Some(format!("@is_empty({})", inner)),
-            ("<=", false) => folds_to_a_constant.then(|| "true".to_string()),
-            ("!=", _) => Some(format!("@len({}) > 0", inner)),
-            (">", true) => None,
-            (">", false) => folds_to_a_constant.then(|| "false".to_string()),
-            ("<", true) => folds_to_a_constant.then(|| "false".to_string()),
-            ("<", false) => None,
-            _ => None,
+    let [arg] = args.as_slice() else {
+        return None;
+    };
+    let argument = render_expr(arg);
+    let rewrite = match (op, len_on_left) {
+        (BinaryOp::Eq, _) => Some(format!("@is_empty({argument})")),
+        (BinaryOp::Le, true) => Some(format!("@is_empty({argument})")),
+        (BinaryOp::Le, false) if level.is_enabled(OptimizeLevel::Aggressive) => {
+            Some("true".to_string())
         }
-    }
-
-    let expr = expr.trim();
-
-    let operators = [
-        (" == ", "=="),
-        (" != ", "!="),
-        (" > ", ">"),
-        (" < ", "<"),
-        (" <= ", "<="),
-    ];
-
-    for (op_str, op_name) in operators {
-        if let Some(op_pos) = expr.find(op_str) {
-            let left = expr[..op_pos].trim();
-            let right = expr[op_pos + op_str.len()..].trim();
-
-            if right == "0"
-                && let Some(inner) = extract_len_inner(left)
-            {
-                return rewrite_len_zero_cmp(op_name, inner, true, level)
-                    .map(|rewrite| (rule_ids::P001, rewrite));
-            }
-
-            if left == "0"
-                && let Some(inner) = extract_len_inner(right)
-            {
-                return rewrite_len_zero_cmp(op_name, inner, false, level)
-                    .map(|rewrite| (rule_ids::P001, rewrite));
-            }
+        (BinaryOp::Ne, _) => Some(format!("@len({argument}) > 0")),
+        (BinaryOp::Gt, false) if level.is_enabled(OptimizeLevel::Aggressive) => {
+            Some("false".to_string())
         }
-    }
-
-    None
+        (BinaryOp::Lt, true) if level.is_enabled(OptimizeLevel::Aggressive) => {
+            Some("false".to_string())
+        }
+        _ => None,
+    }?;
+    Some((rule_ids::P001, rewrite))
 }
 
 fn suggest_type_aware_numeric_comparison(
-    expr: &str,
+    ast: &parser::assertion_ast::AssertionExpr,
     level: OptimizeLevel,
 ) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Aggressive) {
         return None;
     }
     let signatures = plugin_signatures();
-    let trimmed = expr.trim();
+    use parser::assertion_ast::{AssertionExpr, BinaryOp, Expr, Literal};
 
-    let (left, right) = if let Some(idx) = trimmed.find(">=") {
-        (trimmed[..idx].trim(), trimmed[idx + 2..].trim())
-    } else {
-        let idx = trimmed.find("<=")?;
-        (trimmed[..idx].trim(), trimmed[idx + 2..].trim())
+    let AssertionExpr::Binary {
+        op, left, right, ..
+    } = ast
+    else {
+        return None;
     };
-
-    let plugin_call = if right == "0" {
+    if !matches!(op, BinaryOp::Ge | BinaryOp::Le) {
+        return None;
+    }
+    let is_zero = |node: &AssertionExpr| matches!(node, AssertionExpr::Atom(Expr::Literal(Literal::Number(n))) if n == "0");
+    let plugin = if is_zero(right) {
         left
-    } else if left == "0" {
+    } else if is_zero(left) {
         right
     } else {
         return None;
     };
-
-    if let Some(plugin_name) = extract_plugin_call_name(plugin_call)
-        && let Some(sig) = signatures.get(plugin_name.as_str())
-        && sig.return_type == TypeInfo::UInt
-    {
-        Some((rule_ids::T001, "true".to_string()))
-    } else {
-        None
-    }
-}
-
-fn top_level_positions(expr: &str, op: &str) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let bytes = expr.as_bytes();
-
-    for (i, ch) in expr.char_indices() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' => depth -= 1,
-            _ if depth == 0 && bytes[i..].starts_with(op.as_bytes()) => out.push(i),
-            _ => {}
-        }
-    }
-    out
-}
-
-fn split_call_args(after_open_paren: &str) -> Option<(&str, &str)> {
-    let mut parens = 0i32;
-    let mut brackets = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-
-    for (i, ch) in after_open_paren.char_indices() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => parens += 1,
-            '[' | '{' => brackets += 1,
-            ']' | '}' => brackets = (brackets - 1).max(0),
-            ')' if parens == 0 && brackets == 0 => {
-                return Some((&after_open_paren[..i], after_open_paren[i + 1..].trim()));
-            }
-            ')' => parens = (parens - 1).max(0),
-            _ => {}
-        }
-    }
-    None
+    let AssertionExpr::Atom(Expr::PluginCall { name, .. }) = &**plugin else {
+        return None;
+    };
+    signatures
+        .get(name)
+        .is_some_and(|sig| sig.return_type == TypeInfo::UInt)
+        .then(|| (rule_ids::T001, "true".to_string()))
 }
 
 fn suggest_comparison_negation(
@@ -1257,7 +1110,10 @@ fn suggest_comparison_negation(
         AssertionExpr::Paren(p) => &**p,
         other => other,
     };
-    let AssertionExpr::Binary { op, left, right } = inner else {
+    let AssertionExpr::Binary {
+        op, left, right, ..
+    } = inner
+    else {
         return None;
     };
     let negated = match op {
@@ -1271,63 +1127,66 @@ fn suggest_comparison_negation(
     };
     let rewritten = parser::assertion_ast::assertion_to_string(&AssertionExpr::Binary {
         op: negated,
+        operator_byte_range: None,
         left: left.clone(),
         right: right.clone(),
     });
     Some((rule_ids::N002, rewritten))
 }
 
-fn negate_comparison_expr(inner: &str) -> Option<String> {
-    let negations = [
-        (" == ", " != "),
-        (" != ", " == "),
-        (" > ", " <= "),
-        (" < ", " >= "),
-        (" >= ", " < "),
-        (" <= ", " > "),
-    ];
+fn negate_comparison_ast(expr: &parser::assertion_ast::AssertionExpr) -> Option<String> {
+    use parser::assertion_ast::{AssertionExpr, BinaryOp};
 
-    for (op, neg_op) in negations {
-        if let Some(&op_pos) = top_level_positions(inner, op).first() {
-            let left = inner[..op_pos].trim();
-            let right = inner[op_pos + op.len()..].trim();
-
-            if !left.is_empty() && !right.is_empty() {
-                return Some(format!("{}{}{}", left, neg_op, right));
-            }
-        }
-    }
-
-    None
+    let AssertionExpr::Binary {
+        op, left, right, ..
+    } = expr
+    else {
+        return None;
+    };
+    let negated = match op {
+        BinaryOp::Eq => BinaryOp::Ne,
+        BinaryOp::Ne => BinaryOp::Eq,
+        BinaryOp::Gt => BinaryOp::Le,
+        BinaryOp::Lt => BinaryOp::Ge,
+        BinaryOp::Ge => BinaryOp::Lt,
+        BinaryOp::Le => BinaryOp::Gt,
+        _ => return None,
+    };
+    Some(parser::assertion_ast::assertion_to_string(
+        &AssertionExpr::Binary {
+            op: negated,
+            operator_byte_range: None,
+            left: left.clone(),
+            right: right.clone(),
+        },
+    ))
 }
 
 fn suggest_redundant_type_cast(
-    expr: &str,
+    ast: &parser::assertion_ast::AssertionExpr,
     signatures: &HashMap<String, PluginSignature>,
     level: OptimizeLevel,
 ) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Safe) {
         return None;
     }
-    let colon_pos = expr.rfind(':')?;
-    if colon_pos == 0 {
-        return None;
-    }
+    use parser::assertion_ast::{AssertionExpr, Expr};
 
-    let cast_type_name = &expr[colon_pos + 1..];
-    let inner_expr = expr[..colon_pos].trim();
-
-    let cast_type_end = cast_type_name
-        .find(|c: char| !c.is_alphanumeric() && c != '_')
-        .unwrap_or(cast_type_name.len());
-    let cast_type_name = &cast_type_name[..cast_type_end];
-    if cast_type_name.is_empty() {
-        return None;
-    }
-
+    let (inner, cast_type_name, suffix) = match ast {
+        AssertionExpr::Atom(Expr::As(inner, cast_type_name)) => (&**inner, cast_type_name, None),
+        AssertionExpr::Binary {
+            op, left, right, ..
+        } => {
+            let AssertionExpr::Atom(Expr::As(inner, cast_type_name)) = &**left else {
+                return None;
+            };
+            (&**inner, cast_type_name, Some((op, &**right)))
+        }
+        _ => return None,
+    };
+    let inner_expr = render_expr(&AssertionExpr::Atom(inner.clone()));
     let cast_type = TypeInfo::parse_type_name(cast_type_name)?;
-
-    let inner_tokens = parser::tokenizer::tokenize_assertion(inner_expr);
+    let inner_tokens = parser::tokenizer::tokenize_assertion(&inner_expr);
     let empty_vars = std::collections::HashMap::new();
     let inner_type = apif_semantics::infer_type_from_tokens(&inner_tokens, signatures, &empty_vars);
 
@@ -1345,70 +1204,76 @@ fn suggest_redundant_type_cast(
         return None;
     }
 
-    let after_colon = &expr[colon_pos + 1..];
-    let rest = after_colon[cast_type_name.len()..].trim();
-
-    let rewritten = if rest.is_empty() {
-        inner_expr.to_string()
+    let rewritten = if let Some((op, right)) = suffix {
+        format!("{} {} {}", inner_expr, op.as_str(), render_expr(right))
     } else {
-        format!("{} {}", inner_expr, rest)
+        inner_expr
     };
 
     Some((rule_ids::T002, rewritten))
 }
 
-fn suggest_deprecated_plugin_rename(
+fn suggest_empty_plugin_simplification(
     expr: &str,
-    signatures: &HashMap<String, PluginSignature>,
     level: OptimizeLevel,
 ) -> Option<(RuleId, String)> {
     if !level.is_enabled(OptimizeLevel::Safe) {
         return None;
     }
-    let trimmed = expr.trim();
+    use parser::assertion_ast::{AssertionExpr, BinaryOp, Expr, Literal};
 
-    if let Some(inner) = trimmed.strip_prefix("!@is_empty(")
-        && let Some((args, rest)) = split_call_args(inner)
-        && rest.is_empty()
-    {
-        return Some((rule_ids::R002, format!("@has_value({})", args)));
-    }
-
-    if let Some(inner) = trimmed.strip_prefix("@is_empty(")
-        && let Some((args, rest)) = split_call_args(inner)
-        && rest == "== false"
-    {
-        return Some((rule_ids::R002, format!("@has_value({})", args)));
-    }
-
-    if let Some(inner) = trimmed.strip_prefix("false == @is_empty(")
-        && let Some((args, rest)) = split_call_args(inner)
-        && rest.is_empty()
-    {
-        return Some((rule_ids::R002, format!("@has_value({})", args)));
-    }
-
-    for (name, sig) in signatures {
-        let Some(replacement) = sig.replacement else {
-            continue;
-        };
-        let at_name = format!("@{}", name);
-        if let Some(rest) = trimmed.strip_prefix(&at_name)
-            && rest.starts_with('(')
-        {
-            return Some((rule_ids::R001, format!("@{}{}", replacement, rest)));
+    fn call(expr: &AssertionExpr) -> Option<(&str, &[AssertionExpr], bool)> {
+        match expr {
+            AssertionExpr::Atom(Expr::PluginCall {
+                name, args, closed, ..
+            }) => Some((name, args, *closed)),
+            _ => None,
         }
-        let not_at_name = format!("!@{}", name);
-        if let Some(rest) = trimmed.strip_prefix(&not_at_name)
-            && let Some(inner) = rest.strip_prefix('(')
-            && let Some((args, after)) = split_call_args(inner)
-            && after.is_empty()
+    }
+
+    fn has_value(args: &[AssertionExpr]) -> String {
+        render_expr(&AssertionExpr::Atom(Expr::PluginCall {
+            name: "has_value".to_string(),
+            args: args.to_vec(),
+            closed: true,
+        }))
+    }
+
+    let parsed = parser::assertion_ast::parse_assertion(expr.trim());
+    match &parsed {
+        AssertionExpr::Not(inner)
+            if call(inner).is_some_and(|(name, _, closed)| name == "is_empty" && closed) =>
         {
-            if replacement == "is_empty" {
-                return Some((rule_ids::R002, format!("@has_value({})", args)));
-            }
-            return Some((rule_ids::R001, format!("!@{}{}", replacement, rest)));
+            let (_, args, _) = call(inner)?;
+            return Some((rule_ids::R002, has_value(args)));
         }
+        AssertionExpr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+            ..
+        } if matches!(
+            &**right,
+            AssertionExpr::Atom(Expr::Literal(Literal::Bool(false)))
+        ) && call(left).is_some_and(|(name, _, closed)| name == "is_empty" && closed) =>
+        {
+            let (_, args, _) = call(left)?;
+            return Some((rule_ids::R002, has_value(args)));
+        }
+        AssertionExpr::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+            ..
+        } if matches!(
+            &**left,
+            AssertionExpr::Atom(Expr::Literal(Literal::Bool(false)))
+        ) && call(right).is_some_and(|(name, _, closed)| name == "is_empty" && closed) =>
+        {
+            let (_, args, _) = call(right)?;
+            return Some((rule_ids::R002, has_value(args)));
+        }
+        _ => {}
     }
 
     None
@@ -1427,6 +1292,14 @@ fn rewrite_assertion_expression_with_context(
 
     let trimmed = expr.trim();
     let parsed = parser::assertion_ast::parse_assertion(trimmed);
+    if matches!(
+        &parsed,
+        parser::assertion_ast::AssertionExpr::Paren(inner)
+            if matches!(inner.as_ref(), parser::assertion_ast::AssertionExpr::Raw(_))
+    ) && let Some((rule_id, rewrite)) = suggest_redundant_parens(&parsed, level)
+    {
+        return Some((rule_id, rewrite));
+    }
     let ast = match normalization_mode {
         #[cfg(test)]
         NormalizationMode::Conservative => parsed,
@@ -1458,28 +1331,14 @@ fn rewrite_assertion_expression_with_context(
 pub fn only_layout_differs(before: &str, after: &str) -> bool {
     fn tokens(text: &str) -> String {
         let mut out = String::with_capacity(text.len());
-        let mut quote: Option<char> = None;
-        let mut escaped = false;
-        for c in text.chars() {
-            match quote {
-                Some(open) => {
-                    out.push(c);
-                    if escaped {
-                        escaped = false;
-                    } else if c == '\\' {
-                        escaped = true;
-                    } else if c == open {
-                        quote = None;
-                    }
-                }
-                None => {
-                    if c == '"' || c == '\'' {
-                        quote = Some(c);
-                        out.push(c);
-                    } else if !c.is_whitespace() && c != '(' && c != ')' {
-                        out.push(c);
-                    }
-                }
+        for item in parser::text_scanner::TextScanner::new(
+            text,
+            parser::text_scanner::CommentRules::default(),
+        ) {
+            if item.state == parser::text_scanner::TextState::InString
+                || (!item.ch.is_whitespace() && !matches!(item.ch, '(' | ')'))
+            {
+                out.push(item.ch);
             }
         }
         out
@@ -1548,10 +1407,16 @@ fn rewrite_a_subexpression(
                     right: Box::new(r),
                 })
             }
-            AssertionExpr::Binary { op, left, right } => {
+            AssertionExpr::Binary {
+                op,
+                operator_byte_range,
+                left,
+                right,
+            } => {
                 let op = *op;
                 rebuild_pair(left, right, &move |l, r| AssertionExpr::Binary {
                     op,
+                    operator_byte_range: *operator_byte_range,
                     left: Box::new(l),
                     right: Box::new(r),
                 })
@@ -1622,19 +1487,19 @@ fn apply_rules_to_expression(
     bool_plugins: &HashSet<String>,
     level: OptimizeLevel,
 ) -> Option<(RuleId, String)> {
-    if let Some((rule_id, rewrite)) = suggest_boolean_rewrite(expr, bool_plugins, level) {
+    if let Some((rule_id, rewrite)) = suggest_boolean_rewrite(ast, bool_plugins, level) {
         return Some((rule_id, rewrite));
     }
 
-    if let Some((rule_id, rewrite)) = suggest_not_not_rewrite(expr, bool_plugins, level) {
+    if let Some((rule_id, rewrite)) = suggest_not_not_rewrite(ast, bool_plugins, level) {
         return Some((rule_id, rewrite));
     }
 
-    if let Some((rule_id, rewrite)) = suggest_inequality_rewrite(expr, bool_plugins, level) {
+    if let Some((rule_id, rewrite)) = suggest_inequality_rewrite(ast, bool_plugins, level) {
         return Some((rule_id, rewrite));
     }
 
-    if let Some((rule_id, rewrite)) = suggest_double_negation_rewrite(expr, bool_plugins, level) {
+    if let Some((rule_id, rewrite)) = suggest_double_negation_rewrite(ast, bool_plugins, level) {
         return Some((rule_id, rewrite));
     }
 
@@ -1642,15 +1507,15 @@ fn apply_rules_to_expression(
         return Some((rule_id, rewrite));
     }
 
-    if let Some((rule_id, rewrite)) = suggest_constant_folding(expr, level) {
+    if let Some((rule_id, rewrite)) = suggest_constant_folding(ast, level) {
         return Some((rule_id, rewrite));
     }
 
-    if let Some((rule_id, rewrite)) = suggest_reflexive_idempotent(expr, signatures, level) {
+    if let Some((rule_id, rewrite)) = suggest_reflexive_idempotent(ast, signatures, level) {
         return Some((rule_id, rewrite));
     }
 
-    if let Some((rule_id, rewrite)) = suggest_redundant_parens(expr, level) {
+    if let Some((rule_id, rewrite)) = suggest_redundant_parens(ast, level) {
         return Some((rule_id, rewrite));
     }
 
@@ -1682,15 +1547,15 @@ fn apply_rules_to_expression(
         return Some((rule_id, rewrite));
     }
 
-    if let Some((rule_id, rewrite)) = suggest_type_aware_numeric_comparison(expr, level) {
+    if let Some((rule_id, rewrite)) = suggest_type_aware_numeric_comparison(ast, level) {
         return Some((rule_id, rewrite));
     }
 
-    if let Some((rule_id, rewrite)) = suggest_redundant_type_cast(expr, signatures, level) {
+    if let Some((rule_id, rewrite)) = suggest_redundant_type_cast(ast, signatures, level) {
         return Some((rule_id, rewrite));
     }
 
-    if let Some((rule_id, rewrite)) = suggest_deprecated_plugin_rename(expr, signatures, level) {
+    if let Some((rule_id, rewrite)) = suggest_empty_plugin_simplification(expr, level) {
         return Some((rule_id, rewrite));
     }
 
@@ -1825,10 +1690,6 @@ pub fn collect_assertion_optimizations(
 mod tests {
     use super::*;
 
-    fn if_parts_of(expr: &str) -> Option<(String, String, String)> {
-        if_parts(&ast(expr))
-    }
-
     fn ast(expr: &str) -> parser::assertion_ast::AssertionExpr {
         parser::assertion_ast::remove_redundant_parens(&parser::assertion_ast::parse_assertion(
             expr.trim(),
@@ -1856,24 +1717,29 @@ mod tests {
     #[test]
     fn a_comparison_operator_inside_parens_is_not_the_top_level_one() {
         assert_eq!(
-            negate_comparison_expr("(.a == 1) != .b").as_deref(),
+            suggest_condition_inversion(
+                &parser::assertion_ast::parse_assertion(
+                    "if (.a == 1) != .b then false else true end",
+                ),
+                OptimizeLevel::Advisory,
+            )
+            .map(|(_, out)| out)
+            .as_deref(),
             Some("(.a == 1) == .b")
         );
     }
 
     #[test]
-    fn is_empty_rename_requires_its_own_parenthesis_to_close() {
-        let sigs = HashMap::new();
+    fn is_empty_simplification_requires_its_own_parenthesis_to_close() {
         assert_eq!(
-            suggest_deprecated_plugin_rename(
+            suggest_empty_plugin_simplification(
                 "@is_empty(.a) and @is_empty(.b) == false",
-                &sigs,
                 OptimizeLevel::Safe
             ),
             None
         );
         assert_eq!(
-            suggest_deprecated_plugin_rename("!@is_empty(.a) and .b", &sigs, OptimizeLevel::Safe),
+            suggest_empty_plugin_simplification("!@is_empty(.a) and .b", OptimizeLevel::Safe),
             None
         );
         for (input, expected) in [
@@ -1881,9 +1747,10 @@ mod tests {
             ("!@is_empty(.a)", "@has_value(.a)"),
             ("false == @is_empty(.a)", "@has_value(.a)"),
             ("!@is_empty(f(.a, g(.b)))", "@has_value(f(.a, g(.b)))"),
+            ("@is_empty([(.a), .b]) == false", "@has_value([(.a), .b])"),
         ] {
             assert_eq!(
-                suggest_deprecated_plugin_rename(input, &sigs, OptimizeLevel::Safe)
+                suggest_empty_plugin_simplification(input, OptimizeLevel::Safe)
                     .map(|(_, out)| out)
                     .as_deref(),
                 Some(expected),
@@ -1942,23 +1809,6 @@ mod tests {
                 "input: {input}"
             );
         }
-    }
-
-    #[test]
-    fn call_args_end_at_the_call_s_own_parenthesis() {
-        assert_eq!(split_call_args(".a)"), Some((".a", "")));
-        assert_eq!(split_call_args(".a) == false"), Some((".a", "== false")));
-        assert_eq!(split_call_args("f(.a, g(.b)))"), Some(("f(.a, g(.b))", "")));
-        assert_eq!(split_call_args("[(.a), .b])"), Some(("[(.a), .b]", "")));
-        assert_eq!(split_call_args(r#"".a)")"#), Some((r#"".a)""#, "")));
-        assert_eq!(split_call_args(".a"), None);
-    }
-
-    #[test]
-    fn a_boolean_operator_inside_a_string_is_not_an_operator() {
-        assert!(top_level_positions(r#".msg == " and ""#, " and ").is_empty());
-        assert!(top_level_positions(".a and .b", " and ").len() == 1);
-        assert!(top_level_positions("f(.a and .b)", " and ").is_empty());
     }
 
     fn ast_mode_active_for_tests() -> bool {
@@ -2143,7 +1993,6 @@ test.Service/Method
             (rule_ids::P002, "(.x = 5)"),
             (rule_ids::T001, "@len(.a) >= 0"),
             (rule_ids::T002, "@len(.a):uint"),
-            (rule_ids::R001, "@uuid(.a)"),
             (rule_ids::R002, "!@is_empty(.a)"),
             (rule_ids::C001, "(@is_empty(.a)) == true"),
         ];
@@ -2203,11 +2052,6 @@ test.Service/Method
                 ".a and (.b or @len(.c) == 0)",
                 rule_ids::P001,
                 ".a and (.b or @is_empty(.c))",
-            ),
-            (
-                "if .c then @uuid(.a) else .b end",
-                rule_ids::R001,
-                "if .c then @is_uuid(.a) else .b end",
             ),
             (
                 "!(@len(.a) == 0) or .b",
@@ -2334,14 +2178,20 @@ test.Service/Method
     #[test]
     fn parentheses_are_dropped_only_when_the_first_one_closes_the_last() {
         assert_eq!(
-            suggest_redundant_parens("(.x = 5) or (.y = 6)", OptimizeLevel::Safe),
+            suggest_redundant_parens(
+                &parser::assertion_ast::parse_assertion("(.x = 5) or (.y = 6)"),
+                OptimizeLevel::Safe
+            ),
             None,
             "the outer parentheses are two pairs, not one wrapper"
         );
         assert_eq!(
-            suggest_redundant_parens("(.x = 5)", OptimizeLevel::Safe)
-                .map(|(_, out)| out)
-                .as_deref(),
+            suggest_redundant_parens(
+                &parser::assertion_ast::parse_assertion("(.x = 5)"),
+                OptimizeLevel::Safe
+            )
+            .map(|(_, out)| out)
+            .as_deref(),
             Some(".x = 5")
         );
     }
@@ -2378,6 +2228,53 @@ test.Service/Method
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].rule_id, rule_ids::B007);
         assert_eq!(hints[0].after, "true");
+    }
+
+    #[test]
+    fn reflexive_idempotence_accepts_parenthesized_cast_paths() {
+        for input in [
+            ".user.id:string == .user.id:string",
+            "(.user.id) == (.user.id)",
+        ] {
+            assert_eq!(
+                suggest_reflexive_idempotent(
+                    &parser::assertion_ast::parse_assertion(input),
+                    plugin_signatures(),
+                    OptimizeLevel::Aggressive,
+                ),
+                Some((rule_ids::B007, "true".to_string())),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn reflexive_template_variable_uses_ast_identity() {
+        let content = r#"--- ENDPOINT ---
+test.Service/Method
+
+--- ASSERTS ---
+{{user_id}} == {{user_id}}
+"#;
+        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
+        let hints = collect_assertion_optimizations(&doc, OptimizeLevel::Aggressive);
+
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].rule_id, rule_ids::B007);
+        assert_eq!(hints[0].after, "true");
+    }
+
+    #[test]
+    fn distinct_template_variables_are_not_reflexive() {
+        let content = r#"--- ENDPOINT ---
+test.Service/Method
+
+--- ASSERTS ---
+{{user_id}} == {{account_id}}
+"#;
+        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
+
+        assert!(collect_assertion_optimizations(&doc, OptimizeLevel::Aggressive).is_empty());
     }
 
     #[test]
@@ -2495,6 +2392,24 @@ true == @has_header("x-request-id") // comment should be ignored
     }
 
     #[test]
+    fn if_rules_accept_non_string_branches() {
+        assert_eq!(
+            suggest_dead_branch_elimination(
+                &ast("if true then .a else .b end"),
+                OptimizeLevel::Safe,
+            ),
+            Some((rule_ids::I001, ".a".to_string()))
+        );
+        assert_eq!(
+            suggest_branch_merging(
+                &ast("if .c then \"x\" else \"x\" end"),
+                OptimizeLevel::Advisory
+            ),
+            Some((rule_ids::I002, "\"x\"".to_string()))
+        );
+    }
+
+    #[test]
     fn nested_if_simplification() {
         let input =
             "if .a > 0 then (if .a > 0 then \"inner\" else \"other\" end) else \"outer\" end";
@@ -2503,29 +2418,6 @@ true == @has_header("x-request-id") // comment should be ignored
         let (rule_id, rewritten) = result.unwrap();
         assert_eq!(rule_id, rule_ids::I003);
         assert_eq!(rewritten, "if .a > 0 then \"inner\" else \"outer\" end");
-    }
-
-    #[test]
-    fn parse_if_then_else_simple() {
-        let (cond, then_expr, else_expr) =
-            if_parts_of("if .x > 0 then \"yes\" else \"no\" end").unwrap();
-        assert_eq!(cond, ".x > 0");
-        assert_eq!(then_expr, "\"yes\"");
-        assert_eq!(else_expr, "\"no\"");
-    }
-
-    #[test]
-    fn parse_if_then_else_nested() {
-        let (cond, then_expr, else_expr) = if_parts_of(
-            "if .a > 0 then (if .b > 0 then \"both\" else \"a only\" end) else \"none\" end",
-        )
-        .unwrap();
-        assert_eq!(cond, ".a > 0");
-        assert_eq!(
-            then_expr, "if .b > 0 then \"both\" else \"a only\" end",
-            "the rules see the reduced tree, so the wrapper parentheses are already gone"
-        );
-        assert_eq!(else_expr, "\"none\"");
     }
 
     #[test]
@@ -2670,24 +2562,6 @@ if .status == 200 then false else true end
         assert_eq!(hints.len(), 1);
         assert_eq!(hints[0].rule_id, rule_ids::I005);
         assert_eq!(hints[0].after, ".status != 200");
-    }
-
-    #[test]
-    fn parse_if_then_else_string_with_else_keyword() {
-        let (cond, then_expr, else_expr) =
-            if_parts_of(r#"if true then " else " else "no" end"#).unwrap();
-        assert_eq!(cond, "true");
-        assert_eq!(then_expr, r#"" else ""#);
-        assert_eq!(else_expr, r#""no""#);
-    }
-
-    #[test]
-    fn parse_if_then_else_then_in_string_condition() {
-        let (cond, then_expr, else_expr) =
-            if_parts_of(r#"if .x == "then" then "yes" else "no" end"#).unwrap();
-        assert_eq!(cond, r#".x == "then""#);
-        assert_eq!(then_expr, r#""yes""#);
-        assert_eq!(else_expr, r#""no""#);
     }
 
     #[test]
@@ -3000,29 +2874,37 @@ not not @has_header("x")
     #[test]
     fn boolean_plugins_contains_uuid() {
         let bp = boolean_plugins();
-        assert!(bp.contains("uuid"));
-        assert!(bp.contains("email"));
-        assert!(bp.contains("empty"));
+        assert!(bp.contains("is_uuid"));
+        assert!(bp.contains("is_email"));
+        assert!(bp.contains("is_empty"));
     }
 
     #[test]
     fn plugin_signatures_returns_map() {
         let sigs = plugin_signatures();
         assert!(!sigs.is_empty());
-        assert!(sigs.contains_key("uuid"));
+        assert!(sigs.contains_key("is_uuid"));
     }
 
     #[test]
-    fn test_is_boolean_plugin_expr() {
+    fn boolean_plugin_rewrite_uses_registered_boolean_plugins() {
         let bp = boolean_plugins();
-        assert!(is_boolean_plugin_expr("@uuid(.x)", bp));
-        assert!(is_boolean_plugin_expr("@empty(.items)", bp));
-        assert!(!is_boolean_plugin_expr("@len(.x)", bp));
+        assert_eq!(
+            suggest_boolean_rewrite(&ast("@is_uuid(.x) == true"), bp, OptimizeLevel::Advisory),
+            Some((rule_ids::B001, "@is_uuid(.x)".to_string()))
+        );
+        assert_eq!(
+            suggest_boolean_rewrite(&ast("@len(.x) == true"), bp, OptimizeLevel::Advisory),
+            None
+        );
     }
 
     #[test]
     fn suggest_constant_folding_string_equality() {
-        let result = suggest_constant_folding("\"foo\" == \"foo\"", OptimizeLevel::Aggressive);
+        let result = suggest_constant_folding(
+            &parser::assertion_ast::parse_assertion("\"foo\" == \"foo\""),
+            OptimizeLevel::Aggressive,
+        );
         assert!(result.is_some());
         let (rule_id, after) = result.unwrap();
         assert_eq!(rule_id, rule_ids::B006);
@@ -3031,7 +2913,10 @@ not not @has_header("x")
 
     #[test]
     fn suggest_constant_folding_mixed_types() {
-        let result = suggest_constant_folding("\"foo\" == 123", OptimizeLevel::Aggressive);
+        let result = suggest_constant_folding(
+            &parser::assertion_ast::parse_assertion("\"foo\" == 123"),
+            OptimizeLevel::Aggressive,
+        );
         assert!(result.is_some());
         let (_rule_id, after) = result.unwrap();
         assert_eq!(after, "false");
@@ -3039,7 +2924,10 @@ not not @has_header("x")
 
     #[test]
     fn suggest_constant_folding_invalid_json() {
-        let result = suggest_constant_folding("@len(.x) == 5", OptimizeLevel::Aggressive);
+        let result = suggest_constant_folding(
+            &parser::assertion_ast::parse_assertion("@len(.x) == 5"),
+            OptimizeLevel::Aggressive,
+        );
         assert!(result.is_none());
     }
 
@@ -3298,7 +3186,7 @@ not (.status == 200)
     fn suggest_redundant_type_cast_len_uint() {
         let expr = "@len(.items):uint >= 0";
         let signatures = plugin_signatures();
-        let result = suggest_redundant_type_cast(expr, signatures, OptimizeLevel::Advisory);
+        let result = suggest_redundant_type_cast(&ast(expr), signatures, OptimizeLevel::Advisory);
         assert!(result.is_some(), "Expected redundant cast for @len(:uint)");
         if let Some((rule_id, rewritten)) = result {
             assert_eq!(rule_id, rule_ids::T002);
@@ -3310,7 +3198,7 @@ not (.status == 200)
     fn suggest_redundant_type_cast_header_string() {
         let expr = "@header(\"x\"):string != null";
         let signatures = plugin_signatures();
-        let result = suggest_redundant_type_cast(expr, signatures, OptimizeLevel::Advisory);
+        let result = suggest_redundant_type_cast(&ast(expr), signatures, OptimizeLevel::Advisory);
         assert!(
             result.is_some(),
             "Expected redundant cast for @header(:string)"
@@ -3325,7 +3213,7 @@ not (.status == 200)
     fn suggest_redundant_type_cast_len_to_number() {
         let expr = "@len(.items):number >= 0";
         let signatures = plugin_signatures();
-        let result = suggest_redundant_type_cast(expr, signatures, OptimizeLevel::Advisory);
+        let result = suggest_redundant_type_cast(&ast(expr), signatures, OptimizeLevel::Advisory);
         assert!(
             result.is_some(),
             "Expected redundant cast for @len(:number)"
@@ -3339,7 +3227,7 @@ not (.status == 200)
     fn suggest_non_redundant_type_cast_number() {
         let expr = ".price:number >= 0";
         let signatures = plugin_signatures();
-        let result = suggest_redundant_type_cast(expr, signatures, OptimizeLevel::Advisory);
+        let result = suggest_redundant_type_cast(&ast(expr), signatures, OptimizeLevel::Advisory);
         assert!(
             result.is_none(),
             "Should not flag .price:number as redundant"
@@ -3350,7 +3238,7 @@ not (.status == 200)
     fn suggest_non_redundant_type_cast_string() {
         let expr = ".name:string contains \"hello\"";
         let signatures = plugin_signatures();
-        let result = suggest_redundant_type_cast(expr, signatures, OptimizeLevel::Advisory);
+        let result = suggest_redundant_type_cast(&ast(expr), signatures, OptimizeLevel::Advisory);
         assert!(
             result.is_none(),
             "Should not flag .name:string as redundant"
@@ -3477,14 +3365,6 @@ test.Service/Method
         assert_eq!(
             suggest_plugin_length_simplification("@len(f(.x)) == 0", OptimizeLevel::Advisory),
             Some((rule_ids::P001, "@is_empty(f(.x))".to_string()))
-        );
-    }
-
-    #[test]
-    fn deprecated_rename_no_panic_on_unclosed_paren() {
-        assert_eq!(
-            suggest_deprecated_plugin_rename("!@uuid(", plugin_signatures(), OptimizeLevel::Safe),
-            None
         );
     }
 }

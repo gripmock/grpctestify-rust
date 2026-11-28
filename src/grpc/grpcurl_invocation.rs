@@ -70,6 +70,13 @@ impl ParsedGrpcurl {
                     tls.insert("server_name".to_string(), value.to_string());
                     i += 1;
                 }
+                "-authority" => {
+                    options.insert(
+                        "authority".to_string(),
+                        next_value(args, i, token)?.to_string(),
+                    );
+                    i += 1;
+                }
                 "-import-path" => {
                     let value = next_value(args, i, token)?;
                     push_csv_option(&mut proto, "import_paths", value);
@@ -361,6 +368,27 @@ mod tests {
 
     fn p(args: &[&str]) -> ParsedGrpcurl {
         ParsedGrpcurl::parse(&args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn authority_and_server_name_are_parsed_separately() {
+        let parsed = p(&[
+            "grpcurl",
+            "-authority",
+            "api.example.test",
+            "-servername",
+            "tls.example.test",
+            "127.0.0.1:443",
+            "svc.Service/Call",
+        ]);
+        assert_eq!(
+            parsed.options.get("authority").map(String::as_str),
+            Some("api.example.test")
+        );
+        assert_eq!(
+            parsed.tls.get("server_name").map(String::as_str),
+            Some("tls.example.test")
+        );
     }
 
     struct TC {

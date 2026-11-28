@@ -1,0 +1,11 @@
+schema_version: 1
+plugins:
+  - name: json-key
+    description: Extract a value from a JSON object
+    repository: github.com/gripmock/json-key
+    subpath: plugins
+    version: v1.2.3
+    commit: 0123456789abcdef0123456789abcdef01234567
+    files:
+      - path: json_key.rhai
+        sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855

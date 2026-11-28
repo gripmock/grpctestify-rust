@@ -1,31 +1,43 @@
 import { fileURLToPath } from 'node:url'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import monacoEditorPluginModule from 'vite-plugin-monaco-editor'
 
 const monacoEditorPlugin = (monacoEditorPluginModule as any).default || monacoEditorPluginModule
+const languageRegistry = JSON.parse(readFileSync(new URL('./src/lib/monaco-language-registry.json', import.meta.url), 'utf8')) as {
+  editorLanguageIds: string[]
+  grammarIds: string[]
+}
+const grammarDirectory = fileURLToPath(new URL('./node_modules/monaco-editor/esm/vs/languages/definitions', import.meta.url))
+const availableGrammars = readdirSync(grammarDirectory).filter(name => statSync(`${grammarDirectory}/${name}`).isDirectory())
+const stubbedGrammars = availableGrammars.filter(name => !languageRegistry.grammarIds.includes(name))
 
-/** Monaco ships language services for CSS, HTML and TypeScript, and the barrel
- *  imports all of them: 8.3 MB of web workers, compiled into every binary, for
- *  languages a `.gctf` file cannot contain. The editor keeps everything else —
- *  its contributions, its stylesheets, the basic-language grammars, and the
- *  JSON service the request bodies are checked with. */
 const STUBBED_LANGUAGES = ['css', 'html', 'typescript']
 const STUB_ID = '\0monaco-language-stub'
 
 function dropMonacoLanguages() {
   const drop = new RegExp(`monaco-editor/esm/vs/languages/features/(${STUBBED_LANGUAGES.join('|')})/register\\.js$`)
   let dropped = 0
+  const droppedGrammars = new Set<string>()
   return {
     name: 'drop-monaco-languages',
     enforce: 'pre' as const,
     async resolveId(this: any, source: string, importer: string | undefined, options: any) {
       if (source === STUB_ID) return STUB_ID
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true })
-      if (resolved && drop.test(resolved.id.replace(/\\/g, '/'))) {
-        dropped++
-        return STUB_ID
+      if (resolved) {
+        const id = resolved.id.replace(/\\/g, '/')
+        if (drop.test(id)) {
+          dropped++
+          return STUB_ID
+        }
+        const grammar = id.match(/monaco-editor\/esm\/vs\/languages\/definitions\/([^/]+)\/register\.js$/)
+        if (grammar && stubbedGrammars.includes(grammar[1])) {
+          droppedGrammars.add(grammar[1])
+          return STUB_ID
+        }
       }
       return null
     },
@@ -40,6 +52,10 @@ function dropMonacoLanguages() {
           `drop-monaco-languages matched ${dropped} of ${STUBBED_LANGUAGES.length} language services — ` +
           'monaco moved them, and the workers are back in the bundle',
         )
+      }
+      const missedGrammars = stubbedGrammars.filter(name => !droppedGrammars.has(name))
+      if (missedGrammars.length > 0) {
+        throw new Error(`Monaco grammar stubs did not match: ${missedGrammars.join(', ')}`)
       }
     },
   }
@@ -74,7 +90,6 @@ export default defineConfig({
           if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/')) return 'react-vendor';
           if (id.includes('node_modules/lucide-react')) return 'lucide';
           if (id.includes('node_modules/zustand')) return 'zustand';
-          if (id.includes('node_modules/lodash-es')) return 'lodash';
         },
       },
     },

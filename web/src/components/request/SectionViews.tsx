@@ -1,7 +1,7 @@
 import { MonacoEditor as Editor } from '../MonacoEditor';
 import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { problemMarkers } from '../../lib/problems';
-import { bindingsOf, structuredSave, useStore, type SavePayloadSource } from '../../lib/store';
+import { bindingsOf, savePayloadSource, structuredSave, useStore } from '../../lib/store';
 import { useShallow } from 'zustand/react/shallow';
 import { extractLabel, extractValue, type ExtractValue } from '../../lib/extract-preview';
 import { useDebouncedPost } from 'luvo/data/useDebouncedPost';
@@ -59,14 +59,7 @@ export function RawEditor() {
 
   useEffect(() => { loadRawContent(); }, [workspacePath, loadRawContent]);
 
-  const saveFrom = useStore(useShallow((s): SavePayloadSource => ({
-    collectionParsed: s.collectionParsed,
-    protocol: s.protocol,
-    request: s.request,
-    address: s.address,
-    addressTouched: s.addressTouched,
-    protocolTouched: s.protocolTouched,
-  })));
+  const saveFrom = useStore(useShallow(savePayloadSource));
   const hasFile = useStore(s => s.workspacePath !== null);
   const draftName = useStore(s => draftFileName(s.workspacePath, s.request.endpoint));
   const payloadJson = useMemo(() => (hasFile ? '' : JSON.stringify(structuredSave(saveFrom))), [hasFile, saveFrom]);

@@ -108,64 +108,7 @@ pub fn bench_aliases(_key: &str) -> &'static [&'static str] {
 }
 
 pub fn suggest_bench_key(raw_key: &str) -> Option<&'static str> {
-    let needle = raw_key.trim().to_ascii_lowercase().replace('-', "_");
-    if needle.is_empty() || needle == "thresholds" || needle.starts_with("thresholds.") {
-        return None;
-    }
-
-    let candidates = bench_keys_canonical_order();
-    let mut best: Option<(&'static str, usize)> = None;
-
-    for key in candidates {
-        if key == "thresholds.*" {
-            continue;
-        }
-        let key_norm = key.to_ascii_lowercase();
-        let Some(score) = bounded_edit_distance(&needle, &key_norm, 3) else {
-            continue;
-        };
-        match best {
-            Some((_, best_score)) if score >= best_score => {}
-            _ => best = Some((key, score)),
-        }
-    }
-
-    best.map(|(k, _)| k)
-}
-
-fn bounded_edit_distance(a: &str, b: &str, max: usize) -> Option<usize> {
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    if a_bytes == b_bytes {
-        return Some(0);
-    }
-    if a_bytes.len().abs_diff(b_bytes.len()) > max {
-        return None;
-    }
-
-    let mut prev: Vec<usize> = (0..=b_bytes.len()).collect();
-    let mut curr = vec![0; b_bytes.len() + 1];
-
-    for (i, &ac) in a_bytes.iter().enumerate() {
-        curr[0] = i + 1;
-        let mut row_min = curr[0];
-        for (j, &bc) in b_bytes.iter().enumerate() {
-            let cost = if ac == bc { 0 } else { 1 };
-            let del = prev[j + 1] + 1;
-            let ins = curr[j] + 1;
-            let sub = prev[j] + cost;
-            let v = del.min(ins).min(sub);
-            curr[j + 1] = v;
-            row_min = row_min.min(v);
-        }
-        if row_min > max {
-            return None;
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-
-    let dist = prev[b_bytes.len()];
-    if dist <= max { Some(dist) } else { None }
+    apif_parser::validator::suggest_bench_key(raw_key)
 }
 
 pub fn bench_value<'a>(bench: &'a apif_ast::OrderedStringMap, key: &str) -> Option<&'a String> {
@@ -382,6 +325,24 @@ mod tests {
         grouped.sort_unstable();
         grouped.dedup();
         assert_eq!(grouped, supported_bench_keys());
+    }
+
+    #[test]
+    fn bench_key_suggestions_match_the_parser() {
+        for raw in [
+            " LOAD-SCHEDUL ",
+            "concurency",
+            "",
+            "thresholds",
+            "thresholds.p(95)",
+            "not-a-bench-key-at-all",
+        ] {
+            assert_eq!(
+                suggest_bench_key(raw),
+                apif_parser::validator::suggest_bench_key(raw),
+                "suggestion differs for {raw:?}"
+            );
+        }
     }
 
     #[test]

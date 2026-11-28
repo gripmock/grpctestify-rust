@@ -95,23 +95,6 @@ describe('expecting no messages', () => {
   });
 });
 
-describe('an HTTP expectation', () => {
-  it('offers one body and calls it a body', () => {
-    useStore.setState({
-      workspacePath: 'probe.httf',
-      request: { endpoint: 'GET /text', headers: {}, bodies: [] },
-      collectionParsed: parsed({
-        endpoint: 'GET /text',
-        expect_responses: [{ body: 'plain words here', partial: false, unordered_arrays: false, with_asserts: false, tolerance: null, redact: [] }],
-      }),
-    });
-    const ui = mount(editor(useStore.getState().collectionParsed!));
-    expect(ui.container.textContent).toContain('expected body');
-    expect(ui.container.querySelector('.note.is-warn')).toBeNull();
-    ui.unmount();
-  });
-});
-
 describe('a text body', () => {
   it('is not offered the rules that read JSON', () => {
     useStore.setState({
@@ -123,6 +106,8 @@ describe('a text body', () => {
       }),
     });
     const ui = mount(editor(useStore.getState().collectionParsed!));
+    expect(ui.container.textContent).toContain('expected body');
+    expect(ui.container.querySelector('.note.is-warn')).toBeNull();
     expect(ui.container.textContent).not.toContain('unordered arrays');
     ui.unmount();
   });

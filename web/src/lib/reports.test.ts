@@ -1,15 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { allureNote, KEEP_RUNS, downloadableReports, isDirectoryReport, writeNote, reportFileName, reportRefusal, reportsDirOf, reportsPathOf } from './reports';
+import { allureNote, KEEP_RUNS, downloadableReports, isDirectoryReport, writeNote, reportFileName, reportRefusal, reportsDirOf } from './reports';
 
 describe('report names and places', () => {
   it('names the file each writer writes', () => {
     expect(reportFileName('junit')).toBe('junit.xml');
     expect(reportFileName('json')).toBe('report.json');
-  });
-
-  it('puts a run in a directory of its own', () => {
-    expect(reportsPathOf('./.grpctestify', 'abc')).toBe('.grpctestify/reports/abc');
-    expect(reportsPathOf(null, 'abc')).toBe('grpctestify-reports/abc');
   });
 
   it('says why a download did not happen', () => {

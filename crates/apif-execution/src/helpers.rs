@@ -17,27 +17,33 @@ pub fn tls_env_defaults() -> &'static apif_ast::OrderedStringMap {
 }
 
 pub fn read_tls_env_defaults() -> apif_ast::OrderedStringMap {
+    tls_defaults_from(
+        std::env::var("GRPCTESTIFY_TLS_CA_FILE").ok().as_deref(),
+        std::env::var("GRPCTESTIFY_TLS_CERT_FILE").ok().as_deref(),
+        std::env::var("GRPCTESTIFY_TLS_KEY_FILE").ok().as_deref(),
+        std::env::var("GRPCTESTIFY_TLS_SERVER_NAME").ok().as_deref(),
+    )
+}
+
+fn tls_defaults_from(
+    ca_file: Option<&str>,
+    cert_file: Option<&str>,
+    key_file: Option<&str>,
+    server_name: Option<&str>,
+) -> apif_ast::OrderedStringMap {
     let mut defaults = apif_ast::OrderedStringMap::new();
 
-    if let Ok(value) = std::env::var("GRPCTESTIFY_TLS_CA_FILE")
-        && !value.trim().is_empty()
-    {
-        defaults.insert("ca_cert".to_string(), value);
+    if let Some(value) = ca_file.filter(|value| !value.trim().is_empty()) {
+        defaults.insert("ca_cert".to_string(), value.to_string());
     }
-    if let Ok(value) = std::env::var("GRPCTESTIFY_TLS_CERT_FILE")
-        && !value.trim().is_empty()
-    {
-        defaults.insert("client_cert".to_string(), value);
+    if let Some(value) = cert_file.filter(|value| !value.trim().is_empty()) {
+        defaults.insert("client_cert".to_string(), value.to_string());
     }
-    if let Ok(value) = std::env::var("GRPCTESTIFY_TLS_KEY_FILE")
-        && !value.trim().is_empty()
-    {
-        defaults.insert("client_key".to_string(), value);
+    if let Some(value) = key_file.filter(|value| !value.trim().is_empty()) {
+        defaults.insert("client_key".to_string(), value.to_string());
     }
-    if let Ok(value) = std::env::var("GRPCTESTIFY_TLS_SERVER_NAME")
-        && !value.trim().is_empty()
-    {
-        defaults.insert("server_name".to_string(), value);
+    if let Some(value) = server_name.filter(|value| !value.trim().is_empty()) {
+        defaults.insert("server_name".to_string(), value.to_string());
     }
 
     defaults
@@ -68,6 +74,7 @@ pub fn effective_address_with(
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .or(process.as_deref());
+    let fallback = document.environment_address_for_transport(fallback);
     document.get_address(fallback).unwrap_or_else(|| {
         let proto = protocol_override.unwrap_or_else(|| {
             document
@@ -191,10 +198,7 @@ pub fn resolve_effective_runtime_options(
     let no_retry_from_attr = document
         .sections
         .iter()
-        .filter_map(|s| {
-            s.get_attribute("no_retry")
-                .or_else(|| s.get_attribute("no-retry"))
-        })
+        .filter_map(|s| s.get_attribute("no_retry"))
         .filter_map(|a| a.parse_bool())
         .next();
     let no_retry = if let Some(v) = no_retry_from_attr {
@@ -202,7 +206,7 @@ pub fn resolve_effective_runtime_options(
             value: v,
             source: RuntimeOptionSource::SectionAttribute,
         }
-    } else if let Some(value) = options.get("no_retry").or_else(|| options.get("no-retry")) {
+    } else if let Some(value) = options.get("no_retry") {
         let parsed = match value.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Some(true),
             "false" | "0" | "no" | "off" => Some(false),
@@ -260,10 +264,7 @@ pub fn resolve_effective_runtime_options(
     let retry_delay_from_attr = document
         .sections
         .iter()
-        .filter_map(|s| {
-            s.get_attribute("retry_delay")
-                .or_else(|| s.get_attribute("retry-delay"))
-        })
+        .filter_map(|s| s.get_attribute("retry_delay"))
         .filter_map(|a| a.parse_f64())
         .find(|v| *v >= 0.0);
     let retry_delay_seconds = if let Some(v) = retry_delay_from_attr {
@@ -271,10 +272,7 @@ pub fn resolve_effective_runtime_options(
             value: v,
             source: RuntimeOptionSource::SectionAttribute,
         }
-    } else if let Some(value) = options
-        .get("retry_delay")
-        .or_else(|| options.get("retry-delay"))
-    {
+    } else if let Some(value) = options.get("retry_delay") {
         match value.trim().parse::<f64>() {
             Ok(v) if v >= 0.0 => RuntimeOptionWithSource {
                 value: v,
@@ -447,6 +445,7 @@ pub fn build_proto_config(document: &GctfDocument, document_path: &Path) -> Opti
             files,
             import_paths,
             descriptor,
+            descriptor_set_bytes: None,
         }
     })
 }
@@ -612,6 +611,24 @@ pub fn metadata_map_to_hashmap(metadata: &tonic::metadata::MetadataMap) -> HashM
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tls_defaults_keep_nonempty_values_and_ignore_blank_ones() {
+        let defaults = tls_defaults_from(
+            Some("/tmp/ca.pem"),
+            Some(" "),
+            Some("/tmp/key.pem"),
+            Some("localhost"),
+        );
+
+        assert_eq!(defaults.get("ca_cert"), Some(&"/tmp/ca.pem".to_string()));
+        assert!(!defaults.contains_key("client_cert"));
+        assert_eq!(
+            defaults.get("client_key"),
+            Some(&"/tmp/key.pem".to_string())
+        );
+        assert_eq!(defaults.get("server_name"), Some(&"localhost".to_string()));
+    }
 
     #[test]
     fn tls_env_defaults_is_read_once() {
@@ -840,7 +857,7 @@ mod tests {
         let doc = make_doc(vec![
             make_section(
                 SectionType::Options,
-                kv(&[("retry-delay", "0.2"), ("no-retry", "true")]),
+                kv(&[("retry_delay", "0.2"), ("no_retry", "true")]),
             ),
             make_section(
                 SectionType::Endpoint,
@@ -865,8 +882,8 @@ mod tests {
             SectionType::Request,
             SectionContent::Empty,
             vec![
-                GctfAttribute::new("retry-delay", "0.3"),
-                GctfAttribute::new("no-retry", "true"),
+                GctfAttribute::new("retry_delay", "0.3"),
+                GctfAttribute::new("no_retry", "true"),
             ],
         )]);
         let result = resolve_effective_runtime_options(&doc, cli_defaults()).unwrap();

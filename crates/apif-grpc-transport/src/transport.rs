@@ -11,6 +11,8 @@ pub struct TransportResult {
     pub headers: HashMap<String, String>,
     pub trailers: HashMap<String, String>,
     pub error: Option<GrpcError>,
+    pub request_payload_bytes: u64,
+    pub response_payload_bytes: u64,
 }
 
 pub fn default_address_for(protocol: WireProtocol) -> &'static str {

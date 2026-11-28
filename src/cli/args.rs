@@ -99,6 +99,8 @@ pub enum Commands {
     Run(Box<RunArgs>),
     #[command(about = "Validate test file syntax & semantics")]
     Check(CheckArgs),
+    #[command(about = "Validate a failure bundle and show its recorded replay command")]
+    Replay(ReplayArgs),
     #[command(about = "Format test files in place")]
     Fmt(FmtArgs),
 
@@ -143,9 +145,23 @@ pub enum Commands {
     Play(PlayArgs),
     #[command(about = "Run the .gctf language server (LSP)")]
     Lsp(LspArgs),
+    #[command(about = "Run the local MCP server over stdio")]
+    Mcp(McpArgs),
 
     #[command(about = "Install/manage .rhai plugins from a git host")]
     Plugins(PluginsArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ReplayArgs {
+    #[arg(value_name = "BUNDLE", help = "Failure bundle directory")]
+    pub bundle: PathBuf,
+
+    #[arg(
+        long,
+        help = "Allow replay when the recorded grpctestify version differs"
+    )]
+    pub allow_version_drift: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -156,21 +172,27 @@ pub struct PluginsArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum PluginsAction {
-    #[command(about = "Install a plugin from host/owner/repo[/subpath][@spec]")]
+    #[command(about = "Install an official plugin by name or a plugin from a Git source")]
     Install(PluginsInstallArgs),
     #[command(about = "List installed plugins")]
     List(PluginsListArgs),
+    #[command(about = "Search the official plugin catalogue")]
+    Search(PluginsSearchArgs),
+    #[command(about = "Show an official plugin catalogue entry")]
+    Info(PluginsInfoArgs),
     #[command(about = "Remove an installed plugin")]
     Remove(PluginsRemoveArgs),
+    #[command(about = "Refresh the official plugin catalogue")]
+    Update,
     #[command(about = "Re-resolve and re-fetch installed plugins")]
-    Update(PluginsUpdateArgs),
+    Upgrade(PluginsUpgradeArgs),
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct PluginsInstallArgs {
     #[arg(
-        help = "host/owner/repo[/subpath][@spec] — spec is a tag/branch (exact) or a semver range like ^1.2.0",
-        long_help = "host/owner/repo[/subpath][@spec] — spec is a tag/branch (exact) or a semver range like ^1.2.0 (omit for the highest semver tag, or HEAD if the repo has none)"
+        help = "official name or host/owner/repo[/subpath][@spec]",
+        long_help = "Use an official catalogue name, or host/owner/repo[/subpath][@spec] for an explicit Git source. A bare @spec is an exact ref; an operator-prefixed spec such as ^1.2.0 is a semver range."
     )]
     pub source: String,
 
@@ -202,8 +224,20 @@ pub struct PluginsListArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct PluginsSearchArgs {
+    #[arg(help = "Text to search in official plugin names and descriptions")]
+    pub query: String,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PluginsInfoArgs {
+    #[arg(help = "Official catalogue plugin name")]
+    pub name: String,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct PluginsRemoveArgs {
-    #[arg(help = "host/owner/repo, as shown by `plugins list`")]
+    #[arg(help = "official catalogue name or source key shown by `plugins list`")]
     pub name: String,
 
     #[arg(
@@ -216,15 +250,17 @@ pub struct PluginsRemoveArgs {
 }
 
 #[derive(Args, Debug, Clone)]
-pub struct PluginsUpdateArgs {
-    #[arg(help = "host/owner/repo to update (omit to update every installed plugin in the tier)")]
+pub struct PluginsUpgradeArgs {
+    #[arg(
+        help = "official catalogue name or source key (omit to upgrade every plugin in the tier)"
+    )]
     pub name: Option<String>,
 
     #[arg(
         short = 'g',
         long,
         default_value_t = false,
-        help = "Update the user-global tier ($HOME/.grpctestify) instead of the project-local one"
+        help = "Upgrade the user-global tier ($HOME/.grpctestify) instead of the project-local one"
     )]
     pub global: bool,
 }
@@ -412,6 +448,9 @@ pub struct LspArgs {
     )]
     pub stdio: bool,
 }
+
+#[derive(Args, Debug, Clone)]
+pub struct McpArgs {}
 
 #[derive(Args, Debug, Clone)]
 pub struct BenchArgs {
@@ -640,7 +679,7 @@ pub struct BenchArgs {
     #[arg(
         long,
         value_name = "RATE",
-        help = "Sample rate for detailed logging (0.0-1.0)"
+        help = "Fraction of requests whose latency is recorded in the latency statistics (0.0-1.0); detail records are not sampled"
     )]
     pub sample_rate: Option<f64>,
 
@@ -687,9 +726,16 @@ pub struct BenchArgs {
         visible_alias = "bench-format",
         default_value = "console",
         value_name = "FORMAT",
-        help = "Report format: console, json, csv, ndjson, prometheus"
+        help = "Report format: console, json, csv, ndjson, prometheus, detail-json"
     )]
     pub format: String,
+
+    #[arg(
+        long,
+        default_value_t = false,
+        help = "Collect per-request detail records into the report for any output format"
+    )]
+    pub collect_details: bool,
 
     #[arg(
         short = 'o',
@@ -765,6 +811,27 @@ pub struct BenchArgs {
         help = "Inline JSON request body (used with --call)"
     )]
     pub data: Option<String>,
+
+    #[arg(
+        long,
+        hide = true,
+        help = "Count request payload variants in a diagnostic RPC"
+    )]
+    pub diagnose_request_path: bool,
+
+    #[arg(
+        long,
+        hide = true,
+        help = "Force the JSON request conversion path for A/B testing"
+    )]
+    pub force_json_request_path: bool,
+
+    #[arg(
+        long,
+        hide = true,
+        help = "Capture descriptor sets for benchmark failure bundles"
+    )]
+    pub capture_descriptor_sets: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -1145,6 +1212,48 @@ pub struct RunArgs {
     pub protocol: String,
 
     #[arg(
+        long,
+        value_name = "PATH",
+        help_heading = "Request files",
+        help = "Public HTTP Client environment JSON file"
+    )]
+    pub env_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        help_heading = "Request files",
+        help = "Private HTTP Client environment JSON file"
+    )]
+    pub private_env_file: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "NAME",
+        help_heading = "Request files",
+        help = "Select an HTTP Client environment"
+    )]
+    pub env: Option<String>,
+
+    #[arg(
+        long = "variable",
+        value_name = "NAME=VALUE",
+        action = clap::ArgAction::Append,
+        help_heading = "Request files",
+        help = "Set a public HTTP Client variable (repeatable)"
+    )]
+    pub variables: Vec<String>,
+
+    #[arg(
+        short = 'P',
+        value_name = "NAME=VALUE",
+        action = clap::ArgAction::Append,
+        help_heading = "Request files",
+        help = "Set a private HTTP Client variable (repeatable)"
+    )]
+    pub private_variables: Vec<String>,
+
+    #[arg(
         short = 'p',
         long,
         default_value = "auto",
@@ -1198,6 +1307,14 @@ pub struct RunArgs {
         help = "Skip assertions and print raw server responses"
     )]
     pub no_assert: bool,
+
+    #[arg(
+        long,
+        default_value_t = false,
+        help_heading = "Execution",
+        help = "Run assertion mutation analysis after the passing baseline"
+    )]
+    pub mutation: bool,
 
     #[arg(
         short = 'w',
@@ -1275,6 +1392,23 @@ pub struct RunArgs {
         long_help = "Force-capture the request/response exchange even when the active reporter wouldn't otherwise need it (e.g. plain console, or a report format that doesn't render it)"
     )]
     pub capture_exchange: bool,
+
+    #[arg(
+        long,
+        value_name = "DIR",
+        help_heading = "Output & Reports",
+        help = "Write a replay bundle for each failed test"
+    )]
+    pub failure_bundle_dir: Option<PathBuf>,
+
+    #[arg(
+        long = "failure-bundle-redact",
+        value_name = "JSON_POINTER",
+        requires = "failure_bundle_dir",
+        help_heading = "Output & Reports",
+        help = "Redact an additional /scenario/..., /fixtures/... or /data/row/... field in failure bundles (repeatable)"
+    )]
+    pub failure_bundle_redact: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]

@@ -739,9 +739,23 @@ mod tests {
         let history = dir.join("history");
         std::fs::create_dir_all(&history).expect("dir");
 
-        std::fs::write(history.join("older.jsonl"), "{}\n").expect("write");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(history.join("newer.jsonl"), "{}\n").expect("write");
+        let now = std::time::SystemTime::now();
+        let older = history.join("older.jsonl");
+        std::fs::write(&older, "{}\n").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(older)
+            .expect("open older session")
+            .set_modified(now - std::time::Duration::from_secs(2))
+            .expect("stamp older session");
+        let newer = history.join("newer.jsonl");
+        std::fs::write(&newer, "{}\n").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(newer)
+            .expect("open newer session")
+            .set_modified(now - std::time::Duration::from_secs(1))
+            .expect("stamp newer session");
 
         let sessions = list_history_sessions(&dir).expect("listed");
         std::fs::remove_dir_all(&dir).ok();

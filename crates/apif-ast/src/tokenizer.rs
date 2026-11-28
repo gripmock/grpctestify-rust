@@ -16,6 +16,12 @@ impl Span {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByteSpan {
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TokenKind {
     Ident(String),
@@ -37,23 +43,35 @@ pub enum TokenKind {
     Slash,
     Colon,
     VarDelim,
+    TemplateVar(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    #[serde(default)]
+    pub byte_span: ByteSpan,
 }
 
 impl Token {
     pub fn new(kind: TokenKind, span: Span) -> Self {
-        Self { kind, span }
+        Self {
+            kind,
+            span,
+            byte_span: ByteSpan::default(),
+        }
     }
 }
 
 pub fn tokenize_assertion(source: &str) -> Vec<Token> {
     let mut out = Vec::with_capacity(source.len() / 2);
     let cs: Vec<char> = source.chars().collect();
+    let char_offsets: Vec<usize> = source
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain(std::iter::once(source.len()))
+        .collect();
     let mut i = 0;
 
     while i < cs.len() {
@@ -90,7 +108,27 @@ pub fn tokenize_assertion(source: &str) -> Vec<Token> {
                 if i + 1 < cs.len() && cs[i + 1] == '{' {
                     let s = i;
                     i += 2;
-                    out.push(Token::new(TokenKind::VarDelim, Span { start: s, end: i }));
+                    let value_start = i;
+                    while i + 1 < cs.len() && !(cs[i] == '}' && cs[i + 1] == '}') {
+                        i += 1;
+                    }
+                    if i + 1 < cs.len() {
+                        let value = cs[value_start..i].iter().collect::<String>();
+                        i += 2;
+                        out.push(Token::new(
+                            TokenKind::TemplateVar(value.trim().to_string()),
+                            Span { start: s, end: i },
+                        ));
+                    } else {
+                        i = s + 2;
+                        out.push(Token::new(
+                            TokenKind::VarDelim,
+                            Span {
+                                start: s,
+                                end: s + 2,
+                            },
+                        ));
+                    }
                 } else {
                     let s = i;
                     i += 1;
@@ -197,9 +235,15 @@ pub fn tokenize_assertion(source: &str) -> Vec<Token> {
             }
             '"' => {
                 let s = i;
+                let end = crate::text_scanner::TextScanner::new(
+                    &source[char_offsets[s]..],
+                    crate::text_scanner::CommentRules::default(),
+                )
+                .find(|item| item.string_end)
+                .map_or(cs.len(), |item| s + item.char_position);
                 i += 1;
                 let mut v = String::new();
-                while i < cs.len() && cs[i] != '"' {
+                while i < end {
                     if cs[i] == '\\' && i + 1 < cs.len() {
                         i += 1;
                         match cs[i] {
@@ -369,6 +413,12 @@ pub fn tokenize_assertion(source: &str) -> Vec<Token> {
                 ));
             }
         }
+    }
+    for token in &mut out {
+        token.byte_span = ByteSpan {
+            start: char_offsets[token.span.start],
+            end: char_offsets[token.span.end],
+        };
     }
     out
 }

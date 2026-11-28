@@ -211,8 +211,9 @@ pub async fn handle_reflect(args: &ReflectArgs) -> Result<()> {
 
     let config = GrpcClientConfig {
         address,
+        authority: None,
         timeout_seconds: 30,
-        tls_config,
+        tls_config: tls_config.map(std::sync::Arc::new),
         proto_config: None,
         metadata: None,
         target_service: None,
@@ -223,6 +224,7 @@ pub async fn handle_reflect(args: &ReflectArgs) -> Result<()> {
             .parse::<WireProtocol>()
             .unwrap_or(crate::grpc::WireProtocol::Grpc),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        resolved_addresses: None,
     };
 
     let display_address = config.address.clone();

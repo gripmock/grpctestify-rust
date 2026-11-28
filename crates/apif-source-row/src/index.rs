@@ -246,6 +246,46 @@ pub struct InferenceStats {
     pub confidence: f32,
 }
 
+fn inference_result(
+    samples: &[String],
+    bytes_scanned: u64,
+    max_samples: usize,
+) -> (KeyType, InferenceStats) {
+    if samples.is_empty() {
+        return (
+            KeyType::String,
+            InferenceStats {
+                samples_taken: 0,
+                bytes_scanned,
+                all_matched: false,
+                confidence: 0.0,
+            },
+        );
+    }
+
+    let sample_refs: Vec<&str> = samples.iter().map(String::as_str).collect();
+    let inferred = infer_key_type(&sample_refs);
+    let all_matched = match inferred {
+        KeyType::String => true,
+        _ => samples.iter().all(|s| inferred.parse(s).is_some()),
+    };
+    let confidence = if samples.len() >= max_samples.min(1000) {
+        1.0
+    } else {
+        (samples.len() as f32 / max_samples.min(1000) as f32).min(1.0)
+    };
+
+    (
+        inferred,
+        InferenceStats {
+            samples_taken: samples.len(),
+            bytes_scanned,
+            all_matched,
+            confidence,
+        },
+    )
+}
+
 pub fn infer_key_type_from_stream<R: Read + Seek + BufRead>(
     reader: &mut R,
     key_column_idx: usize,
@@ -313,40 +353,7 @@ pub fn infer_key_type_from_stream<R: Read + Seek + BufRead>(
         samples.push(parts[key_column_idx].to_string());
     }
 
-    if samples.is_empty() {
-        return Ok((
-            KeyType::String,
-            InferenceStats {
-                samples_taken: 0,
-                bytes_scanned,
-                all_matched: false,
-                confidence: 0.0,
-            },
-        ));
-    }
-
-    let sample_refs: Vec<&str> = samples.iter().map(|s| s.as_str()).collect();
-    let inferred = infer_key_type(&sample_refs);
-    let all_matched = match inferred {
-        KeyType::String => true,
-        _ => samples.iter().all(|s| inferred.parse(s).is_some()),
-    };
-
-    let confidence = if samples.len() >= max_samples.min(1000) {
-        1.0
-    } else {
-        (samples.len() as f32 / max_samples.min(1000) as f32).min(1.0)
-    };
-
-    Ok((
-        inferred,
-        InferenceStats {
-            samples_taken: samples.len(),
-            bytes_scanned,
-            all_matched,
-            confidence,
-        },
-    ))
+    Ok(inference_result(&samples, bytes_scanned, max_samples))
 }
 
 pub fn infer_key_type_from_ndjson_stream<R: Read + Seek + BufRead>(
@@ -416,40 +423,7 @@ pub fn infer_key_type_from_ndjson_stream<R: Read + Seek + BufRead>(
         samples.push(value);
     }
 
-    if samples.is_empty() {
-        return Ok((
-            KeyType::String,
-            InferenceStats {
-                samples_taken: 0,
-                bytes_scanned,
-                all_matched: false,
-                confidence: 0.0,
-            },
-        ));
-    }
-
-    let sample_refs: Vec<&str> = samples.iter().map(|s| s.as_str()).collect();
-    let inferred = infer_key_type(&sample_refs);
-    let all_matched = match inferred {
-        KeyType::String => true,
-        _ => samples.iter().all(|s| inferred.parse(s).is_some()),
-    };
-
-    let confidence = if samples.len() >= max_samples.min(1000) {
-        1.0
-    } else {
-        (samples.len() as f32 / max_samples.min(1000) as f32).min(1.0)
-    };
-
-    Ok((
-        inferred,
-        InferenceStats {
-            samples_taken: samples.len(),
-            bytes_scanned,
-            all_matched,
-            confidence,
-        },
-    ))
+    Ok(inference_result(&samples, bytes_scanned, max_samples))
 }
 
 fn is_uuid(s: &str) -> bool {
@@ -1159,6 +1133,25 @@ fn read_var_u64(reader: &mut impl Read) -> Result<u64> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn inference_result_reports_type_and_sampling_confidence() {
+        let samples = vec!["12".to_string(), "13".to_string()];
+        let (key_type, stats) = inference_result(&samples, 25, 4);
+
+        assert_eq!(key_type, KeyType::U64);
+        assert_eq!(stats.samples_taken, 2);
+        assert_eq!(stats.bytes_scanned, 25);
+        assert!(stats.all_matched);
+        assert_eq!(stats.confidence, 0.5);
+
+        let (key_type, stats) = inference_result(&[], 11, 4);
+        assert_eq!(key_type, KeyType::String);
+        assert_eq!(stats.samples_taken, 0);
+        assert_eq!(stats.bytes_scanned, 11);
+        assert!(!stats.all_matched);
+        assert_eq!(stats.confidence, 0.0);
+    }
 
     #[test]
     fn a_current_ulid_decodes_without_overflowing() {

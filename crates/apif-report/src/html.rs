@@ -73,19 +73,33 @@ struct ExchangeDetail {
 }
 
 #[derive(Serialize)]
+struct TestStepRow<'a> {
+    index: usize,
+    address: Option<&'a str>,
+    duration_ms: u64,
+    passed: bool,
+}
+
+#[derive(Serialize)]
 struct TestCard<'a> {
+    id: String,
+    test_id: &'a str,
     status_icon: &'a str,
     status_class: &'a str,
+    failure_kind: Option<&'static str>,
     name: &'a str,
     duration_ms: u64,
     call_duration_ms: Option<u64>,
+    summary: Option<&'a str>,
     tags: &'a [String],
     owner: Option<&'a str>,
+    links: &'a [String],
     error: Option<&'a str>,
     assertions: Vec<AssertionDetail<'a>>,
     exchange: Option<ExchangeDetail>,
     retried: bool,
     document_durations_ms: &'a [u64],
+    steps: Vec<TestStepRow<'a>>,
     row_params: &'a [(String, String)],
     open: bool,
     has_detail: bool,
@@ -96,6 +110,8 @@ struct ReportContext<'a> {
     total: usize,
     passed: usize,
     failed: usize,
+    assertion_failures: usize,
+    execution_errors: usize,
     skipped: usize,
     duration_ms: u64,
     duration_display: String,
@@ -116,7 +132,11 @@ fn status_icon_class(status: TestStatus) -> (&'static str, &'static str) {
     }
 }
 
-fn build_test_card(r: &apif_state::TestResult) -> TestCard<'_> {
+fn build_test_card<'a>(
+    r: &'a apif_state::TestResult,
+    report_test: &crate::ReportTest<'_>,
+    index: usize,
+) -> TestCard<'a> {
     let (status_icon, status_class) = status_icon_class(r.status);
     let assertions: Vec<AssertionDetail> = r
         .assertions
@@ -148,25 +168,44 @@ fn build_test_card(r: &apif_state::TestResult) -> TestCard<'_> {
     let owner = r.meta.owner.as_deref();
     let error = r.error_message.as_deref();
     let has_detail = owner.is_some()
+        || r.meta.summary.is_some()
+        || !r.meta.links.is_empty()
         || error.is_some()
         || !assertions.is_empty()
         || exchange.is_some()
         || r.retried
         || !r.document_durations_ms.is_empty()
+        || !r.steps.is_empty()
         || !r.row_params.is_empty();
     TestCard {
+        id: format!("test-{}", index + 1),
+        test_id: &r.name,
         status_icon,
         status_class,
+        failure_kind: report_test.failure_kind,
         name: r.meta.name.as_deref().unwrap_or(&r.name),
         duration_ms: r.duration_ms,
         call_duration_ms: r.call_duration_ms,
+        summary: r.meta.summary.as_deref(),
         tags: &r.meta.tags,
         owner,
+        links: &r.meta.links,
         error,
         assertions,
         exchange,
         retried: r.retried,
         document_durations_ms: &r.document_durations_ms,
+        steps: r
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| TestStepRow {
+                index: index + 1,
+                address: step.address.as_deref(),
+                duration_ms: step.duration_ms,
+                passed: step.passed,
+            })
+            .collect(),
         row_params: &r.row_params,
         open: r.status == TestStatus::Fail,
         has_detail,
@@ -176,10 +215,27 @@ fn build_test_card(r: &apif_state::TestResult) -> TestCard<'_> {
 impl Reporter for HtmlReporter {
     fn on_suite_end(&self, results: &TestResults) -> Result<()> {
         let all = results.all();
-        let total = results.total();
-        let passed = results.passed();
-        let failed = results.failed();
-        let skipped = results.skipped();
+        let report = crate::ReportView::from_results(results);
+        let total = report.summary.total;
+        let passed = report.summary.passed;
+        let failed = report.summary.failed;
+        let skipped = report.summary.skipped;
+        let assertion_failures = report
+            .tests
+            .iter()
+            .filter(|test| test.failure_kind == Some("assertion_failure"))
+            .map(|test| {
+                test.assertion_diagnostics
+                    .iter()
+                    .filter(|assertion| !assertion.passed)
+                    .count()
+            })
+            .sum();
+        let execution_errors = report
+            .tests
+            .iter()
+            .filter(|test| test.failure_kind == Some("execution_error"))
+            .count();
         let metrics = results.metrics();
 
         let total_u64 = total as u64;
@@ -223,13 +279,20 @@ impl Reporter for HtmlReporter {
             a.pct_of_max = pct_of(a.elapsed_ms, assertion_elapsed_max);
         }
 
-        let mut tests: Vec<TestCard> = all.iter().map(build_test_card).collect();
+        let mut tests: Vec<TestCard> = all
+            .iter()
+            .zip(&report.tests)
+            .enumerate()
+            .map(|(index, (result, report_test))| build_test_card(result, report_test, index))
+            .collect();
         tests.sort_by_key(|t| !t.open);
 
         let ctx = ReportContext {
             total,
             passed,
             failed,
+            assertion_failures,
+            execution_errors,
             skipped,
             duration_ms: metrics.total_duration_ms,
             duration_display: crate::style::format_duration_ms(metrics.total_duration_ms),
@@ -249,7 +312,7 @@ impl Reporter for HtmlReporter {
         let rendered = env
             .get_template("report.html")
             .unwrap()
-            .render(&ctx)
+            .render(minijinja::value::Serde(&ctx))
             .context("failed to render HTML report")?;
 
         fs::write(&self.output_path, rendered).with_context(|| {
@@ -266,12 +329,42 @@ impl Reporter for HtmlReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apif_state::{AssertionRecord, TestResult};
+    use apif_state::{AssertionRecord, TestMeta, TestResult};
 
     #[test]
     fn html_reporter_new() {
         let reporter = HtmlReporter::new(PathBuf::from("report.html"));
         assert_eq!(reporter.output_path.to_str(), Some("report.html"));
+    }
+
+    #[test]
+    fn html_report_preserves_test_identity_and_meta_summary_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        let reporter = HtmlReporter::new(path.clone());
+        let mut results = TestResults::new();
+        results.add(TestResult::pass_with_meta(
+            "source.gctf",
+            10,
+            None,
+            TestMeta {
+                name: Some("display name".into()),
+                summary: Some("report summary".into()),
+                owner: Some("report-team".into()),
+                links: vec!["https://example.test/report".into()],
+                ..Default::default()
+            },
+        ));
+
+        reporter.on_suite_end(&results).unwrap();
+        let html = std::fs::read_to_string(path).unwrap();
+
+        assert!(html.contains(r#"title="source.gctf""#));
+        assert!(html.contains("report summary"));
+        assert!(
+            html.contains("https:&#x2f;&#x2f;example.test&#x2f;report"),
+            "missing metadata link:\n{html}"
+        );
     }
 
     #[test]
@@ -294,7 +387,7 @@ mod tests {
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("hero-fail"), "fail hero shown: {content}");
         assert!(
-            content.contains("1 of 2 tests failed"),
+            content.contains("0 assertion failures, 1 execution error"),
             "verdict title present: {content}"
         );
         assert!(
@@ -303,6 +396,59 @@ mod tests {
         );
         assert!(!content.contains("<svg"), "no donut chart: {content}");
         assert!(!content.contains("<canvas"), "no canvas element: {content}");
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn html_report_distinguishes_failure_kinds_and_links_to_each_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        let reporter = HtmlReporter::new(path.clone());
+        let mut results = TestResults::new();
+        results.add(
+            TestResult::fail("assertion.gctf", "2 assertions failed".into(), 10, None)
+                .with_assertions(vec![
+                    AssertionRecord {
+                        line: 4,
+                        expression: ".ok == true".into(),
+                        passed: false,
+                        elapsed_ms: 1,
+                        message: None,
+                        endpoint: None,
+                        expected: Some("true".into()),
+                        actual: Some("false".into()),
+                        hint: None,
+                    },
+                    AssertionRecord {
+                        line: 5,
+                        expression: ".count > 0".into(),
+                        passed: false,
+                        elapsed_ms: 1,
+                        message: None,
+                        endpoint: None,
+                        expected: Some("positive".into()),
+                        actual: Some("zero".into()),
+                        hint: None,
+                    },
+                ]),
+        );
+        results.add(TestResult::fail(
+            "connection.gctf",
+            "connection refused".into(),
+            12,
+            None,
+        ));
+        reporter.on_suite_end(&results).unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("2 assertion failures"));
+        assert!(content.contains("Assertion failures"));
+        assert!(content.contains("Execution errors"));
+        assert!(content.contains("Failure type"));
+        assert!(content.contains("Assertion failure"));
+        assert!(content.contains("Execution error"));
+        assert!(content.contains(r##"href="#test-1""##));
+        assert!(content.contains(r##"href="#test-2""##));
     }
 
     #[cfg_attr(miri, ignore)]
@@ -331,6 +477,38 @@ mod tests {
             content.contains(r#"<summary class="section-toggle">Tests (2)</summary>"#),
             "tests collapsed under a summary: {content}"
         );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn html_reporter_renders_step_verdicts_and_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+        let reporter = HtmlReporter::new(path.clone());
+        let result =
+            TestResult::fail("checkout.apif", "step failed".into(), 20, None).with_steps(vec![
+                apif_state::TestStepResult {
+                    address: Some("https://api.example.test".into()),
+                    duration_ms: 12,
+                    passed: true,
+                },
+                apif_state::TestStepResult {
+                    address: Some("grpc.local:4770".into()),
+                    duration_ms: 8,
+                    passed: false,
+                },
+            ]);
+        let mut results = TestResults::new();
+        results.add(result);
+        reporter.on_suite_end(&results).unwrap();
+
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.contains("#1 passed"));
+        assert!(content.contains("#2 failed"));
+        assert!(content.contains("12ms"));
+        assert!(content.contains("8ms"));
+        assert!(content.contains("api.example.test"));
+        assert!(content.contains("grpc.local:4770"));
     }
 
     #[cfg_attr(miri, ignore)]
@@ -499,7 +677,7 @@ mod tests {
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("<h2>Tests"), "section present: {content}");
         assert!(
-            content.contains(r#"<details class="test-card status-fail" open>"#),
+            content.contains(r#"<details id="test-1" class="test-card status-fail" open>"#),
             "failed card starts expanded: {content}"
         );
         assert!(content.contains(".status == active"));
@@ -542,6 +720,41 @@ mod tests {
             "theme toggle checkbox present: {content}"
         );
         assert!(
+            !content.contains("#theme-toggle{display:none;}"),
+            "keyboard-operable theme toggle must remain focusable: {content}"
+        );
+        assert!(
+            content.contains(r#"aria-label="Toggle dark mode""#),
+            "theme toggle has an accessible name: {content}"
+        );
+        assert!(
+            content.contains(
+                r#"<nav class="failure-nav" aria-label="Failed and errored test details">"#
+            ),
+            "failure navigation has a semantic label: {content}"
+        );
+        assert!(
+            content.contains(r##"<a class="skip-link" href="#report-content">Skip to report</a>"##)
+                && content.contains(r#"<main class="container" id="report-content">"#),
+            "report has a main landmark and skip link: {content}"
+        );
+        assert!(
+            content.contains("<h1 class=\"hero-title\">"),
+            "report verdict is the primary heading: {content}"
+        );
+        assert!(
+            content.contains("a:focus-visible"),
+            "navigation links have visible keyboard focus: {content}"
+        );
+        assert!(
+            content.contains("@media (prefers-reduced-motion:reduce)"),
+            "smooth navigation respects reduced-motion preferences: {content}"
+        );
+        assert!(
+            !content.contains("<script") && !content.contains("cdn.jsdelivr.net"),
+            "report interactions and styles work offline: {content}"
+        );
+        assert!(
             content.contains("#theme-toggle:checked ~ .page"),
             "checked state overrides theme variables: {content}"
         );
@@ -568,7 +781,7 @@ mod tests {
 
         let content = fs::read_to_string(&path).unwrap();
         assert!(
-            content.contains(r#"<div class="test-card test-card-plain status-pass">"#),
+            content.contains(r#"<div id="test-1" class="test-card test-card-plain status-pass">"#),
             "renders as a plain row, not a <details> with an empty body: {content}"
         );
         assert!(

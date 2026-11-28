@@ -5,23 +5,11 @@ pub struct FileUtils;
 
 impl FileUtils {
     pub fn collect_test_files(path: &Path, exclude_patterns: &[String]) -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        let walker = ignore::WalkBuilder::new(path)
-            .git_global(true)
-            .git_ignore(true)
-            .git_exclude(true)
-            .sort_by_file_path(|a, b| a.cmp(b))
-            .build();
-        for entry in walker.flatten() {
-            let p = entry.path();
-            if p.extension()
-                .is_some_and(|ext| ext == "gctf" || ext == "httf" || ext == "apif")
-                && !is_excluded(p, exclude_patterns)
-            {
-                files.push(p.to_path_buf());
-            }
-        }
-        files
+        collect_files(path, exclude_patterns, &["gctf", "httf", "apif"])
+    }
+
+    pub fn collect_request_files(path: &Path, exclude_patterns: &[String]) -> Vec<PathBuf> {
+        collect_files(path, exclude_patterns, &["http", "rest"])
     }
 
     pub fn sort_files(files: &mut [PathBuf], sort_by: &str) {
@@ -64,6 +52,27 @@ impl FileUtils {
     }
 }
 
+fn collect_files(path: &Path, exclude_patterns: &[String], extensions: &[&str]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let walker = ignore::WalkBuilder::new(path)
+        .git_global(true)
+        .git_ignore(true)
+        .git_exclude(true)
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .build();
+    for entry in walker.flatten() {
+        let p = entry.path();
+        if p.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extensions.contains(&extension))
+            && !is_excluded(p, exclude_patterns)
+        {
+            files.push(p.to_path_buf());
+        }
+    }
+    files
+}
+
 fn is_excluded(path: &Path, exclude_patterns: &[String]) -> bool {
     if exclude_patterns.is_empty() {
         return false;
@@ -103,9 +112,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         fs::write(dir.join("test.gctf"), "content").unwrap();
+        fs::write(dir.join("request.http"), "GET /health\n").unwrap();
+        fs::write(dir.join("request.rest"), "GET /health\n").unwrap();
         fs::write(dir.join("other.txt"), "content").unwrap();
         let files = FileUtils::collect_test_files(dir, &[]);
-        assert_eq!(files.len(), 1);
+        assert_eq!(files, vec![dir.join("test.gctf")]);
+        assert_eq!(
+            FileUtils::collect_request_files(dir, &[]),
+            vec![dir.join("request.http"), dir.join("request.rest")]
+        );
     }
 
     #[test]

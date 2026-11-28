@@ -15,13 +15,13 @@ fn uuid_plugin() {
 
     // Valid UUID
     let result = engine
-        .evaluate("@uuid(.id)", &response, None, None)
+        .evaluate("@is_uuid(.id)", &response, None, None)
         .unwrap();
     assert_eq!(result, AssertionResult::Pass);
 
     // Invalid UUID
     let result = engine
-        .evaluate("@uuid(.bad_id)", &response, None, None)
+        .evaluate("@is_uuid(.bad_id)", &response, None, None)
         .unwrap();
     if let AssertionResult::Fail { message: msg, .. } = result {
         assert!(msg.contains("Expected valid UUID"));
@@ -39,12 +39,12 @@ fn email_plugin() {
     });
 
     let result = engine
-        .evaluate("@email(.email)", &response, None, None)
+        .evaluate("@is_email(.email)", &response, None, None)
         .unwrap();
     assert_eq!(result, AssertionResult::Pass);
 
     let result = engine
-        .evaluate("@email(.bad_email)", &response, None, None)
+        .evaluate("@is_email(.bad_email)", &response, None, None)
         .unwrap();
     assert!(matches!(result, AssertionResult::Fail { .. }));
 }
@@ -57,11 +57,13 @@ fn ip_plugin() {
         "bad_ip": "999.999.999.999"
     });
 
-    let result = engine.evaluate("@ip(.ip)", &response, None, None).unwrap();
+    let result = engine
+        .evaluate("@is_ip(.ip)", &response, None, None)
+        .unwrap();
     assert_eq!(result, AssertionResult::Pass);
 
     let result = engine
-        .evaluate("@ip(.bad_ip)", &response, None, None)
+        .evaluate("@is_ip(.bad_ip)", &response, None, None)
         .unwrap();
     assert!(matches!(result, AssertionResult::Fail { .. }));
 }
@@ -75,12 +77,12 @@ fn url_plugin() {
     });
 
     let result = engine
-        .evaluate("@url(.url)", &response, None, None)
+        .evaluate("@is_url(.url)", &response, None, None)
         .unwrap();
     assert_eq!(result, AssertionResult::Pass);
 
     let result = engine
-        .evaluate("@url(.bad_url)", &response, None, None)
+        .evaluate("@is_url(.bad_url)", &response, None, None)
         .unwrap();
     assert!(matches!(result, AssertionResult::Fail { .. }));
 }
@@ -94,12 +96,12 @@ fn timestamp_plugin() {
     });
 
     let result = engine
-        .evaluate("@timestamp(.ts)", &response, None, None)
+        .evaluate("@is_timestamp(.ts)", &response, None, None)
         .unwrap();
     assert_eq!(result, AssertionResult::Pass);
 
     let result = engine
-        .evaluate("@timestamp(.bad_ts)", &response, None, None)
+        .evaluate("@is_timestamp(.bad_ts)", &response, None, None)
         .unwrap();
     assert!(matches!(result, AssertionResult::Fail { .. }));
 }
@@ -161,7 +163,7 @@ fn uuid_edge_cases() {
     let response = json!({"uuid": "550e8400-e29b-41d4-a716-446655440000"});
     assert_eq!(
         engine
-            .evaluate("@uuid(.uuid)", &response, None, None)
+            .evaluate("@is_uuid(.uuid)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -170,7 +172,7 @@ fn uuid_edge_cases() {
     let response = json!({"uuid": "00000000-0000-0000-0000-000000000000"});
     assert_eq!(
         engine
-            .evaluate("@uuid(.uuid)", &response, None, None)
+            .evaluate("@is_uuid(.uuid)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -179,7 +181,7 @@ fn uuid_edge_cases() {
     let response = json!({"uuid": "550e8400e29b41d4a716446655440000"});
     assert_eq!(
         engine
-            .evaluate("@uuid(.uuid)", &response, None, None)
+            .evaluate("@is_uuid(.uuid)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -188,7 +190,7 @@ fn uuid_edge_cases() {
     let response = json!({"uuid": ""});
     assert!(matches!(
         engine
-            .evaluate("@uuid(.uuid)", &response, None, None)
+            .evaluate("@is_uuid(.uuid)", &response, None, None)
             .unwrap(),
         AssertionResult::Fail { .. }
     ));
@@ -202,7 +204,7 @@ fn email_edge_cases() {
     let response = json!({"email": "user@mail.example.com"});
     assert_eq!(
         engine
-            .evaluate("@email(.email)", &response, None, None)
+            .evaluate("@is_email(.email)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -211,7 +213,7 @@ fn email_edge_cases() {
     let response = json!({"email": "user+tag@example.com"});
     assert_eq!(
         engine
-            .evaluate("@email(.email)", &response, None, None)
+            .evaluate("@is_email(.email)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -220,7 +222,7 @@ fn email_edge_cases() {
     let response = json!({"email": "user123@example123.com"});
     assert_eq!(
         engine
-            .evaluate("@email(.email)", &response, None, None)
+            .evaluate("@is_email(.email)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -229,7 +231,7 @@ fn email_edge_cases() {
     let response = json!({"email": "userexample.com"});
     assert!(matches!(
         engine
-            .evaluate("@email(.email)", &response, None, None)
+            .evaluate("@is_email(.email)", &response, None, None)
             .unwrap(),
         AssertionResult::Fail { .. }
     ));
@@ -238,7 +240,7 @@ fn email_edge_cases() {
     let response = json!({"email": ""});
     assert!(matches!(
         engine
-            .evaluate("@email(.email)", &response, None, None)
+            .evaluate("@is_email(.email)", &response, None, None)
             .unwrap(),
         AssertionResult::Fail { .. }
     ));
@@ -251,35 +253,45 @@ fn ip_edge_cases() {
     // IPv6 loopback
     let response = json!({"ip": "::1"});
     assert_eq!(
-        engine.evaluate("@ip(.ip)", &response, None, None).unwrap(),
+        engine
+            .evaluate("@is_ip(.ip)", &response, None, None)
+            .unwrap(),
         AssertionResult::Pass
     );
 
     // IPv6 full
     let response = json!({"ip": "2001:0db8:85a3:0000:0000:8a2e:0370:7334"});
     assert_eq!(
-        engine.evaluate("@ip(.ip)", &response, None, None).unwrap(),
+        engine
+            .evaluate("@is_ip(.ip)", &response, None, None)
+            .unwrap(),
         AssertionResult::Pass
     );
 
     // IPv4 min
     let response = json!({"ip": "0.0.0.0"});
     assert_eq!(
-        engine.evaluate("@ip(.ip)", &response, None, None).unwrap(),
+        engine
+            .evaluate("@is_ip(.ip)", &response, None, None)
+            .unwrap(),
         AssertionResult::Pass
     );
 
     // IPv4 max
     let response = json!({"ip": "255.255.255.255"});
     assert_eq!(
-        engine.evaluate("@ip(.ip)", &response, None, None).unwrap(),
+        engine
+            .evaluate("@is_ip(.ip)", &response, None, None)
+            .unwrap(),
         AssertionResult::Pass
     );
 
     // Out of range
     let response = json!({"ip": "256.0.0.1"});
     assert!(matches!(
-        engine.evaluate("@ip(.ip)", &response, None, None).unwrap(),
+        engine
+            .evaluate("@is_ip(.ip)", &response, None, None)
+            .unwrap(),
         AssertionResult::Fail { .. }
     ));
 }
@@ -292,7 +304,7 @@ fn url_edge_cases() {
     let response = json!({"url": "https://example.com:8080/path"});
     assert_eq!(
         engine
-            .evaluate("@url(.url)", &response, None, None)
+            .evaluate("@is_url(.url)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -301,7 +313,7 @@ fn url_edge_cases() {
     let response = json!({"url": "https://example.com/path?query=1#anchor"});
     assert_eq!(
         engine
-            .evaluate("@url(.url)", &response, None, None)
+            .evaluate("@is_url(.url)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -310,7 +322,7 @@ fn url_edge_cases() {
     let response = json!({"url": "ftp://ftp.example.com"});
     assert_eq!(
         engine
-            .evaluate("@url(.url)", &response, None, None)
+            .evaluate("@is_url(.url)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -319,7 +331,7 @@ fn url_edge_cases() {
     let response = json!({"url": "example.com"});
     assert!(matches!(
         engine
-            .evaluate("@url(.url)", &response, None, None)
+            .evaluate("@is_url(.url)", &response, None, None)
             .unwrap(),
         AssertionResult::Fail { .. }
     ));
@@ -328,7 +340,7 @@ fn url_edge_cases() {
     let response = json!({"url": ""});
     assert!(matches!(
         engine
-            .evaluate("@url(.url)", &response, None, None)
+            .evaluate("@is_url(.url)", &response, None, None)
             .unwrap(),
         AssertionResult::Fail { .. }
     ));
@@ -342,7 +354,7 @@ fn timestamp_edge_cases() {
     let response = json!({"ts": "2024-01-15T10:30:00+03:00"});
     assert_eq!(
         engine
-            .evaluate("@timestamp(.ts)", &response, None, None)
+            .evaluate("@is_timestamp(.ts)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -351,7 +363,7 @@ fn timestamp_edge_cases() {
     let response = json!({"ts": "2024-01-15T10:30:00Z"});
     assert_eq!(
         engine
-            .evaluate("@timestamp(.ts)", &response, None, None)
+            .evaluate("@is_timestamp(.ts)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -360,7 +372,7 @@ fn timestamp_edge_cases() {
     let response = json!({"ts": "1970-01-01T00:00:00Z"});
     assert_eq!(
         engine
-            .evaluate("@timestamp(.ts)", &response, None, None)
+            .evaluate("@is_timestamp(.ts)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
@@ -369,7 +381,7 @@ fn timestamp_edge_cases() {
     let response = json!({"ts": "2024-01-15"});
     assert!(matches!(
         engine
-            .evaluate("@timestamp(.ts)", &response, None, None)
+            .evaluate("@is_timestamp(.ts)", &response, None, None)
             .unwrap(),
         AssertionResult::Fail { .. }
     ));
@@ -378,7 +390,7 @@ fn timestamp_edge_cases() {
     let response = json!({"ts": "10:30:00"});
     assert!(matches!(
         engine
-            .evaluate("@timestamp(.ts)", &response, None, None)
+            .evaluate("@is_timestamp(.ts)", &response, None, None)
             .unwrap(),
         AssertionResult::Fail { .. }
     ));
@@ -499,19 +511,19 @@ fn multiple_plugins_in_one_assertion() {
     // All should pass
     assert_eq!(
         engine
-            .evaluate("@uuid(.id)", &response, None, None)
+            .evaluate("@is_uuid(.id)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
     assert_eq!(
         engine
-            .evaluate("@email(.email)", &response, None, None)
+            .evaluate("@is_email(.email)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );
     assert_eq!(
         engine
-            .evaluate("@url(.url)", &response, None, None)
+            .evaluate("@is_url(.url)", &response, None, None)
             .unwrap(),
         AssertionResult::Pass
     );

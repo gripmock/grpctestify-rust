@@ -78,7 +78,6 @@ pub struct CoverageConfig {
 }
 
 pub const ENV_GRPCTESTIFY_ADDRESS: &str = "GRPCTESTIFY_ADDRESS";
-pub const ENV_GRPCTESTIFY_COMPRESSION: &str = "GRPCTESTIFY_COMPRESSION";
 
 pub fn compression_from_env() -> apif_grpc_transport::CompressionMode {
     static CACHE: std::sync::OnceLock<apif_grpc_transport::CompressionMode> =
@@ -97,11 +96,6 @@ pub fn read_compression_from_env() -> apif_grpc_transport::CompressionMode {
         _ => apif_grpc_transport::CompressionMode::None,
     }
 }
-
-pub const ENV_GRPCTESTIFY_TLS_CERT_FILE: &str = "GRPCTESTIFY_TLS_CERT_FILE";
-pub const ENV_GRPCTESTIFY_TLS_KEY_FILE: &str = "GRPCTESTIFY_TLS_KEY_FILE";
-pub const ENV_GRPCTESTIFY_TLS_CA_FILE: &str = "GRPCTESTIFY_TLS_CA_FILE";
-pub const ENV_GRPCTESTIFY_TLS_SERVER_NAME: &str = "GRPCTESTIFY_TLS_SERVER_NAME";
 
 pub fn default_address() -> String {
     default_address_for(None)

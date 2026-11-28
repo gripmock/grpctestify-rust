@@ -1,0 +1,30 @@
+--- ADDRESS ---
+127.0.0.1:50051
+
+--- ENDPOINT ---
+echo.EchoService/Repeat
+
+--- PROTO ---
+files: echo.proto
+import_paths: .
+
+--- REQUEST ---
+{
+  "message": "first"
+}
+
+--- REQUEST ---
+{
+  "message": "second"
+}
+
+--- REQUEST ---
+{
+  "message": "third"
+}
+
+--- RESPONSE ---
+{
+  "total_messages": 3,
+  "concatenated": "first second third"
+}

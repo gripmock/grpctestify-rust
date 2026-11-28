@@ -33,6 +33,22 @@ fn write_pair(dir: &Path, address: &str) {
     .expect("write b_fail.gctf");
 }
 
+fn write_report_fixture(dir: &Path, address: &str) {
+    write_pair(dir, address);
+    std::fs::write(
+        dir.join("c_rich_fail.gctf"),
+        format!(
+            "--- META ---\nname: chained report failure\nsummary: Exercises shared report details\ntags: [reports, regression]\nowner: report-team\nlinks:\n  - https://example.test/report\n\n--- ADDRESS ---\n{address}\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- REQUEST ---\n{{}}\n\n--- ASSERTS ---\n.status == \"SERVING\"\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- REQUEST ---\n{{}}\n\n--- ASSERTS ---\n.status == \"NOT_SERVING\"\n"
+        ),
+    )
+    .expect("write c_rich_fail.gctf");
+    std::fs::write(
+        dir.join("d_execution_error.gctf"),
+        "--- ADDRESS ---\n127.0.0.1:1\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- REQUEST ---\n{}\n\n--- RESPONSE ---\n{}\n",
+    )
+    .expect("write d_execution_error.gctf");
+}
+
 fn write_pass_only(dir: &Path, address: &str) {
     std::fs::write(
         dir.join("a_pass.gctf"),
@@ -46,6 +62,8 @@ fn write_pass_only(dir: &Path, address: &str) {
 /// Collapse run-to-run-variable substrings to fixed placeholders.
 fn scrub(text: &str, tmp_root: &Path) -> String {
     let mut s = text.to_string();
+    let loopback = regex::Regex::new(r"127\.0\.0\.1:\d+").unwrap();
+    s = loopback.replace_all(&s, "127.0.0.1:<PORT>").into_owned();
 
     let tmp_root_str = tmp_root.to_string_lossy().into_owned();
     s = s.replace(&tmp_root_str, "<TMPDIR>");
@@ -101,6 +119,17 @@ fn scrub(text: &str, tmp_root: &Path) -> String {
 
     let junit_time = regex::Regex::new(r#"time="[\d.]+""#).unwrap();
     s = junit_time.replace_all(&s, r#"time="<N>""#).into_owned();
+    let junit_step_duration =
+        regex::Regex::new(r#"(<property name="step\.\d+\.duration_ms" value=")\d+("/>)"#).unwrap();
+    s = junit_step_duration
+        .replace_all(&s, "${1}0${2}")
+        .into_owned();
+    let junit_assertion_timing =
+        regex::Regex::new(r#"(<property name="assertion\.\d+\.elapsed_ms" value=")\d+("/>)"#)
+            .unwrap();
+    s = junit_assertion_timing
+        .replace_all(&s, "${1}0${2}")
+        .into_owned();
 
     // Scalar timing fields in JSON/YAML report bodies.
     let scalar_keys = [
@@ -267,7 +296,7 @@ async fn golden_silent() {
 async fn golden_stream_ndjson() {
     let address = spawn_health_server().await;
     let dir = tempfile::tempdir().unwrap();
-    write_pair(dir.path(), &address);
+    write_report_fixture(dir.path(), &address);
 
     let output = support::cli_command()
         .env("NO_COLOR", "1")
@@ -278,6 +307,7 @@ async fn golden_stream_ndjson() {
             "--progress",
             "none",
             "--stream",
+            "--capture-exchange",
             dir.path().to_str().unwrap(),
         ])
         .output()
@@ -288,16 +318,18 @@ async fn golden_stream_ndjson() {
     // Each line is a standalone JSON event whose key order is stable
     // (serde field order) but whose *field values* (timestamps, durations,
     // temp paths) aren't — scrub the whole stream as one blob.
-    assert_golden(
-        "run_stream_ndjson",
-        &scrub(&String::from_utf8_lossy(&output.stdout), dir.path()),
+    let content = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        content.contains(r#""captured_exchange":{"headers":"#),
+        "stream includes the captured exchange when requested: {content}"
     );
+    assert_golden("run_stream_ndjson", &scrub(&content, dir.path()));
 }
 
 async fn run_report_form(name: &str, format: &str) {
     let address = spawn_health_server().await;
     let dir = tempfile::tempdir().unwrap();
-    write_pair(dir.path(), &address);
+    write_report_fixture(dir.path(), &address);
     let out_path = dir.path().join(format!("report.{format}"));
 
     let output = support::cli_command()
@@ -518,5 +550,88 @@ mod scrub_tests {
             scrub(text, tmp_root),
             "\"fullName\": \"<TMPDIR>/a_pass.gctf\""
         );
+    }
+
+    #[test]
+    fn scrub_replaces_ephemeral_loopback_ports() {
+        assert_eq!(
+            scrub("address=127.0.0.1:52331", Path::new("/tmp/AbC123")),
+            "address=127.0.0.1:<PORT>"
+        );
+    }
+
+    #[test]
+    fn scrub_replaces_junit_step_durations() {
+        assert_eq!(
+            scrub(
+                r#"<property name="step.1.duration_ms" value="37"/>"#,
+                Path::new("/tmp/AbC123")
+            ),
+            r#"<property name="step.1.duration_ms" value="0"/>"#
+        );
+    }
+
+    #[test]
+    fn scrub_replaces_junit_assertion_timings() {
+        assert_eq!(
+            scrub(
+                r#"<property name="assertion.2.elapsed_ms" value="37"/>"#,
+                Path::new("/tmp/AbC123")
+            ),
+            r#"<property name="assertion.2.elapsed_ms" value="0"/>"#
+        );
+    }
+}
+
+#[test]
+fn rich_report_goldens_preserve_shared_details_across_formats() {
+    for (name, link, content_type) in [
+        (
+            "run_json",
+            "https://example.test/report",
+            "application/grpc",
+        ),
+        (
+            "run_yaml",
+            "https://example.test/report",
+            "application/grpc",
+        ),
+        (
+            "run_junit",
+            "https://example.test/report",
+            "application/grpc",
+        ),
+        (
+            "run_html",
+            "https:&#x2f;&#x2f;example.test&#x2f;report",
+            "application&#x2f;grpc",
+        ),
+        (
+            "run_allure",
+            "https://example.test/report",
+            "application/grpc",
+        ),
+        (
+            "run_stream_ndjson",
+            "https://example.test/report",
+            "application/grpc",
+        ),
+    ] {
+        let path = format!("tests/golden/output_forms/{name}.golden");
+        let content = std::fs::read_to_string(&path).unwrap();
+        for detail in [
+            "chained report failure",
+            "Exercises shared report details",
+            "report-team",
+            link,
+            "NOT_SERVING",
+            "Connection refused",
+            content_type,
+        ] {
+            assert!(
+                content.contains(detail),
+                "{name} golden omits shared detail {detail:?}"
+            );
+        }
     }
 }

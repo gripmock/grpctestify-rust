@@ -3,7 +3,7 @@ import { Seg } from 'luvo/ui/Seg';
 import { useStore, workspaceDirty } from '../../lib/store';
 import { PROTO_SOURCES, applyProtoSource, csvJoin, csvList, protoSourceOf, setKey } from '../../lib/section-model';
 import type { ProtoSource } from '../../lib/section-model';
-import { bytesToBase64, protoKindOf, type ProtoFile, type ProtoKind } from '../../lib/proto-files';
+import { protoKindOf, uploadProto, type ProtoFile, type ProtoKind } from '../../lib/proto-files';
 import { missingPaths } from '../../lib/assert-problems';
 import { useToast } from 'luvo/ui/useToast';
 import { useModal } from 'luvo/ui/useModal';
@@ -63,18 +63,7 @@ export function ProtoEditor() {
     if (!kind) { toast.error(`${file.name}: not a .proto or a descriptor set`); return; }
     setUploading(true);
     try {
-      const body = kind === 'descriptor'
-        ? {
-            filename: file.name,
-            encoding: 'base64',
-            content: bytesToBase64(new Uint8Array(await file.arrayBuffer())),
-          }
-        : { filename: file.name, content: await file.text() };
-      const res = await fetch('/api/proto-upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
+      const res = await uploadProto(file, kind);
       if (!res.ok) { toast.error(`${file.name}: ${await res.text()}`); return; }
       load();
       refreshCollections();

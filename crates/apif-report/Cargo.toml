@@ -1,6 +1,6 @@
 [package]
 name = "apif-report"
-version = "0.2.3"
+version = "0.2.4"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -15,7 +15,7 @@ anyhow = { workspace = true }
 apif-cfg-runtime = { path = "../apif-cfg-runtime", version = "0.1.0" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde_yaml_ng = { workspace = true }
+yaml_serde = { workspace = true }
 tracing = { workspace = true }
 console = "0.16"
 minijinja = { workspace = true }

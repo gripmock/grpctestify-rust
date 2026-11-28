@@ -32,6 +32,7 @@ fn test_app(collections_dir: PathBuf) -> Router {
         write_lock: tokio::sync::Mutex::new(()),
         collections_mtime: Arc::new(AtomicU64::new(0)),
         jobs: Default::default(),
+        watcher_state: Default::default(),
     });
     serve::build_app(state)
 }
@@ -52,6 +53,7 @@ fn test_app_project(dir: PathBuf) -> Router {
         write_lock: tokio::sync::Mutex::new(()),
         collections_mtime: Arc::new(AtomicU64::new(0)),
         jobs: Default::default(),
+        watcher_state: Default::default(),
     });
     serve::build_app(state)
 }
@@ -143,7 +145,99 @@ async fn version() {
     assert!(!body["version"].as_str().unwrap_or("").is_empty());
 }
 
+#[tokio::test]
+async fn docs_endpoint_matches_cli_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("grpc.gctf"),
+        "--- ENDPOINT ---\nusers.UserService/GetUser\n\n--- REQUEST ---\n{}\n\n--- RESPONSE ---\n{}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("http.httf"),
+        "--- ADDRESS ---\nhttps://api.example.test\n\n--- ENDPOINT ---\nGET /users\n\n--- ASSERTS ---\n@status() == 200\n",
+    )
+    .unwrap();
+
+    let cli_output_dir = dir.path().join("cli-docs");
+    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_grpctestify"))
+        .arg("docs")
+        .arg(dir.path())
+        .arg("--output")
+        .arg(&cli_output_dir)
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "docs command failed: {}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+
+    let cli_pages = std::fs::read_dir(&cli_output_dir)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            (
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                std::fs::read_to_string(path).unwrap(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+
+    let workbench = start_server(test_app(dir.path().to_path_buf())).await;
+    let (status, body) =
+        post_json(&workbench, "/api/docs", &serde_json::json!({"paths": []})).await;
+    assert_eq!(status, 200, "{body:#}");
+
+    let workbench_pages = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|page| {
+            (
+                page["name"].as_str().unwrap().to_string(),
+                page["markdown"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(workbench_pages, cli_pages);
+}
+
 // ─── Collections ────────────────────────────────────────────
+
+#[tokio::test]
+async fn gripmock_admin_proxy_is_not_exposed() {
+    let workbench = start_server(test_app(PathBuf::from("examples"))).await;
+    let response = reqwest::get(format!(
+        "{workbench}/api/gripmock/stubs?admin_url=http://localhost"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 404);
+}
+
+#[tokio::test]
+async fn job_summary_does_not_expose_a_mock_target() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mock.gctf"),
+        "--- ADDRESS ---\n127.0.0.1:1\n\n--- ENDPOINT ---\na.Svc/Call\n\n--- REQUEST ---\n{}\n\n--- ASSERTS ---\n@status() == 0\n",
+    )
+    .unwrap();
+    let workbench = start_server(test_app(dir.path().to_path_buf())).await;
+
+    let (status, body) = post_json(
+        &workbench,
+        "/api/jobs",
+        &serde_json::json!({
+            "paths": ["mock.gctf"],
+            "mock_target": "127.0.0.1:4770",
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.get("mock_target").is_none());
+}
 
 #[tokio::test]
 async fn list_collections() {
@@ -287,6 +381,11 @@ async fn execute_sends_the_body_a_run_would_send() {
     });
     let (status, body) = post_json(&url, "/api/call", &req).await;
     assert_eq!(status, 200);
+    assert_eq!(body["success"], true);
+    assert_eq!(body["grpc_status"], 200);
+    assert_eq!(body["shape"], "unary");
+    assert_eq!(body["messages_total"], 1);
+    assert_eq!(body["messages_truncated"], false);
     let answered = &body["messages"][0];
     assert_eq!(answered["body"], "{}");
     assert_eq!(answered["headers"]["content-type"], "application/json");
@@ -545,7 +644,7 @@ async fn a_mixed_suite_runs_as_one_job() {
         .expect("the run wrote a report");
     let (status, json) = get_json(&url, &format!("/api/jobs/{id}/report/{report}")).await;
     assert_eq!(status, 200);
-    let families: Vec<(&str, &str)> = json["results"]
+    let families: Vec<(&str, &str)> = json["tests"]
         .as_array()
         .expect("results")
         .iter()
@@ -713,7 +812,12 @@ async fn call_no_server() {
     let req = serde_json::json!({"endpoint":"x.Y/z","body":{},"address":"127.0.0.1:1"});
     let (status, body) = post_json(&url, "/api/call", &req).await;
     assert_eq!(status, 200);
-    assert!(!body["success"].as_bool().unwrap_or(true));
+    assert_eq!(body["success"], false);
+    assert_eq!(body["messages"], serde_json::json!([]));
+    assert_eq!(body["messages_total"], 0);
+    assert_eq!(body["messages_truncated"], false);
+    assert!(body["headers"].is_object());
+    assert!(body["trailers"].is_object());
     assert!(!body["error"].as_str().unwrap_or("").is_empty());
 }
 
@@ -753,6 +857,56 @@ async fn import_grpcurl_invalid_flag() {
     let req = serde_json::json!({"args":["grpcurl","--unknown-flag"]});
     let (status, _) = post_json(&url, "/api/import-grpcurl", &req).await;
     assert_eq!(status, 400, "invalid flag should return 400");
+}
+
+#[tokio::test]
+async fn request_file_import_returns_ordered_requests_and_script_status() {
+    let url = start_server(test_app(PathBuf::from("examples"))).await;
+    let req = serde_json::json!({
+        "filename": "../../not-read.http",
+        "source": "### list users\nGET {{API}}/users\nAuthorization: Bearer {{TOKEN}}\n\n### greet\nGRPC {{GRPC_ADDRESS}}/example.Greeter/SayHello\nContent-Type: application/json\n\n{\"name\":\"{{NAME}}\"}\n> {% client.log(\"inert\") %}\n"
+    });
+
+    let (status, body) = post_json(&url, "/api/import-request-file", &req).await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["diagnostics"], serde_json::json!([]));
+    let requests = body["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2, "{body}");
+    assert_eq!(requests[0]["name"], "list users");
+    assert_eq!(requests[0]["kind"], "http");
+    assert_eq!(requests[0]["method"], "GET");
+    assert_eq!(requests[0]["target"], "{{API}}/users");
+    assert_eq!(requests[0]["headers"][0]["value"], "Bearer {{TOKEN}}");
+    assert_eq!(requests[1]["name"], "greet");
+    assert_eq!(requests[1]["kind"], "grpc");
+    assert_eq!(
+        requests[1]["target"],
+        "{{GRPC_ADDRESS}}/example.Greeter/SayHello"
+    );
+    assert_eq!(requests[1]["body"], "{\"name\":\"{{NAME}}\"}");
+    assert_eq!(requests[1]["has_scripts"], true);
+}
+
+#[tokio::test]
+async fn request_file_import_returns_source_located_parse_errors() {
+    let url = start_server(test_app(PathBuf::from("examples"))).await;
+    let req = serde_json::json!({
+        "filename": "broken.http",
+        "source": "GET /users\ninvalid header\n"
+    });
+
+    let (status, body) = post_json(&url, "/api/import-request-file", &req).await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["diagnostics"][0]["line"], 2);
+    assert_eq!(body["diagnostics"][0]["column"], 1);
+    assert!(
+        body["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Malformed header")
+    );
 }
 
 #[tokio::test]
@@ -1047,8 +1201,11 @@ async fn project_create_directory_and_move() {
 
 // ─── /api/run — full ASSERTS evaluation via the shared runner ─────────
 
+/// Regression: the ASSERTS stream handler consumed messages without pushing
+/// them into `captured_response`, so ASSERTS-only tests returned zero
+/// `response_messages` and the playground showed "No response messages".
 #[tokio::test]
-async fn run_passing_gctf_reports_success_and_assertion_detail() {
+async fn run_passing_gctf_reports_assertions_and_response_messages() {
     let address = support::spawn_health_server().await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1070,34 +1227,178 @@ async fn run_passing_gctf_reports_success_and_assertion_detail() {
         body["assertions"][0]["expression"],
         ".status == \"SERVING\""
     );
-}
-
-/// Regression: the ASSERTS stream handler consumed messages without pushing
-/// them into `captured_response`, so ASSERTS-only tests returned zero
-/// `response_messages` and the playground showed "No response messages".
-#[tokio::test]
-async fn run_asserts_only_gctf_returns_response_messages() {
-    let address = support::spawn_health_server().await;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("msgs.gctf"),
-        format!(
-            "--- ADDRESS ---\n{address}\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- REQUEST ---\n{{}}\n\n--- ASSERTS ---\n.status == \"SERVING\"\n"
-        ),
-    )
-    .unwrap();
-
-    let url = start_server(test_app(dir.path().to_path_buf())).await;
-    let req = serde_json::json!({"collection_path": "msgs.gctf"});
-    let (status, body) = post_json(&url, "/api/run", &req).await;
-
-    assert_eq!(status, 200);
-    assert!(body["success"].as_bool().unwrap_or(false), "{body:#}");
     assert_eq!(
         body["response_messages"],
         serde_json::json!([{"status": "SERVING"}]),
         "{body:#}"
     );
+}
+
+#[tokio::test]
+async fn playground_and_cli_report_the_same_failed_nested_response_assertion() {
+    use axum::routing::get;
+
+    let target = start_server(Router::new().route(
+        "/profile",
+        get(|| async {
+            axum::Json(serde_json::json!({
+                "account": {
+                    "profile": {
+                        "name": "Ada"
+                    }
+                }
+            }))
+        }),
+    ))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let test_path = dir.path().join("nested.httf");
+    let expression = ".account.profile.name == \"Grace\"";
+    std::fs::write(
+        &test_path,
+        format!(
+            "--- ADDRESS ---\n{target}\n\n--- ENDPOINT ---\nGET /profile\n\n--- ASSERTS ---\n{expression}\n"
+        ),
+    )
+    .unwrap();
+
+    let url = start_server(test_app(dir.path().to_path_buf())).await;
+    let (status, playground) = post_json(
+        &url,
+        "/api/run",
+        &serde_json::json!({"collection_path": "nested.httf"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{playground:#}");
+
+    let report_path = dir.path().join("report.json");
+    let binary = env!("CARGO_BIN_EXE_grpctestify");
+    let test_file = test_path.clone();
+    let workspace = dir.path().to_path_buf();
+    let cli_report_path = report_path.clone();
+    let cli = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(binary)
+            .args([
+                "run",
+                test_file.to_str().unwrap(),
+                "--log-format",
+                "json",
+                "--log-output",
+                cli_report_path.to_str().unwrap(),
+                "--progress",
+                "none",
+            ])
+            .current_dir(workspace)
+            .output()
+    })
+    .await
+    .expect("CLI task")
+    .expect("run CLI");
+    assert!(
+        !cli.status.success(),
+        "nested assertion unexpectedly passed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&cli.stdout),
+        String::from_utf8_lossy(&cli.stderr)
+    );
+
+    let cli_report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
+    let cli_assertion = &cli_report["tests"][0]["assertion_diagnostics"][0];
+    let playground_assertion = &playground["assertions"][0];
+
+    assert_eq!(cli_assertion["passed"], false);
+    for key in ["expression", "expected", "actual"] {
+        assert_eq!(
+            playground_assertion[key], cli_assertion[key],
+            "assertion field {key} differs"
+        );
+    }
+    assert_eq!(cli_assertion["expression"], expression);
+    assert_eq!(cli_assertion["expected"], "== \"Grace\"");
+    assert_eq!(cli_assertion["actual"], "\"Ada\"");
+}
+
+#[tokio::test]
+async fn playground_and_cli_report_the_same_gctf_assertion_outcome() {
+    let address = support::spawn_health_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let test_path = dir.path().join("parity.gctf");
+    std::fs::write(
+        dir.path().join("health.proto"),
+        r#"syntax = "proto3";
+package grpc.health.v1;
+service Health {
+  rpc Check(HealthCheckRequest) returns (HealthCheckResponse);
+}
+message HealthCheckRequest {
+  string service = 1;
+}
+message HealthCheckResponse {
+  ServingStatus status = 1;
+}
+enum ServingStatus {
+  UNKNOWN = 0;
+  SERVING = 1;
+  NOT_SERVING = 2;
+  SERVICE_UNKNOWN = 3;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &test_path,
+        format!(
+            "--- ADDRESS ---\n{address}\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- PROTO ---\nfiles: health.proto\nimport_paths: .\n\n--- REQUEST ---\n{{}}\n\n--- ASSERTS ---\n.status == \"SERVING\"\n"
+        ),
+    )
+    .unwrap();
+
+    let url = start_server(test_app(dir.path().to_path_buf())).await;
+    let req = serde_json::json!({"collection_path": "parity.gctf"});
+    let (status, playground) = post_json(&url, "/api/run", &req).await;
+    assert_eq!(status, 200, "{playground:#}");
+
+    let report_path = dir.path().join("report.json");
+    let binary = env!("CARGO_BIN_EXE_grpctestify");
+    let test_file = test_path.clone();
+    let workspace = dir.path().to_path_buf();
+    let cli_report_path = report_path.clone();
+    let cli = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(binary)
+            .args([
+                "run",
+                test_file.to_str().unwrap(),
+                "--log-format",
+                "json",
+                "--log-output",
+                cli_report_path.to_str().unwrap(),
+                "--progress",
+                "none",
+            ])
+            .current_dir(workspace)
+            .output()
+    })
+    .await
+    .expect("CLI task")
+    .expect("run CLI");
+    assert!(
+        cli.status.success(),
+        "CLI failed with {}: stdout={}, stderr={}",
+        cli.status,
+        String::from_utf8_lossy(&cli.stdout),
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
+    let cli_assertion = &cli_report["tests"][0]["assertion_diagnostics"][0];
+    let playground_assertion = &playground["assertions"][0];
+
+    for key in ["expression", "passed", "expected", "actual"] {
+        assert_eq!(
+            playground_assertion[key], cli_assertion[key],
+            "assertion field {key} differs"
+        );
+    }
 }
 
 #[tokio::test]

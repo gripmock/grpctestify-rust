@@ -5,21 +5,14 @@ import type { RunState } from './jobs';
 describe('applyEvent', () => {
   it('counts the same file once however many times its event arrives', () => {
     let s = applyEvent(emptyRun(), { event: 'suite_start', testCount: 2 });
-    s = applyEvent(s, { event: 'test_pass', testId: 'a.gctf', duration: 1 });
-    s = applyEvent(s, { event: 'test_fail', testId: 'b.gctf' });
-    const once = { done: s.done, passed: s.passed, failed: s.failed };
-    s = applyEvent(s, { event: 'test_pass', testId: 'a.gctf', duration: 1 });
-    s = applyEvent(s, { event: 'test_fail', testId: 'b.gctf' });
-    expect({ done: s.done, passed: s.passed, failed: s.failed }).toEqual(once);
-    expect(once).toEqual({ done: 2, passed: 1, failed: 1 });
-  });
-
-  it('counts each file once and keeps its verdict', () => {
-    let s = emptyRun();
-    s = applyEvent(s, { event: 'suite_start', testCount: 2 });
     s = applyEvent(s, { event: 'test_start', testId: 'a.gctf' });
     s = applyEvent(s, { event: 'test_pass', testId: 'a.gctf', duration: 12 });
     s = applyEvent(s, { event: 'test_fail', testId: 'b.gctf', duration: 7, message: 'boom' });
+    const once = { done: s.done, passed: s.passed, failed: s.failed };
+    s = applyEvent(s, { event: 'test_pass', testId: 'a.gctf', duration: 12 });
+    s = applyEvent(s, { event: 'test_fail', testId: 'b.gctf', duration: 7, message: 'boom' });
+    expect({ done: s.done, passed: s.passed, failed: s.failed }).toEqual(once);
+    expect(once).toEqual({ done: 2, passed: 1, failed: 1 });
     expect(s.total).toBe(2);
     expect(s.done).toBe(2);
     expect(s.passed).toBe(1);
@@ -145,6 +138,15 @@ describe('stepMarks', () => {
   it('passes every step of a passing chain', () => {
     expect(stepMarks({ path: 'a', state: 'pass', documents: [1, 2, 3] }, 3).map(m => m.state))
       .toEqual(['pass', 'pass', 'pass']);
+  });
+
+  it('uses the recorded step verdict, duration, and address', () => {
+    const marks = stepMarks({ path: 'a', state: 'fail', steps: [
+      { address: 'https://api.example.test', duration_ms: 12, passed: true },
+      { address: 'grpc.local:4770', duration_ms: 8, passed: false },
+    ] }, 3);
+    expect(marks.map(m => m.state)).toEqual(['pass', 'fail', 'skip']);
+    expect(marks[0]).toMatchObject({ durationMs: 12, address: 'https://api.example.test' });
   });
 
   it('blames the first step when the file failed before any step reported', () => {
@@ -765,5 +767,23 @@ describe('a run the workbench has no room for', () => {
   it('is not what an ordinary failure comes back as', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('File not found: a.gctf', { status: 400 })));
     await expect(startJob(['a.gctf'])).rejects.not.toBeInstanceOf(RunsBusy);
+  });
+});
+
+describe('run requests', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('does not send a mock target with the job', async () => {
+    const fetch = vi.fn(async (_url: string, _init?: RequestInit) => new Response('{"id":"job-1"}'));
+    vi.stubGlobal('fetch', fetch);
+
+    await startJob(['a.gctf'], undefined, 'run', [], null);
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual({
+      kind: 'run',
+      paths: ['a.gctf'],
+      up_to_step: undefined,
+      reports: [],
+      data: undefined,
+    });
   });
 });

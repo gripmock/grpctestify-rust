@@ -41,6 +41,43 @@ fn run_report(file: &std::path::Path, out: &std::path::Path, extra: &[&str]) -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_step_sweep_tags_each_detail_with_its_level() {
+    let address = spawn_health_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sweep-details.gctf");
+    let out = dir.path().join("report-details.json");
+    std::fs::write(
+        &file,
+        doc(
+            &address,
+            "mode: fixed\nrequests: 6\nconcurrency_schedule: step\nconcurrency_start: 1\nconcurrency_end: 5\nconcurrency_step: 2\n",
+        ),
+    )
+    .unwrap();
+
+    let report = run_report(&file, &out, &["--collect-details"]);
+    let levels = report["levels"].as_array().expect("levels array");
+    let details = report["details"].as_array().expect("details array");
+
+    for level in levels {
+        let level_concurrency = level["concurrency"].as_u64().unwrap();
+        let rows = details
+            .iter()
+            .filter(|d| d["concurrency"].as_u64() == Some(level_concurrency))
+            .count() as u64;
+        assert_eq!(
+            rows,
+            level["summary"]["count"].as_u64().unwrap(),
+            "level {level_concurrency}: detail rows must equal the level's request count"
+        );
+    }
+    assert_eq!(
+        details.len() as u64,
+        report["summary"]["count"].as_u64().unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_step_sweep_reports_every_level() {
     let address = spawn_health_server().await;
     let dir = tempfile::tempdir().unwrap();

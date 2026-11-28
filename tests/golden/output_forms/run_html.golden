@@ -13,7 +13,7 @@ body{margin:0;font-family:ui-monospace,SFMono-Regular,"SF Mono",Consolas,"Libera
 
 /* Two explicit themes (light default, dark via the switch) — a checkbox +
    sibling selector, so switching needs no JS at all. */
-#theme-toggle{display:none;}
+#theme-toggle{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}
 .page{background:var(--bg);color:var(--text);min-height:100vh;padding:40px 20px 60px;}
 #theme-toggle:checked ~ .page{--bg:#0d1117;--card:#161b22;--text:#e6edf3;--muted:#8b949e;--border:#2a3038;--accent:#f0b429;--pass-bg:rgba(63,185,80,.1);--fail-bg:rgba(248,81,73,.1);}
 .theme-switch{position:fixed;top:18px;right:20px;cursor:pointer;width:38px;height:21px;background:var(--border);border-radius:999px;display:flex;align-items:center;padding:2px;z-index:2;}
@@ -21,6 +21,8 @@ body{margin:0;font-family:ui-monospace,SFMono-Regular,"SF Mono",Consolas,"Libera
 #theme-toggle:checked ~ .page .theme-switch::after{transform:translateX(17px);}
 
 .container{max-width:820px;margin:0 auto;}
+.skip-link{position:absolute;top:-48px;left:20px;background:var(--card);color:var(--text);padding:8px 12px;z-index:3;}
+.skip-link:focus-visible{top:12px;}
 .brand{font-size:12px;color:var(--muted);margin-bottom:10px;letter-spacing:.02em;}
 .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:16px 20px;margin-bottom:14px;}
 h2{font-size:12.5px;font-weight:600;margin:0 0 12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;}
@@ -51,6 +53,8 @@ h2 .count{font-weight:400;text-transform:none;letter-spacing:0;}
 .hero-ratio span{display:block;height:100%;}
 .hero-jump{flex-shrink:0;font-size:12.5px;font-weight:600;color:var(--fail);border:1px solid var(--fail-border);border-radius:6px;padding:6px 12px;text-decoration:none;white-space:nowrap;}
 .hero-jump:hover{background:var(--fail-border);}
+.failure-nav{display:flex;flex-wrap:wrap;gap:6px 12px;margin-top:10px;font-size:11.5px;}
+.failure-nav a{color:var(--fail);text-decoration:underline;text-underline-offset:2px;}
 
 table{border-collapse:collapse;width:<PCT>%;font-size:13px;}
 td,th{padding:7px 9px;text-align:left;border-bottom:1px solid var(--border);}
@@ -139,39 +143,56 @@ summary:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-of
   .test-card summary,.test-card-plain{flex-wrap:wrap;row-gap:4px;}
   .test-card .test-name{min-width:120px;}
 }
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto;}
+  .theme-switch::after,.section-toggle::before{transition:none;}
+}
 </style>
 </head>
 <body>
+<a class="skip-link" href="#report-content">Skip to report</a>
 <input type="checkbox" id="theme-toggle" aria-label="Toggle dark mode">
 <div class="page">
 <label for="theme-toggle" class="theme-switch" title="Toggle dark mode"></label>
-<div class="container">
+<main class="container" id="report-content">
 <div class="brand">grpctestify · generated <TS></div>
 
 <div class="hero hero-fail">
 <div class="hero-icon">✗</div>
 <div class="hero-body">
-<div class="hero-title">1 of 2 tests failed</div>
+<h1 class="hero-title">2 assertion failures, 1 execution error</h1>
 <div class="hero-stats">
 <div><span class="hstat-value g-pass">1</span><span class="hstat-label">Passed</span></div>
-<div><span class="hstat-value g-fail">1</span><span class="hstat-label">Failed</span></div>
+<div><span class="hstat-value g-fail">2</span><span class="hstat-label">Assertion failures</span></div>
+<div><span class="hstat-value g-fail">1</span><span class="hstat-label">Execution errors</span></div>
 <div><span class="hstat-value g-skip">0</span><span class="hstat-label">Skipped</span></div>
 <div><span class="hstat-value"><MS>ms</span><span class="hstat-label">Duration</span></div>
 </div>
 <div class="hero-ratio"><span style="width:<PCT>%;background:var(--pass)"></span><span style="width:<PCT>%;background:var(--fail)"></span><span style="width:<PCT>%;background:var(--skip)"></span></div>
+<nav class="failure-nav" aria-label="Failed and errored test details">
+
+<a href="#test-2"><TMPDIR>&#x2f;b_fail.gctf — assertion failure</a>
+
+<a href="#test-3">chained report failure — assertion failure</a>
+
+<a href="#test-4"><TMPDIR>&#x2f;d_execution_error.gctf — execution error</a>
+
+</nav>
 </div>
 <a class="hero-jump" href="#tests">Jump to failures ↓</a>
 </div>
 
 <div class="card" id="tests">
 
-<h2>Tests <span class="count">(2)</span></h2>
+<h2>Tests <span class="count">(4)</span></h2>
 
-<details class="test-card status-fail" open>
-<summary><span class="status-icon status-fail">✗</span><span class="test-name"><TMPDIR>&#x2f;b_fail.gctf</span><span class="test-duration"><MS>ms</span></summary>
+<details id="test-2" class="test-card status-fail" open>
+<summary><span class="status-icon status-fail">✗</span><span class="test-name" title="<TMPDIR>&#x2f;b_fail.gctf"><TMPDIR>&#x2f;b_fail.gctf</span><span class="test-duration"><MS>ms</span></summary>
 <div class="test-card-body">
+<div class="meta-line"><span class="meta-key">Failure type</span>Assertion failure</div>
 
-<div class="meta-line"><span class="meta-key">Steps</span>#1 <MS>ms</div>
+<div class="meta-line"><span class="meta-key">Steps</span>#1 failed · <MS>ms · 127.0.0.1:<PORT></div>
+
 <div class="error-box">Validation failed:
   - Assertion failed at line 10 (assertion at line 11): Assertion failed: .status == &quot;NOT_SERVING&quot; (Values: &quot;SERVING&quot; vs &quot;NOT_SERVING&quot;)
   -     Expected: == &quot;NOT_SERVING&quot;
@@ -195,11 +216,55 @@ summary:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-of
 </div>
 </details>
 
-<details class="test-card status-pass">
-<summary><span class="status-icon status-pass">✓</span><span class="test-name"><TMPDIR>&#x2f;a_pass.gctf</span><span class="test-duration"><MS>ms</span></summary>
+<details id="test-3" class="test-card status-fail" open>
+<summary><span class="status-icon status-fail">✗</span><span class="test-name" title="<TMPDIR>&#x2f;c_rich_fail.gctf">chained report failure</span><span class="tag">reports</span><span class="tag">regression</span><span class="test-duration"><MS>ms</span></summary>
+<div class="test-card-body">
+<div class="meta-line"><span class="meta-key">Failure type</span>Assertion failure</div>
+<div class="meta-line"><span class="meta-key">Owner</span>report-team</div>
+<div class="meta-line"><span class="meta-key">Summary</span>Exercises shared report details</div>
+<div class="meta-line"><span class="meta-key">Links</span>https:&#x2f;&#x2f;example.test&#x2f;report</div>
+
+<div class="meta-line"><span class="meta-key">Steps</span>#1 passed · <MS>ms · 127.0.0.1:<PORT><br>#2 failed · <MS>ms · 127.0.0.1:<PORT></div>
+
+<div class="error-box">Validation failed:
+  - Assertion failed at line 27 (assertion at line 28): Assertion failed: .status == &quot;NOT_SERVING&quot; (Values: &quot;SERVING&quot; vs &quot;NOT_SERVING&quot;)
+  -     Expected: == &quot;NOT_SERVING&quot;
+    Actual:   &quot;SERVING&quot;</div>
+
+<div class="table-scroll">
+<table class="assertions-table"><tr><th></th><th>Line</th><th>Expression</th><th>Expected</th><th>Actual</th><th>Time</th><th>Endpoint</th></tr>
+<tr class="a-pass"><td class="a-mark">✓</td><td>19</td><td>.status == &quot;SERVING&quot;</td><td></td><td></td><td><MS>ms</td><td>grpc.health.v1.Health&#x2f;Check</td></tr>
+<tr class="a-fail"><td class="a-mark">✗</td><td>28</td><td>.status == &quot;NOT_SERVING&quot;</td><td>== &quot;NOT_SERVING&quot;</td><td>&quot;SERVING&quot;</td><td><MS>ms</td><td>grpc.health.v1.Health&#x2f;Check</td></tr>
+</table>
+</div>
+
+<details class="exchange"><summary>Captured exchange</summary>
+<div class="kv-block"><div class="kv-title">Headers</div><div class="kv-row">content-type: application&#x2f;grpc</div><div class="kv-row">date: <HTTP_DATE></div></div>
+<div class="kv-block"><div class="kv-title">Trailers</div><div class="kv-row">grpc-status: 0</div></div>
+<pre class="response-json">[
+  {
+    &quot;status&quot;: &quot;SERVING&quot;
+  }
+]</pre>
+</details>
+</div>
+</details>
+
+<details id="test-4" class="test-card status-fail" open>
+<summary><span class="status-icon status-fail">✗</span><span class="test-name" title="<TMPDIR>&#x2f;d_execution_error.gctf"><TMPDIR>&#x2f;d_execution_error.gctf</span><span class="test-duration"><MS>ms</span></summary>
+<div class="test-card-body">
+<div class="meta-line"><span class="meta-key">Failure type</span>Execution error</div>
+
+<div class="error-box">Execution error: Could not reach 127.0.0.1:<PORT>: Connection refused (os error 61)</div>
+
+</div>
+</details>
+
+<details id="test-1" class="test-card status-pass">
+<summary><span class="status-icon status-pass">✓</span><span class="test-name" title="<TMPDIR>&#x2f;a_pass.gctf"><TMPDIR>&#x2f;a_pass.gctf</span><span class="test-duration"><MS>ms</span></summary>
 <div class="test-card-body">
 
-<div class="meta-line"><span class="meta-key">Steps</span>#1 <MS>ms</div>
+<div class="meta-line"><span class="meta-key">Steps</span>#1 passed · <MS>ms · 127.0.0.1:<PORT></div>
 
 <div class="table-scroll">
 <table class="assertions-table"><tr><th></th><th>Line</th><th>Expression</th><th>Expected</th><th>Actual</th><th>Time</th><th>Endpoint</th></tr>
@@ -227,18 +292,22 @@ summary:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-of
 <div class="perf-block">
 <h3>Slowest Tests</h3>
 <div class="bar-row" title=".status == &quot;NOT_SERVING&quot;"><div class="bar-label"><TMPDIR>&#x2f;b_fail.gctf:11</div><div class="bar-track"><div class="bar-fill" style="width:<PCT>%"></div></div><div class="bar-value"><MS>ms</div></div>
+<div class="bar-row" title=".status == &quot;NOT_SERVING&quot;"><div class="bar-label">chained report failure:28</div><div class="bar-track"><div class="bar-fill" style="width:<PCT>%"></div></div><div class="bar-value"><MS>ms</div></div>
 <div class="bar-row" title=".status == &quot;SERVING&quot;"><div class="bar-label"><TMPDIR>&#x2f;a_pass.gctf:11</div><div class="bar-track"><div class="bar-fill" style="width:<PCT>%"></div></div><div class="bar-value"><MS>ms</div></div>
+<div class="bar-row" title=".status == &quot;SERVING&quot;"><div class="bar-label">chained report failure:19</div><div class="bar-track"><div class="bar-fill" style="width:<PCT>%"></div></div><div class="bar-value"><MS>ms</div></div>
 </div>
 <div class="perf-block">
 <h3>Slowest Assertions</h3>
 <div class="bar-row" title="<TMPDIR>&#x2f;a_pass.gctf: <MS>ms"><div class="bar-label"><TMPDIR>&#x2f;a_pass.gctf</div><div class="bar-track"><div class="bar-fill" style="width:<PCT>%"></div></div><div class="bar-value"><MS>ms</div></div>
 <div class="bar-row" title="<TMPDIR>&#x2f;b_fail.gctf: <MS>ms"><div class="bar-label"><TMPDIR>&#x2f;b_fail.gctf</div><div class="bar-track"><div class="bar-fill" style="width:<PCT>%"></div></div><div class="bar-value"><MS>ms</div></div>
+<div class="bar-row" title="<TMPDIR>&#x2f;d_execution_error.gctf: <MS>ms"><div class="bar-label"><TMPDIR>&#x2f;d_execution_error.gctf</div><div class="bar-track"><div class="bar-fill" style="width:<PCT>%"></div></div><div class="bar-value"><MS>ms</div></div>
+<div class="bar-row" title="chained report failure: <MS>ms"><div class="bar-label">chained report failure</div><div class="bar-track"><div class="bar-fill" style="width:<PCT>%"></div></div><div class="bar-value"><MS>ms</div></div>
 </div>
 </details>
 </div>
 
 <footer>Generated by grpctestify · <TS></footer>
-</div>
+</main>
 </div>
 </body>
 </html>

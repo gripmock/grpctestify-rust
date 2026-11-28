@@ -1,90 +1,85 @@
-# Installation
+# Install
 
-Install and set up gRPC Testify (Rust).
+Install `grpctestify` v1.11.0 for your operating system, then check that the
+executable is on your `PATH`.
 
-Homebrew is usually the fastest on macOS/Linux.
+## macOS
 
-## Quick decision
+### Homebrew
 
-- macOS/Linux developer machine -> Homebrew
-- Rust-first workflow -> Cargo
-- CI or pinned binary setup -> GitHub Releases
-
-## Prerequisites
-
-- A reachable gRPC endpoint for validation runs
-
-## Install
-
-### Homebrew (macOS and Linux)
+The Homebrew cask supports Intel and Apple Silicon:
 
 ```bash
-brew tap gripmock/tap
-brew install gripmock/tap/grpctestify
+brew install --cask gripmock/tap/grpctestify
 ```
 
-### Cargo
+### Release archive
+
+Download `grpctestify-macos-amd64.tar.gz` for Intel or
+`grpctestify-macos-arm64.tar.gz` for Apple Silicon from the
+[v1.11.0 release](https://github.com/gripmock/grpctestify-rust/releases/tag/v1.11.0).
+Extract the archive and place `grpctestify` in a directory on your `PATH`.
+The release includes `checksums.txt` for verifying downloaded assets.
+
+## Linux
+
+The release provides GNU/Linux x86-64 and ARM64 archives. It also provides
+x86-64 `.deb` and `.rpm` packages.
+
+### Debian or Ubuntu (x86-64)
+
+Download `grpctestify_1.11.0_amd64.deb` from the
+[v1.11.0 release](https://github.com/gripmock/grpctestify-rust/releases/tag/v1.11.0),
+then install it:
 
 ```bash
-cargo install grpctestify
+sudo apt install ./grpctestify_1.11.0_amd64.deb
 ```
 
-### Prebuilt binaries (GitHub Releases)
+### RPM-based distributions (x86-64)
+
+Download `grpctestify-1.11.0-1.x86_64.rpm` from the release, then install it
+with your distribution's package manager. For example:
 
 ```bash
-# Linux/macOS example
-curl -LO https://github.com/gripmock/grpctestify-rust/releases/latest/download/grpctestify-linux-amd64.tar.gz
-tar -xzf grpctestify-linux-amd64.tar.gz
-sudo install -m 0755 grpctestify /usr/local/bin/grpctestify
+sudo dnf install ./grpctestify-1.11.0-1.x86_64.rpm
 ```
 
-For other targets (macOS arm64/amd64, Linux arm64, Windows amd64/arm64), use release assets:
+### Other supported Linux targets
 
-[GitHub Releases](https://github.com/gripmock/grpctestify-rust/releases/latest)
+For x86-64 or ARM64 systems, download the matching
+`grpctestify-linux-amd64.tar.gz` or `grpctestify-linux-arm64.tar.gz` archive.
+Extract it and place `grpctestify` in a directory on your `PATH`.
 
-## Verify Installation
+## Windows
+
+Download and extract `grpctestify-windows-amd64.zip` for x86-64 or
+`grpctestify-windows-arm64.zip` for ARM64 from the
+[v1.11.0 release](https://github.com/gripmock/grpctestify-rust/releases/tag/v1.11.0).
+Place `grpctestify.exe` in a directory on `PATH`.
+
+## Install with Cargo
+
+Cargo can install the v1.11.0 package on supported Rust targets. It requires
+Rust 1.100 or newer:
+
+```bash
+cargo install grpctestify --version 1.11.0
+```
+
+## Verify
+
+Open a new terminal if you changed `PATH`, then run:
 
 ```bash
 grpctestify --version
 grpctestify --help
 ```
 
-Expected result: command runs without errors and prints version/help.
+If the shell reports that `grpctestify` cannot be found, confirm the install
+directory is on `PATH`. If you installed from a release archive, verify that
+you extracted the correct operating-system and architecture asset. The release
+page's `checksums.txt` can be used to check an archive before extraction.
 
-## Quick Check
-
-```bash
-cat > test.gctf << 'EOF'
---- ADDRESS ---
-localhost:4770
-
---- ENDPOINT ---
-grpc.health.v1.Health/Check
-
---- REQUEST ---
-{}
-
---- ASSERTS ---
-.status == "SERVING"
-EOF
-
-grpctestify test.gctf
-```
-
-This example targets the standard `grpc.health.v1.Health` service, which most
-gRPC servers expose — point `ADDRESS` at any server you already have and it
-should pass without writing a custom test. No server yet? Any gRPC server
-with health checks enabled works, e.g. a stub server like
-[gripmock](https://github.com/bavix/gripmock).
-
-## Next Steps
-
-1. [Write Your First Test](first-test)
-2. [Learn Basic Concepts](basic-concepts)
-3. [Read CLI Reference](../reference/api/command-line)
-
-## Troubleshooting
-
-- If `grpctestify` is not found, ensure install path is in `PATH`
-- If connection fails, verify your gRPC server address and availability
-- For TLS issues, validate your cert paths in `TLS` section
+Continue to [your first test](first-test), or configure the
+[MCP server](../features/mcp).

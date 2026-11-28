@@ -108,7 +108,6 @@
   }
   function assertFn(condition) {
     if (!condition()) {
-      debugger;
       condition();
       onUnexpectedError(new BugIndicatingError("Assertion Failed"));
     }
@@ -575,7 +574,7 @@
       result = message;
     } else {
       result = message.replace(/\{(\d+)\}/g, (match, rest) => {
-        const index = rest[0];
+        const index = parseInt(rest, 10);
         const arg = args[index];
         let result2 = match;
         if (typeof arg === "string") {
@@ -613,8 +612,10 @@
   var _isWindows = false;
   var _isMacintosh = false;
   var _isLinux = false;
+  var _isChromeOS = false;
   var _isNative = false;
   var _isWeb = false;
+  var _isElectron = false;
   var _isIOS = false;
   var _isMobile = false;
   var _locale = void 0;
@@ -636,6 +637,7 @@
     _isMacintosh = nodeProcess.platform === "darwin";
     _isLinux = nodeProcess.platform === "linux";
     _isLinux && !!nodeProcess.env["SNAP"] && !!nodeProcess.env["SNAP_REVISION"];
+    _isElectron = isElectronProcess;
     !!nodeProcess.env["CI"] || !!nodeProcess.env["BUILD_ARTIFACTSTAGINGDIRECTORY"] || !!nodeProcess.env["GITHUB_WORKSPACE"];
     _locale = LANGUAGE_DEFAULT;
     _language = LANGUAGE_DEFAULT;
@@ -657,6 +659,7 @@
     _isMacintosh = _userAgent.indexOf("Macintosh") >= 0;
     _isIOS = (_userAgent.indexOf("Macintosh") >= 0 || _userAgent.indexOf("iPad") >= 0 || _userAgent.indexOf("iPhone") >= 0) && !!navigator.maxTouchPoints && navigator.maxTouchPoints > 0;
     _isLinux = _userAgent.indexOf("Linux") >= 0;
+    _isChromeOS = _userAgent.indexOf("CrOS") >= 0;
     _isMobile = _userAgent?.indexOf("Mobi") >= 0;
     _isWeb = true;
     _language = getNLSLanguage() || LANGUAGE_DEFAULT;
@@ -676,6 +679,7 @@
   var isWindows = _isWindows;
   var isMacintosh = _isMacintosh;
   var isNative = _isNative;
+  var isElectron = _isElectron;
   var isWeb = _isWeb;
   var isWebWorker = _isWeb && typeof $globalThis.importScripts === "function";
   var webWorkerOrigin = isWebWorker ? $globalThis.origin : void 0;
@@ -713,6 +717,7 @@
   var isSafari = !!(!isChrome && (userAgent && userAgent.indexOf("Safari") >= 0));
   var isEdge = !!(userAgent && userAgent.indexOf("Edg/") >= 0);
   var isAndroid = !!(userAgent && userAgent.indexOf("Android") >= 0);
+  var hasElectronUserAgent = !!(userAgent && userAgent.indexOf("Electron") >= 0);
 
   // node_modules/monaco-editor/esm/vs/base/common/process.js
   var safeProcess;
@@ -891,7 +896,7 @@
       return d;
     }
     function debounce(event, merge, delay = 100, leading = false, flushOnListenerRemove = false, leakWarningThreshold, disposable) {
-      let subscription;
+      let subscription = Disposable.None;
       let output = void 0;
       let handle = void 0;
       let numDebouncedCalls = 0;
@@ -1310,11 +1315,12 @@
     }
   };
   var _globalLeakWarningThreshold = -1;
-  var LeakageMonitor = class _LeakageMonitor {
-    static {
-      this._idPool = 1;
-    }
-    constructor(_errorHandler, threshold, name = (_LeakageMonitor._idPool++).toString(16).padStart(3, "0")) {
+  var leakageMonitorId = 1;
+  function nextLeakageMonitorName() {
+    return (leakageMonitorId++).toString(16).padStart(3, "0");
+  }
+  var LeakageMonitor = class {
+    constructor(_errorHandler, threshold, name = nextLeakageMonitorName()) {
       this._errorHandler = _errorHandler;
       this.threshold = threshold;
       this.name = name;
@@ -1331,8 +1337,9 @@
       if (!this._stacks) {
         this._stacks = /* @__PURE__ */ new Map();
       }
-      const count = this._stacks.get(stack.value) || 0;
-      this._stacks.set(stack.value, count + 1);
+      const stackKey = stack.value;
+      const count = this._stacks.get(stackKey) || 0;
+      this._stacks.set(stackKey, count + 1);
       this._warnCountdown -= 1;
       if (this._warnCountdown <= 0) {
         this._warnCountdown = threshold * 0.5;
@@ -1346,8 +1353,12 @@
         this._errorHandler(error);
       }
       return () => {
-        const count2 = this._stacks.get(stack.value) || 0;
-        this._stacks.set(stack.value, count2 - 1);
+        const count2 = this._stacks.get(stackKey) || 0;
+        if (count2 <= 1) {
+          this._stacks.delete(stackKey);
+        } else {
+          this._stacks.set(stackKey, count2 - 1);
+        }
       };
     }
     getMostFrequentStack() {
@@ -1406,9 +1417,19 @@
     constructor(options) {
       this._size = 0;
       this._options = options;
-      this._leakageMon = this._options?.leakWarningThreshold ? new LeakageMonitor(options?.onListenerError ?? onUnexpectedError, this._options?.leakWarningThreshold ?? _globalLeakWarningThreshold, this._options?.leakWarningName) : void 0;
+      if (this._options?.leakWarningThreshold) {
+        this._leakWarningThreshold = this._options?.leakWarningThreshold ?? _globalLeakWarningThreshold;
+        this._leakWarningName = this._options?.leakWarningName ?? nextLeakageMonitorName();
+        this._leakWarningErrorHandler = this._options?.onListenerError ?? onUnexpectedError;
+      }
       this._perfMon = this._options?._profName ? new EventProfiling(this._options._profName) : void 0;
       this._deliveryQueue = this._options?.deliveryQueue;
+    }
+    _getLeakageMonitor() {
+      if (this._leakWarningThreshold === void 0 || this._leakWarningName === void 0 || this._leakWarningErrorHandler === void 0) {
+        return void 0;
+      }
+      return this._leakageMon ??= new LeakageMonitor(this._leakWarningErrorHandler, this._leakWarningThreshold, this._leakWarningName);
     }
     dispose() {
       if (!this._disposed) {
@@ -1430,15 +1451,18 @@
      */
     get event() {
       this._event ??= (callback, thisArgs, disposables) => {
-        if (this._leakageMon && this._size > this._leakageMon.threshold ** 2) {
-          const message = `[${this._leakageMon.name}] REFUSES to accept new listeners because it exceeded its threshold by far (${this._size} vs ${this._leakageMon.threshold})`;
-          console.warn(message);
-          const tuple = this._leakageMon.getMostFrequentStack() ?? ["UNKNOWN stack", -1];
-          const kind = tuple[1] / this._size > 0.3 ? "dominated" : "popular";
-          const error = new ListenerRefusalError(kind, `${message}. HINT: Stack shows most frequent listener (${tuple[1]}-times)`, tuple[0], this._size, this._options?.leakWarningName);
-          const errorHandler2 = this._options?.onListenerError || onUnexpectedError;
-          errorHandler2(error);
-          return Disposable.None;
+        if (this._leakWarningThreshold !== void 0 && this._size > this._leakWarningThreshold ** 2) {
+          const leakageMon = this._getLeakageMonitor();
+          if (leakageMon) {
+            const message = `[${leakageMon.name}] REFUSES to accept new listeners because it exceeded its threshold by far (${this._size} vs ${leakageMon.threshold})`;
+            console.warn(message);
+            const tuple = leakageMon.getMostFrequentStack() ?? ["UNKNOWN stack", -1];
+            const kind = tuple[1] / this._size > 0.3 ? "dominated" : "popular";
+            const error = new ListenerRefusalError(kind, `${message}. HINT: Stack shows most frequent listener (${tuple[1]}-times)`, tuple[0], this._size, this._options?.leakWarningName);
+            const errorHandler2 = this._options?.onListenerError || onUnexpectedError;
+            errorHandler2(error);
+            return Disposable.None;
+          }
         }
         if (this._disposed) {
           return Disposable.None;
@@ -1448,9 +1472,12 @@
         }
         const contained = new UniqueContainer(callback);
         let removeMonitor;
-        if (this._leakageMon && this._size >= Math.ceil(this._leakageMon.threshold * 0.2)) {
-          contained.stack = Stacktrace.create();
-          removeMonitor = this._leakageMon.check(contained.stack, this._size + 1);
+        if (this._leakWarningThreshold !== void 0 && this._size >= Math.ceil(this._leakWarningThreshold * 0.2)) {
+          const leakageMon = this._getLeakageMonitor();
+          if (leakageMon) {
+            contained.stack = Stacktrace.create();
+            removeMonitor = leakageMon.check(contained.stack, this._size + 1);
+          }
         }
         if (!this._listeners) {
           this._options?.onWillAddFirstListener?.(this);
@@ -6144,21 +6171,30 @@
     return res !== void 0 ? res : uriComponent;
   }
   function encodeURIComponentMinimal(path) {
-    let res = void 0;
-    for (let pos = 0; pos < path.length; pos++) {
+    let pos = path.indexOf("?");
+    const hashPos = path.indexOf("#");
+    if (pos === -1 || hashPos !== -1 && hashPos < pos) {
+      pos = hashPos;
+    }
+    if (pos === -1) {
+      return path;
+    }
+    let res = path.substring(0, pos);
+    let copyStart = pos;
+    for (; pos < path.length; pos++) {
       const code = path.charCodeAt(pos);
       if (code === 35 || code === 63) {
-        if (res === void 0) {
-          res = path.substr(0, pos);
+        if (copyStart < pos) {
+          res += path.substring(copyStart, pos);
         }
         res += encodeTable[code];
-      } else {
-        if (res !== void 0) {
-          res += path[pos];
-        }
+        copyStart = pos + 1;
       }
     }
-    return res !== void 0 ? res : path;
+    if (copyStart < path.length) {
+      res += path.substring(copyStart);
+    }
+    return res;
   }
   function uriToFsPath(uri, keepDriveLetterCasing) {
     let value;
@@ -6215,14 +6251,15 @@
       }
     }
     if (path) {
+      const lowerScheme = scheme.toLowerCase();
       if (path.length >= 3 && path.charCodeAt(0) === 47 && path.charCodeAt(2) === 58) {
         const code = path.charCodeAt(1);
-        if (code >= 65 && code <= 90) {
+        if (code >= 65 && code <= 90 && lowerScheme !== "http" && lowerScheme !== "https") {
           path = `/${String.fromCharCode(code + 32)}:${path.substr(3)}`;
         }
       } else if (path.length >= 2 && path.charCodeAt(1) === 58) {
         const code = path.charCodeAt(0);
-        if (code >= 65 && code <= 90) {
+        if (code >= 65 && code <= 90 && lowerScheme !== "http" && lowerScheme !== "https") {
           path = `${String.fromCharCode(code + 32)}:${path.substr(2)}`;
         }
       }
@@ -7117,7 +7154,50 @@
     vscodeInsidersOutline: register("vscode-insiders-outline", 60617),
     vscodeOutline: register("vscode-outline", 60618),
     voiceMode: register("voice-mode", 60619),
-    voiceModeCompact: register("voice-mode-compact", 60620)
+    voiceModeCompact: register("voice-mode-compact", 60620),
+    micDownload: register("mic-download", 60621),
+    micDownloadCompact: register("mic-download-compact", 60622),
+    voiceModeDownload: register("voice-mode-download", 60623),
+    voiceModeDownloadCompact: register("voice-mode-download-compact", 60624),
+    googleGemini: register("google-gemini", 60625),
+    kimi: register("kimi", 60626),
+    microsoft: register("microsoft", 60627),
+    fish1Happy: register("fish1-happy", 60628),
+    fish1Neutral: register("fish1-neutral", 60629),
+    fish1Sad: register("fish1-sad", 60630),
+    fish1VerySad: register("fish1-very-sad", 60631),
+    fish2Happy: register("fish2-happy", 60632),
+    fish2Neutral: register("fish2-neutral", 60633),
+    fish2Sad: register("fish2-sad", 60634),
+    fish2VerySad: register("fish2-very-sad", 60635),
+    fish3Happy: register("fish3-happy", 60636),
+    fish3Neutral: register("fish3-neutral", 60637),
+    fish3Sad: register("fish3-sad", 60638),
+    fish3VerySad: register("fish3-very-sad", 60639),
+    fish4Happy: register("fish4-happy", 60640),
+    fish4Neutral: register("fish4-neutral", 60641),
+    fish4Sad: register("fish4-sad", 60642),
+    fish4VerySad: register("fish4-very-sad", 60643),
+    personVoice: register("person-voice", 60644),
+    personVoiceCompact: register("person-voice-compact", 60645),
+    personVoiceFilled: register("person-voice-filled", 60646),
+    personVoiceFilledCompact: register("person-voice-filled-compact", 60647),
+    cloudDownloadCompact: register("cloud-download-compact", 60648),
+    cloudUploadCompact: register("cloud-upload-compact", 60649),
+    micCompact: register("mic-compact", 60650),
+    arrowUpCompact: register("arrow-up-compact", 60651),
+    xai: register("xai", 60652),
+    arrowCircleUpSparkle: register("arrow-circle-up-sparkle", 60653),
+    closeSmall: register("close-small", 60654),
+    bookCompact: register("book-compact", 60655),
+    micOff: register("mic-off", 60656),
+    micOffCompact: register("mic-off-compact", 60657),
+    copilotDot: register("copilot-dot", 60658),
+    copilotDotCompact: register("copilot-dot-compact", 60659),
+    layoutDensityCompact: register("layout-density-compact", 60660),
+    layoutDensityDefault: register("layout-density-default", 60661),
+    gripperCorner: register("gripper-corner", 60662),
+    meteredConnection: register("metered-connection", 60663)
   };
 
   // node_modules/monaco-editor/esm/vs/base/common/codicons.js
@@ -7312,7 +7392,6 @@
     byKind.set(13, Codicon.symbolValue);
     byKind.set(15, Codicon.symbolEnum);
     byKind.set(14, Codicon.symbolConstant);
-    byKind.set(15, Codicon.symbolEnum);
     byKind.set(16, Codicon.symbolEnumMember);
     byKind.set(17, Codicon.symbolKeyword);
     byKind.set(28, Codicon.symbolSnippet);
@@ -7338,63 +7417,63 @@
     function toLabel(kind) {
       switch (kind) {
         case 0:
-          return localize(763, "Method");
+          return localize(778, "Method");
         case 1:
-          return localize(764, "Function");
+          return localize(779, "Function");
         case 2:
-          return localize(765, "Constructor");
+          return localize(780, "Constructor");
         case 3:
-          return localize(766, "Field");
+          return localize(781, "Field");
         case 4:
-          return localize(767, "Variable");
+          return localize(782, "Variable");
         case 5:
-          return localize(768, "Class");
+          return localize(783, "Class");
         case 6:
-          return localize(769, "Struct");
+          return localize(784, "Struct");
         case 7:
-          return localize(770, "Interface");
+          return localize(785, "Interface");
         case 8:
-          return localize(771, "Module");
+          return localize(786, "Module");
         case 9:
-          return localize(772, "Property");
+          return localize(787, "Property");
         case 10:
-          return localize(773, "Event");
+          return localize(788, "Event");
         case 11:
-          return localize(774, "Operator");
+          return localize(789, "Operator");
         case 12:
-          return localize(775, "Unit");
+          return localize(790, "Unit");
         case 13:
-          return localize(776, "Value");
+          return localize(791, "Value");
         case 14:
-          return localize(777, "Constant");
+          return localize(792, "Constant");
         case 15:
-          return localize(778, "Enum");
+          return localize(793, "Enum");
         case 16:
-          return localize(779, "Enum Member");
+          return localize(794, "Enum Member");
         case 17:
-          return localize(780, "Keyword");
+          return localize(795, "Keyword");
         case 18:
-          return localize(781, "Text");
+          return localize(796, "Text");
         case 19:
-          return localize(782, "Color");
+          return localize(797, "Color");
         case 20:
-          return localize(783, "File");
+          return localize(798, "File");
         case 21:
-          return localize(784, "Reference");
+          return localize(799, "Reference");
         case 22:
-          return localize(785, "Custom Color");
+          return localize(800, "Custom Color");
         case 23:
-          return localize(786, "Folder");
+          return localize(801, "Folder");
         case 24:
-          return localize(787, "Type Parameter");
+          return localize(802, "Type Parameter");
         case 25:
-          return localize(788, "User");
+          return localize(803, "User");
         case 26:
-          return localize(789, "Issue");
+          return localize(804, "Issue");
         case 27:
-          return localize(790, "Tool");
+          return localize(805, "Tool");
         case 28:
-          return localize(791, "Snippet");
+          return localize(806, "Snippet");
         default:
           return "";
       }
@@ -7602,107 +7681,107 @@
     [
       17
       /* SymbolKind.Array */
-    ]: localize(792, "array"),
+    ]: localize(807, "array"),
     [
       16
       /* SymbolKind.Boolean */
-    ]: localize(793, "boolean"),
+    ]: localize(808, "boolean"),
     [
       4
       /* SymbolKind.Class */
-    ]: localize(794, "class"),
+    ]: localize(809, "class"),
     [
       13
       /* SymbolKind.Constant */
-    ]: localize(795, "constant"),
+    ]: localize(810, "constant"),
     [
       8
       /* SymbolKind.Constructor */
-    ]: localize(796, "constructor"),
+    ]: localize(811, "constructor"),
     [
       9
       /* SymbolKind.Enum */
-    ]: localize(797, "enumeration"),
+    ]: localize(812, "enumeration"),
     [
       21
       /* SymbolKind.EnumMember */
-    ]: localize(798, "enumeration member"),
+    ]: localize(813, "enumeration member"),
     [
       23
       /* SymbolKind.Event */
-    ]: localize(799, "event"),
+    ]: localize(814, "event"),
     [
       7
       /* SymbolKind.Field */
-    ]: localize(800, "field"),
+    ]: localize(815, "field"),
     [
       0
       /* SymbolKind.File */
-    ]: localize(801, "file"),
+    ]: localize(816, "file"),
     [
       11
       /* SymbolKind.Function */
-    ]: localize(802, "function"),
+    ]: localize(817, "function"),
     [
       10
       /* SymbolKind.Interface */
-    ]: localize(803, "interface"),
+    ]: localize(818, "interface"),
     [
       19
       /* SymbolKind.Key */
-    ]: localize(804, "key"),
+    ]: localize(819, "key"),
     [
       5
       /* SymbolKind.Method */
-    ]: localize(805, "method"),
+    ]: localize(820, "method"),
     [
       1
       /* SymbolKind.Module */
-    ]: localize(806, "module"),
+    ]: localize(821, "module"),
     [
       2
       /* SymbolKind.Namespace */
-    ]: localize(807, "namespace"),
+    ]: localize(822, "namespace"),
     [
       20
       /* SymbolKind.Null */
-    ]: localize(808, "null"),
+    ]: localize(823, "null"),
     [
       15
       /* SymbolKind.Number */
-    ]: localize(809, "number"),
+    ]: localize(824, "number"),
     [
       18
       /* SymbolKind.Object */
-    ]: localize(810, "object"),
+    ]: localize(825, "object"),
     [
       24
       /* SymbolKind.Operator */
-    ]: localize(811, "operator"),
+    ]: localize(826, "operator"),
     [
       3
       /* SymbolKind.Package */
-    ]: localize(812, "package"),
+    ]: localize(827, "package"),
     [
       6
       /* SymbolKind.Property */
-    ]: localize(813, "property"),
+    ]: localize(828, "property"),
     [
       14
       /* SymbolKind.String */
-    ]: localize(814, "string"),
+    ]: localize(829, "string"),
     [
       22
       /* SymbolKind.Struct */
-    ]: localize(815, "struct"),
+    ]: localize(830, "struct"),
     [
       25
       /* SymbolKind.TypeParameter */
-    ]: localize(816, "type parameter"),
+    ]: localize(831, "type parameter"),
     [
       12
       /* SymbolKind.Variable */
-    ]: localize(817, "variable")
+    ]: localize(832, "variable")
   };
   var SymbolKinds;
   (function(SymbolKinds2) {
@@ -8202,19 +8281,22 @@
     EditorOption2[EditorOption2["inertialScroll"] = 158] = "inertialScroll";
     EditorOption2[EditorOption2["inlayHints"] = 159] = "inlayHints";
     EditorOption2[EditorOption2["wrapOnEscapedLineFeeds"] = 160] = "wrapOnEscapedLineFeeds";
-    EditorOption2[EditorOption2["effectiveCursorStyle"] = 161] = "effectiveCursorStyle";
-    EditorOption2[EditorOption2["editorClassName"] = 162] = "editorClassName";
-    EditorOption2[EditorOption2["pixelRatio"] = 163] = "pixelRatio";
-    EditorOption2[EditorOption2["tabFocusMode"] = 164] = "tabFocusMode";
-    EditorOption2[EditorOption2["layoutInfo"] = 165] = "layoutInfo";
-    EditorOption2[EditorOption2["wrappingInfo"] = 166] = "wrappingInfo";
-    EditorOption2[EditorOption2["defaultColorDecorators"] = 167] = "defaultColorDecorators";
-    EditorOption2[EditorOption2["colorDecoratorsActivatedOn"] = 168] = "colorDecoratorsActivatedOn";
-    EditorOption2[EditorOption2["inlineCompletionsAccessibilityVerbose"] = 169] = "inlineCompletionsAccessibilityVerbose";
-    EditorOption2[EditorOption2["effectiveEditContext"] = 170] = "effectiveEditContext";
-    EditorOption2[EditorOption2["scrollOnMiddleClick"] = 171] = "scrollOnMiddleClick";
-    EditorOption2[EditorOption2["effectiveAllowVariableFonts"] = 172] = "effectiveAllowVariableFonts";
-    EditorOption2[EditorOption2["doubleClickSelectsBlock"] = 173] = "doubleClickSelectsBlock";
+    EditorOption2[EditorOption2["wordWrapIndicator"] = 161] = "wordWrapIndicator";
+    EditorOption2[EditorOption2["effectiveCursorStyle"] = 162] = "effectiveCursorStyle";
+    EditorOption2[EditorOption2["editorClassName"] = 163] = "editorClassName";
+    EditorOption2[EditorOption2["pixelRatio"] = 164] = "pixelRatio";
+    EditorOption2[EditorOption2["tabFocusMode"] = 165] = "tabFocusMode";
+    EditorOption2[EditorOption2["layoutInfo"] = 166] = "layoutInfo";
+    EditorOption2[EditorOption2["wrappingInfo"] = 167] = "wrappingInfo";
+    EditorOption2[EditorOption2["defaultColorDecorators"] = 168] = "defaultColorDecorators";
+    EditorOption2[EditorOption2["colorDecoratorsActivatedOn"] = 169] = "colorDecoratorsActivatedOn";
+    EditorOption2[EditorOption2["inlineCompletionsAccessibilityVerbose"] = 170] = "inlineCompletionsAccessibilityVerbose";
+    EditorOption2[EditorOption2["effectiveEditContext"] = 171] = "effectiveEditContext";
+    EditorOption2[EditorOption2["scrollOnMiddleClick"] = 172] = "scrollOnMiddleClick";
+    EditorOption2[EditorOption2["effectiveAllowVariableFonts"] = 173] = "effectiveAllowVariableFonts";
+    EditorOption2[EditorOption2["doubleClickSelectsBlock"] = 174] = "doubleClickSelectsBlock";
+    EditorOption2[EditorOption2["fullwidthCharacterWidth"] = 175] = "fullwidthCharacterWidth";
+    EditorOption2[EditorOption2["effectiveFullwidthCharacterWidth"] = 176] = "effectiveFullwidthCharacterWidth";
   })(EditorOption || (EditorOption = {}));
   var EndOfLinePreference;
   (function(EndOfLinePreference2) {
@@ -12689,6 +12771,7 @@
     Schemas2.internal = "private";
     Schemas2.walkThrough = "walkThrough";
     Schemas2.walkThroughSnippet = "walkThroughSnippet";
+    Schemas2.vscodeOnboardingSample = "vscode-onboarding-sample";
     Schemas2.http = "http";
     Schemas2.https = "https";
     Schemas2.file = "file";
@@ -12716,7 +12799,11 @@
     Schemas2.vscodeChatCodeCompareBlock = "vscode-chat-code-compare-block";
     Schemas2.vscodeChatEditor = "vscode-chat-editor";
     Schemas2.vscodeChatInput = "chatSessionInput";
+    Schemas2.sessionsChatInput = "sessions-chat";
     Schemas2.vscodeLocalChatSession = "vscode-chat-session";
+    Schemas2.vscodeChatResponseResource = "vscode-chat-response-resource";
+    Schemas2.agentHostTerminal = "agenthost-terminal";
+    Schemas2.vscodeChatTerminalOutput = "vscode-chat-terminal-output";
     Schemas2.webviewPanel = "webview-panel";
     Schemas2.vscodeWebview = "vscode-webview";
     Schemas2.vscodeBrowser = "vscode-browser";
@@ -12779,6 +12866,7 @@
   };
   var RemoteAuthorities = new RemoteAuthoritiesImpl();
   var nodeModulesPath = "vs/../../node_modules";
+  var nodeModulesAsarPath = "vs/../../node_modules.asar";
   var VSCODE_AUTHORITY = "vscode-app";
   var FileAccessImpl = class _FileAccessImpl {
     static {
@@ -12881,9 +12969,10 @@
   // node_modules/monaco-editor/esm/vs/amdX.js
   function resolveAmdNodeModulePath(nodeModuleName, pathInsideNodeModule) {
     const product = globalThis._VSCODE_PRODUCT_JSON;
-    Boolean((product ?? globalThis.vscode?.context?.configuration()?.product)?.commit);
+    const isBuilt = Boolean((product ?? globalThis.vscode?.context?.configuration()?.product)?.commit);
+    const useASAR = isBuilt && (isElectron || isWebWorker && hasElectronUserAgent);
     const nodeModulePath = `${nodeModuleName}/${pathInsideNodeModule}`;
-    const actualNodeModulesPath = nodeModulesPath;
+    const actualNodeModulesPath = useASAR ? nodeModulesAsarPath : nodeModulesPath;
     const resourcePath = `${actualNodeModulesPath}/${nodeModulePath}`;
     return FileAccess.asBrowserUri(resourcePath).toString(true);
   }

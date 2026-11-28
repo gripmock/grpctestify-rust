@@ -66,3 +66,51 @@ describe('a file changed on disk while the counter stands still', () => {
     ui.unmount();
   });
 });
+
+describe('a request file dropped into the playground', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('uses the request-file importer instead of opening the source as a raw tab', async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      if (String(url) === '/api/import-request-file') {
+        return new Response(JSON.stringify({
+          filename: 'drop.http',
+          diagnostics: [],
+          requests: [{
+            name: 'from drop',
+            kind: 'http',
+            method: 'GET',
+            target: '/drop',
+            headers: [],
+            body: null,
+            body_is_file: false,
+            has_scripts: false,
+          }],
+        }), { status: 200 });
+      }
+      return new Response('[]', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('EventSource', class { close() {} addEventListener() {} } as never);
+    useStore.setState({
+      tabs: [],
+      activeTabId: null,
+      request: { endpoint: '', headers: {}, bodies: ['{}'] },
+    } as never);
+
+    const ui = mount(layout());
+    const file = new File(['GET /drop'], 'drop.http');
+    Object.defineProperty(file, 'text', { value: async () => 'GET /drop' });
+    const event = new Event('drop', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'dataTransfer', {
+      value: { types: ['Files'], files: [file] },
+    });
+    act(() => { window.dispatchEvent(event); });
+
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith('/api/import-request-file', expect.any(Object));
+      expect(useStore.getState().tabs[0]?.endpoint).toBe('GET /drop');
+    });
+    ui.unmount();
+  });
+});

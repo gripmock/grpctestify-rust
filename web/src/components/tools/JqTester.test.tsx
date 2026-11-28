@@ -3,7 +3,6 @@ import { JqTester } from './JqTester';
 import { ToastProvider } from 'luvo/ui/ToastContext';
 import { useStore } from '../../lib/store';
 import { mount } from 'luvo/test/render';
-import { forgetScratch } from '../../lib/tool-scratch';
 
 const drawer = (
   <ToastProvider>
@@ -59,7 +58,6 @@ describe('whose REQUEST the filter reads', () => {
 
 describe('a filter handed over by a failed check', () => {
   beforeEach(() => {
-    forgetScratch();
     useStore.setState({ documents: [], activeStep: 0, request: { endpoint: 'a.A/One', headers: {}, bodies: [] } } as never);
   });
 
@@ -98,7 +96,7 @@ describe('a filter handed over by a failed check', () => {
         <JqTester seed={{ message: 'Hello' }} />
       </ToastProvider>,
     );
-    expect(held(ui)).toBe('.');
+    expect(held(ui)).toBe('.message | length');
     ui.unmount();
   });
 });

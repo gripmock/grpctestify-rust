@@ -24,7 +24,7 @@ explicit `--progress`) switches `auto` to verbose.
   summary line and exit code. Useful in CI logs where per-test noise isn't
   wanted but the run still needs to fail the build on a non-zero exit.
 
-## Streaming NDJSON (`--stream`)
+## Streaming NDJSON
 
 ```bash
 grpctestify tests/ --stream
@@ -32,20 +32,27 @@ grpctestify tests/ --stream
 
 Emits one JSON object per line to stdout — for an IDE or CI system that wants
 to react to progress as it happens instead of parsing a file after the run
-finishes. Event shapes:
+finishes. Every event includes `"format":"grpctestify-report"` and
+`"schema_version":1`. Event names and payloads use snake_case fields:
 
 ```jsonc
-{"event":"suite_start","testCount":12,"timestamp":"2026-07-22T12:00:00Z"}
-{"event":"test_start","testId":"users.Get.gctf","timestamp":"..."}
-{"event":"test_pass","testId":"users.Get.gctf","duration":8,"grpcDuration":5,"timestamp":"..."}
-{"event":"test_fail","testId":"users.List.gctf","duration":42,"message":"1 assertion failed","assertions":[{"line":5,"expression":".total == 3","passed":false,"expected":"3","actual":"2"}],"timestamp":"..."}
-{"event":"suite_end","summary":{"total":12,"passed":11,"failed":1,"skipped":0,"duration":812},"timestamp":"..."}
+{"format":"grpctestify-report","schema_version":1,"event":"suite_start","test_count":12,"timestamp":"..."}
+{"format":"grpctestify-report","schema_version":1,"event":"test_start","test_id":"users.Get.gctf","timestamp":"..."}
+{"format":"grpctestify-report","schema_version":1,"event":"test_fail","test_id":"users.List.gctf","test":{"id":"users.List.gctf","name":"users.List.gctf","family":"gctf","outcome":"failed","failure_kind":"assertion_failure","duration_ms":42,"call_duration_ms":5,"error_message":"1 assertion failed","metadata":{},"steps":[],"assertion_diagnostics":[{"line":5,"expression":".total == 3","passed":false,"expected":"3","actual":"2"}],"captured_exchange":null,"retried":false,"document_durations_ms":[],"row_params":[],"config_summary":{}},"timestamp":"..."}
+{"format":"grpctestify-report","schema_version":1,"event":"suite_end","summary":{"total":12,"passed":11,"failed":1,"skipped":0,"duration_ms":812},"timestamp":"..."}
 ```
 
-`test_pass`/`test_fail`/`test_skip` carry `assertions` (line/expression/
-passed, plus expected/actual/message on failure) whenever the test recorded
-any — the same per-assertion detail the verbose console and other reporters
-show, without a second pass over the results.
+`test_pass`, `test_fail`, and `test_skip` completion events contain `test_id`
+and a `test` object with the same per-test fields as JSON/YAML. Optional values
+such as `call_duration_ms`, `error_message`, and `captured_exchange` are `null`
+when unavailable; collection fields are present even when empty. `test_start`
+and its completion event share the same `test_id`. `suite_end.summary` uses
+the same count and duration fields as the file reports. Timestamps are
+generated per event; an empty run emits `suite_end` without test lifecycle
+events.
+
+See [Report Formats](./report-formats#machine-readable-schema-version-1) for
+the shared fields and schema evolution policy.
 
 ## Exit codes
 

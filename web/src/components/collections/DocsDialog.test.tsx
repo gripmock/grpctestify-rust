@@ -32,6 +32,15 @@ async function settle() {
 afterEach(() => { vi.unstubAllGlobals(); });
 
 describe('the pages a suite would be documented as', () => {
+  it('presents the page rail and article as a labeled reading desk', async () => {
+    serve(PAGES);
+    const ui = await open();
+    expect(ui.get('.docs-reading-desk')).toBeTruthy();
+    expect(ui.get('.docs-pages').getAttribute('aria-label')).toBe('Documentation pages');
+    expect(ui.get('.docs-page').getAttribute('aria-label')).toBe('Documentation page');
+    ui.unmount();
+  });
+
   it('lists them by the title each page carries, not by its file name', async () => {
     serve(PAGES);
     const ui = await open();
@@ -96,6 +105,20 @@ describe('a fetch that fails and then one that does not', () => {
     await settle();
     expect(ui.all('.assert.is-fail')).toEqual([]);
     expect(ui.all('.docs-pages .row').map(r => r.textContent)).toEqual(['overview', '/v1', 'pkg.Svc']);
+    ui.unmount();
+  });
+
+  it('does not keep showing the previous pages when the new selection fails', async () => {
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(async () => ({ ok: true, json: async () => PAGES }))
+      .mockImplementationOnce(async () => { throw new Error('the workbench went away'); });
+    vi.stubGlobal('fetch', fetchMock);
+    const ui = await open();
+
+    ui.update(dialog(['b.gctf']));
+    await settle();
+    expect(ui.get('.assert.is-fail').textContent).toContain('the workbench went away');
+    expect(ui.all('.docs-pages')).toEqual([]);
     ui.unmount();
   });
 });

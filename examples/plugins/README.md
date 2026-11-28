@@ -1,37 +1,21 @@
-# Custom Plugin Examples (`.rhai`)
+# Plugin examples
 
-Copy any of these into `~/.grpctestify/plugins` or `./.grpctestify/plugins` and they're loaded
-automatically — no flag. Every public function in a script becomes its own assertion plugin, named directly
-after itself (`fn is_even(x) {...}` → `@is_even(...)`) — one file can define many.
-`on_test_start`/`on_test_end`/`on_suite_end` make a script a reporter instead (or as well). `private fn`
-stays internal. Full reference: [docs/guides/plugins](../../docs/guides/plugins/).
+These `.rhai` files demonstrate assertion plugins and test reporters. Copy the
+scripts you want to use into a supported plugin directory, then call the
+assertion plugins from your own tests or run the reporters with `grpctestify`.
+The canonical guides cover [custom scripts](../../docs/guides/plugins/custom-scripts.md),
+[reporters](../../docs/guides/plugins/reporters.md), the
+[script standard library](../../docs/guides/plugins/stdlib.md), and
+[installation and trust](../../docs/guides/plugins/installing.md).
 
-```bash
-mkdir -p .grpctestify/plugins
-cp examples/plugins/*.rhai .grpctestify/plugins/
-grpctestify run tests/
-```
+| Script | Purpose |
+| --- | --- |
+| `validators.rhai`, `string_utils.rhai`, `luhn_valid.rhai`, `flexible_match.rhai` | Custom assertion functions and helper patterns |
+| `stdlib_demo.rhai` | Script standard-library usage |
+| `slow_test_alert.rhai`, `ndjson_metrics.rhai`, `failure_digest.rhai`, `test_shape_report.rhai` | Reporter hook examples |
+| `combined_example.rhai` | One script used as both an assertion plugin and a reporter |
+| `bench_chart_series.rhai` | Benchmark chart-series example |
 
-## Assertion plugins
-
-| Script | Call | Checks | Demonstrates |
-| --- | --- | --- | --- |
-| `validators.rhai` | `@is_even(.count)`, `@in_range(.age, 18, 65)` | numeric parity, value within `[min, max]` | one file, two plugins; `@param`/`@returns`/`@pure` type tags |
-| `string_utils.rhai` | `@is_palindrome(.code)`, `@slugify(.title) == "hello-world"` | palindrome check; value-returning (not bool), composes with `==` | `private fn` helper hidden from export |
-| `luhn_valid.rhai` | `@luhn_valid(.card_number)` | Luhn checksum (card numbers, IMEI, ...) | non-trivial real logic, `@pure` |
-| `flexible_match.rhai` | `@flexible_match(.id)` / `@flexible_match(.code, "^[A-Z]{3}$")` | present; present AND matches a pattern | arity overloading — one name, two parameter counts |
-| `stdlib_demo.rhai` | `@stdlib_demo(.request_id)` | UUID + hex-pattern check | `is_uuid`/`regex_match`/`log_*` stdlib helpers |
-
-## Reporter plugins
-
-| Script | Hook(s) | Does |
-| --- | --- | --- |
-| `slow_test_alert.rhai` | `on_test_end` | flags any test over 200ms |
-| `ndjson_metrics.rhai` | `on_test_end`, `on_suite_end` | one JSON line per test + a summary line |
-| `failure_digest.rhai` | `on_suite_end` | prints only failures, with their error message |
-| `test_shape_report.rhai` | `on_test_end` | prints what each test *declared* (`config_summary`: sections, TLS, chain steps, DATASET rows) — not pass/fail |
-
-## Both at once
-
-`combined_example.rhai` defines `combined_example` (assertion) and `on_test_start` (reporter) in the same
-file — a script isn't limited to one role, and one file isn't limited to one plugin.
+The examples are source files, not installed plugins; place them in
+`~/.grpctestify/plugins` or the project's `.grpctestify/plugins` directory to
+load them.

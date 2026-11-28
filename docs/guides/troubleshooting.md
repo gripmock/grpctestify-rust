@@ -25,12 +25,6 @@ Use a higher timeout:
 grpctestify test.gctf --timeout 60
 ```
 
-For unstable endpoints, run with reduced parallelism to isolate load-related failures:
-
-```bash
-grpctestify tests/ --parallel 1 --verbose
-```
-
 If behavior is unexpected because of merged runtime settings, inspect effective values:
 
 ```bash
@@ -74,8 +68,9 @@ If behavior differs between `run` and `bench`, check the precedence model — th
 
 ### Type/format checks fail
 
-- Verify values match expected format for `@timestamp`, `@url`, `@ip`, `@email`, `@uuid`
+- Use the canonical validators `@is_timestamp`, `@is_url`, `@is_ip`, `@is_email`, and `@is_uuid`.
 - Check raw response types with `inspect` output before writing strict assertions
+- See [Assertions](reference/api/assertions) for validator names and type annotations.
 
 ### Ordering operators fail (`.price >= 0`)
 
@@ -96,14 +91,8 @@ $price >= 0
 ## Debugging commands
 
 ```bash
-# Verbose run
-grpctestify test.gctf --verbose
-
 # Execution preview
 grpctestify test.gctf --dry-run --verbose
-
-# Syntax check
-grpctestify check test.gctf
 
 # Inspect parsed structure
 grpctestify inspect test.gctf --format json
@@ -146,56 +135,3 @@ have their own leveled logging via `log_debug()`/`log_info()`/`log_warn()`/
 `--verbose`/`RUST_LOG`), unlike Rhai's raw `print()`/`debug()` which always
 write straight to stdout/stderr regardless of level. See
 [Script Stdlib](plugins/stdlib) for the full list.
-
-## Environment variables
-
-- `GRPCTESTIFY_ADDRESS`
-- `GRPCTESTIFY_COMPRESSION`
-- `GRPCTESTIFY_TLS_CA_FILE`
-- `GRPCTESTIFY_TLS_CERT_FILE`
-- `GRPCTESTIFY_TLS_KEY_FILE`
-- `GRPCTESTIFY_TLS_SERVER_NAME`
-
-## FAQ
-
-### How do I run a quick smoke test?
-
-```bash
-grpctestify call myservice.test.gctf
-```
-
-### How do I see what a test will do without running it?
-
-```bash
-grpctestify explain test.gctf
-```
-
-### What is a `.gctf` file?
-
-A gRPC Test File. It defines endpoint, request, expected response, and assertions in a plain text format. See [Test Files](reference/api/test-files).
-
-### Why does `grpctestify check` fail on my file?
-
-Run `grpctestify check --verbose` for detailed diagnostics.
-Common issues: missing required sections, JSON syntax errors,
-or incorrect assertion expressions.
-
-### Can I test streaming endpoints?
-
-Yes — unary, server streaming, client streaming, and bidirectional. The
-streaming mode comes from the method's proto definition; in the test file
-you just write multiple `REQUEST` sections (client streaming) or multiple
-`RESPONSE` sections (server streaming). See [Streaming](features/streaming).
-
-### How do benchmark sources work?
-
-Define one or more `sources` in the `BENCH` section. Each source is a CSV/TSV/NDJSON
-file with an optional `indexed_by` column. During bench execution, rows from the
-primary source drive gRPC requests via template variables.
-See [Data Sources](bench-sources).
-
-## Related
-
-- [OPTIONS](./reference/sections/options)
-- [ATTRIBUTES](./reference/sections/attributes)
-- [BENCH](./reference/sections/bench)

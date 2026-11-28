@@ -99,12 +99,13 @@ fn junit_reporter_skipped_test() {
         duration_ms: 0,
         call_duration_ms: None,
         error_message: Some("Skipped due to condition".to_string()),
-        execution_time: chrono::Utc::now().timestamp(),
+        execution_time: time::OffsetDateTime::now_utc().unix_timestamp(),
         meta: grpctestify::state::TestMeta::default(),
         assertions: Vec::new(),
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     };
@@ -134,12 +135,13 @@ fn json_reporter_on_suite_end() {
         duration_ms: 50,
         call_duration_ms: Some(30),
         error_message: None,
-        execution_time: chrono::Utc::now().timestamp(),
+        execution_time: time::OffsetDateTime::now_utc().unix_timestamp(),
         meta: TestMeta::default(),
         assertions: Vec::new(),
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     };
@@ -156,14 +158,13 @@ fn json_reporter_on_suite_end() {
     let json: serde_json::Value = serde_json::from_str(&content).expect("Invalid JSON");
 
     // Verify structure
-    assert!(json.get("total").is_some());
-    assert!(json.get("passed").is_some());
+    assert!(json.get("summary").is_some());
     assert!(json.get("report_context").is_some());
     /* A report names the tool someone installed, not the crate that formats
     it: `apif` is a crate in this workspace and not a thing anyone can run. */
     assert_eq!(json["report_context"]["tool"], "grpctestify");
-    assert_eq!(json["total"], 1);
-    assert_eq!(json["passed"], 1);
+    assert_eq!(json["summary"]["total"], 1);
+    assert_eq!(json["summary"]["passed"], 1);
 }
 
 #[test]
@@ -190,7 +191,7 @@ fn json_reporter_with_failure() {
     let content = std::fs::read_to_string(&path).expect("Failed to read JSON file");
     let json: serde_json::Value = serde_json::from_str(&content).expect("Invalid JSON");
 
-    assert_eq!(json["failed"], 1);
+    assert_eq!(json["summary"]["failed"], 1);
 }
 
 #[test]
@@ -214,6 +215,7 @@ fn json_reporter_round_trip() {
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     });
@@ -230,6 +232,7 @@ fn json_reporter_round_trip() {
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     });
@@ -265,12 +268,13 @@ fn console_reporter_verbose_mode() {
         duration_ms: 10,
         call_duration_ms: None,
         error_message: None,
-        execution_time: chrono::Utc::now().timestamp(),
+        execution_time: time::OffsetDateTime::now_utc().unix_timestamp(),
         meta: TestMeta::default(),
         assertions: Vec::new(),
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     };
@@ -297,12 +301,13 @@ fn console_reporter_dots_mode() {
         duration_ms: 10,
         call_duration_ms: None,
         error_message: None,
-        execution_time: chrono::Utc::now().timestamp(),
+        execution_time: time::OffsetDateTime::now_utc().unix_timestamp(),
         meta: TestMeta::default(),
         assertions: Vec::new(),
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     };
@@ -356,12 +361,13 @@ fn console_reporter_print_slowest_tests() {
             duration_ms: 5,
             call_duration_ms: None,
             error_message: None,
-            execution_time: chrono::Utc::now().timestamp(),
+            execution_time: time::OffsetDateTime::now_utc().unix_timestamp(),
             meta: TestMeta::default(),
             assertions: Vec::new(),
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -372,12 +378,13 @@ fn console_reporter_print_slowest_tests() {
             duration_ms: 500,
             call_duration_ms: None,
             error_message: None,
-            execution_time: chrono::Utc::now().timestamp(),
+            execution_time: time::OffsetDateTime::now_utc().unix_timestamp(),
             meta: TestMeta::default(),
             assertions: Vec::new(),
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -498,6 +505,7 @@ fn junit_reporter_tags_in_properties() {
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     });
@@ -537,6 +545,7 @@ fn json_reporter_includes_meta() {
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     });
@@ -546,7 +555,7 @@ fn json_reporter_includes_meta() {
 
     let content = std::fs::read_to_string(&path).expect("Failed to read JSON file");
     let json: serde_json::Value = serde_json::from_str(&content).unwrap();
-    let result_meta = &json["results"][0]["meta"];
+    let result_meta = &json["tests"][0]["metadata"];
     assert_eq!(result_meta["name"], "my test suite");
     assert_eq!(result_meta["owner"], "backend-qa");
     assert!(
@@ -555,4 +564,22 @@ fn json_reporter_includes_meta() {
             .unwrap()
             .contains(&serde_json::json!("smoke"))
     );
+}
+
+#[test]
+fn json_report_declares_its_format_and_schema_version() {
+    let temp_dir = tempfile::TempDir::new().expect("Failed to create temp dir");
+    let path = temp_dir.path().join("results.json");
+    let reporter = JsonReporter::new(path.clone());
+
+    reporter
+        .on_suite_end(&TestResults::new())
+        .expect("JSON report should be written");
+
+    let content = std::fs::read_to_string(path).expect("Failed to read JSON file");
+    let json: serde_json::Value = serde_json::from_str(&content).expect("Invalid JSON");
+    assert_eq!(json["format"], "grpctestify-report");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["summary"]["total"], 0);
+    assert_eq!(json["tests"], serde_json::json!([]));
 }

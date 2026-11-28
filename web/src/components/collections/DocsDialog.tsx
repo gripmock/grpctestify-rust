@@ -14,7 +14,8 @@ export function DocsDialog({ paths, onClose }: { paths: string[]; onClose: () =>
   const jobId = useStore(s => s.lastReports.jobId || s.runJobId);
   const ref = useRef<HTMLDialogElement>(null);
   const toast = useToast();
-  const [pages, setPages] = useState<DocPage[] | null>(null);
+  const [loaded, setLoaded] = useState<{ paths: string[]; jobId: string | null | undefined; pages: DocPage[] } | null>(null);
+  const pages = loaded?.paths === paths && loaded.jobId === jobId ? loaded.pages : null;
   const [failed, setFailed] = useState<{ paths: string[]; jobId: string | null | undefined; message: string } | null>(null);
   const error = failed && failed.paths === paths && failed.jobId === jobId ? failed.message : null;
   const [at, setAt] = useState(0);
@@ -26,7 +27,7 @@ export function DocsDialog({ paths, onClose }: { paths: string[]; onClose: () =>
   useEffect(() => {
     let live = true;
     fetchDocs(paths, jobId)
-      .then(p => { if (live) { setPages(p); setAt(0); } })
+      .then(p => { if (live) { setLoaded({ paths, jobId, pages: p }); setAt(0); } })
       .catch(e => { if (live) setFailed({ paths, jobId, message: e?.message || String(e) }); });
     return () => { live = false; };
   }, [paths, jobId]);
@@ -38,7 +39,7 @@ export function DocsDialog({ paths, onClose }: { paths: string[]; onClose: () =>
   return (
     <dialog
       ref={ref}
-      className="modal is-xl"
+      className="modal is-xl docs-dialog"
       aria-label="API documentation"
       onCancel={e => { e.preventDefault(); onClose(); }}
       onClose={() => onClose()}
@@ -59,31 +60,34 @@ export function DocsDialog({ paths, onClose }: { paths: string[]; onClose: () =>
           <div className="empty-state">No ENDPOINT-bearing tests here — there is nothing to document.</div>
         )}
         {pages && pages.length > 0 && (
-          <>
-            <nav className="docs-pages">
+          <div className="docs-reading-desk">
+            <nav className="docs-pages" aria-label="Documentation pages">
               <input
                 className="field field-frame docs-filter"
                 placeholder={`filter ${count(pages.length - 1, 'page')}`}
+                autoFocus
                 value={filter}
                 onChange={e => setFilter(e.target.value)}
                 spellCheck={false}
                 aria-label="Filter the pages"
               />
-              {shown.map(p => (
-                <button
-                  key={p.name}
-                  className={`row${p === page ? ' is-on' : ''}`}
-                  onClick={() => goTo(p)}
-                  title={p.name}
-                >
-                  <span className="mono row-name">{pageTitle(p.name, p.markdown)}</span>
-                </button>
-              ))}
-              {shown.length <= 1 && filter.trim() !== '' && (
-                <span className="muted docs-none">Nothing names “{filter.trim()}”.</span>
-              )}
+              <div className="docs-page-list">
+                {shown.map(p => (
+                  <button
+                    key={p.name}
+                    className={`row${p === page ? ' is-on' : ''}`}
+                    onClick={() => goTo(p)}
+                    title={p.name}
+                  >
+                    <span className="mono row-name">{pageTitle(p.name, p.markdown)}</span>
+                  </button>
+                ))}
+                {shown.length <= 1 && filter.trim() !== '' && (
+                  <span className="muted docs-none">Nothing names “{filter.trim()}”.</span>
+                )}
+              </div>
             </nav>
-            <div className="stack docs-page">
+            <section className="stack docs-page" aria-label="Documentation page">
               <div className="bar">
                 <span className="field-label grow mono" title={page?.name}>
                   {page ? pageTitle(page.name, page.markdown) : ''}
@@ -112,8 +116,8 @@ export function DocsDialog({ paths, onClose }: { paths: string[]; onClose: () =>
               {view === 'markdown'
                 ? <pre className="docs-markdown mono">{page?.markdown}</pre>
                 : <div className="docs-preview">{page && <Rendered blocks={parseMarkdown(page.markdown)} pages={pages ?? undefined} onGo={setAt} />}</div>}
-            </div>
-          </>
+            </section>
+          </div>
         )}
       </div>
     </dialog>

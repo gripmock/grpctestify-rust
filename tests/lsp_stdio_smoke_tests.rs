@@ -27,6 +27,7 @@ struct StdioClient {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: i64,
+    notifications: Vec<serde_json::Value>,
 }
 
 impl StdioClient {
@@ -45,6 +46,7 @@ impl StdioClient {
             stdin,
             stdout,
             next_id: 0,
+            notifications: Vec::new(),
         }
     }
 
@@ -93,6 +95,9 @@ impl StdioClient {
             let msg = self.read_message();
             if msg.get("id").and_then(|v| v.as_i64()) == Some(id) {
                 return msg;
+            }
+            if msg.get("method").is_some() {
+                self.notifications.push(msg);
             }
         }
     }
@@ -179,6 +184,82 @@ fn real_lsp_binary_speaks_lsp_over_process_stdio() {
         shutdown.get("error").is_none(),
         "shutdown errored over stdio: {shutdown}"
     );
+    client.notify("exit", serde_json::Value::Null);
+}
+
+#[test]
+fn real_lsp_run_uses_batch_workflow_over_process_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("single.gctf");
+    std::fs::write(
+        &fixture,
+        "--- ENDPOINT ---\ntest.Service/Method\n\n--- REQUEST ---\n{}\n\n--- RESPONSE ---\n{}\n",
+    )
+    .unwrap();
+
+    let mut client = StdioClient::spawn();
+    client.request(
+        "initialize",
+        serde_json::json!({ "capabilities": {}, "processId": null }),
+    );
+    client.notify("initialized", serde_json::json!({}));
+
+    let response = client.request(
+        "workspace/executeCommand",
+        serde_json::json!({
+            "command": "grpctestify.run",
+            "arguments": [fixture.to_string_lossy(), "--dry-run"],
+            "workDoneToken": 42,
+        }),
+    );
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(response["result"]["status"], "ok", "{response}");
+    assert_eq!(response["result"]["testResults"]["total"], 1, "{response}");
+
+    let progress: Vec<_> = client
+        .notifications
+        .iter()
+        .filter(|message| message["method"] == "$/progress")
+        .collect();
+    assert!(
+        progress.len() >= 3,
+        "expected begin/report/end: {progress:?}"
+    );
+    assert!(
+        progress
+            .iter()
+            .all(|message| { message["params"]["token"] == 42 })
+    );
+    assert_eq!(
+        progress.first().unwrap()["params"]["value"]["kind"],
+        "begin"
+    );
+    assert_eq!(progress.last().unwrap()["params"]["value"]["kind"], "end");
+    assert!(
+        progress[1..progress.len() - 1]
+            .iter()
+            .all(|message| message["params"]["value"]["kind"] == "report")
+    );
+
+    let events: Vec<_> = client
+        .notifications
+        .iter()
+        .filter(|message| message["method"] == "grpctestify/testRunEvent")
+        .collect();
+    assert_eq!(
+        events.len(),
+        2,
+        "expected start and finish events: {events:?}"
+    );
+    assert!(events.iter().all(|message| {
+        message["params"]["runId"] == 42
+            && message["params"]["event"].is_string()
+            && message["params"]["testId"].is_string()
+            && message["params"]["sourceUri"].is_string()
+            && message["params"].get("payload").is_none()
+    }));
+
+    client.request("shutdown", serde_json::Value::Null);
     client.notify("exit", serde_json::Value::Null);
 }
 

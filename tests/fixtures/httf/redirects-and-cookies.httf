@@ -1,0 +1,15 @@
+--- ADDRESS ---
+http://localhost:8080
+
+--- ENDPOINT ---
+GET /old-path
+
+--- REQUEST_HEADERS ---
+cookie: session=explicit
+
+--- OPTIONS ---
+follow_redirects: false
+
+--- ASSERTS ---
+@status() == 302
+@header("location") | test("/new-path")

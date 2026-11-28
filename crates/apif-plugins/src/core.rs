@@ -5,9 +5,10 @@ pub use crate::type_info::{ArgTypeInfo, TypeInfo, TypedPluginSignature};
 use anyhow::Result;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
 
 use apif_assert::registry;
+use apif_ast::text_scanner::{CommentRules, TextScanner, TextState};
 
 pub use registry::{AssertionTiming, PluginContext, PluginResult};
 
@@ -79,30 +80,9 @@ pub fn extract_plugin_call_name(expr: &str) -> Option<String> {
 }
 
 fn call_closes_at_end(after_open: &str) -> bool {
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-
-    for (i, ch) in after_open.char_indices() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '(' => depth += 1,
-            ')' if depth == 0 => return i == after_open.len() - 1,
-            ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    false
+    TextScanner::with_initial_depth(after_open, CommentRules::default(), 1)
+        .find(|item| item.state == TextState::InCode && item.ch == ')' && item.bracket_depth == 0)
+        .is_some_and(|item| item.position == after_open.len() - 1)
 }
 
 pub fn plugin_signature_map() -> HashMap<String, PluginSignature> {
@@ -117,56 +97,69 @@ pub static PLUGIN_SIGNATURES: LazyLock<HashMap<String, PluginSignature>> =
     LazyLock::new(plugin_signature_map);
 
 pub struct PluginManager {
-    plugins: RwLock<HashMap<String, Arc<dyn Plugin>>>,
+    plugins: HashMap<String, Arc<dyn Plugin>>,
+    plugin_apis: HashMap<String, Arc<dyn apif_assert::registry::PluginApi>>,
 }
 
 impl PluginManager {
     pub fn new() -> Self {
         let mut manager = Self {
-            plugins: RwLock::new(HashMap::new()),
+            plugins: HashMap::new(),
+            plugin_apis: HashMap::new(),
         };
         manager.register_defaults();
         manager
     }
 
     fn register_defaults(&mut self) {
-        let plugin_pairs: [(&str, &str); 6] = [
-            ("uuid", "is_uuid"),
-            ("email", "is_email"),
-            ("ip", "is_ip"),
-            ("url", "is_url"),
-            ("timestamp", "is_timestamp"),
-            ("empty", "is_empty"),
-        ];
-
-        self.register(Arc::new(crate::uuid::UuidPlugin));
-        self.register(Arc::new(crate::email::EmailPlugin));
-        self.register(Arc::new(crate::ip::IpPlugin));
-        self.register(Arc::new(crate::url::UrlPlugin));
-        self.register(Arc::new(crate::timestamp::TimestampPlugin));
-        self.register(Arc::new(crate::empty::EmptyPlugin));
-
-        for &(old_name, new_name) in &plugin_pairs {
-            let inner = self.get(old_name).expect("plugin must be registered");
-
-            self.register_with_name(
-                new_name,
-                Arc::new(RenamedPlugin {
-                    inner: inner.clone(),
-                    new_name,
-                    replacement: None,
-                }),
-            );
-
-            self.register_with_name(
-                old_name,
-                Arc::new(RenamedPlugin {
-                    inner,
-                    new_name: old_name,
-                    replacement: Some(new_name),
-                }),
-            );
-        }
+        self.register_with_name(
+            "is_uuid",
+            Arc::new(RenamedPlugin {
+                inner: Arc::new(crate::uuid::UuidPlugin),
+                new_name: "is_uuid",
+                replacement: None,
+            }),
+        );
+        self.register_with_name(
+            "is_email",
+            Arc::new(RenamedPlugin {
+                inner: Arc::new(crate::email::EmailPlugin),
+                new_name: "is_email",
+                replacement: None,
+            }),
+        );
+        self.register_with_name(
+            "is_ip",
+            Arc::new(RenamedPlugin {
+                inner: Arc::new(crate::ip::IpPlugin),
+                new_name: "is_ip",
+                replacement: None,
+            }),
+        );
+        self.register_with_name(
+            "is_url",
+            Arc::new(RenamedPlugin {
+                inner: Arc::new(crate::url::UrlPlugin),
+                new_name: "is_url",
+                replacement: None,
+            }),
+        );
+        self.register_with_name(
+            "is_timestamp",
+            Arc::new(RenamedPlugin {
+                inner: Arc::new(crate::timestamp::TimestampPlugin),
+                new_name: "is_timestamp",
+                replacement: None,
+            }),
+        );
+        self.register_with_name(
+            "is_empty",
+            Arc::new(RenamedPlugin {
+                inner: Arc::new(crate::empty::EmptyPlugin),
+                new_name: "is_empty",
+                replacement: None,
+            }),
+        );
 
         self.register(Arc::new(crate::header_extract::HeaderExtractPlugin));
         self.register(Arc::new(crate::header_extract::HasHeaderPlugin));
@@ -181,22 +174,6 @@ impl PluginManager {
         self.register(Arc::new(crate::timing::ScopeMessageCountPlugin));
         self.register(Arc::new(crate::timing::ScopeIndexPlugin));
 
-        let scope_pairs: [(&str, &str); 2] = [
-            ("scope_message_count", "scope.message_count"),
-            ("scope_index", "scope.index"),
-        ];
-        for &(old_name, new_name) in &scope_pairs {
-            let inner = self.get(new_name).expect("scope plugin must be registered");
-            self.register_with_name(
-                old_name,
-                Arc::new(RenamedPlugin {
-                    inner,
-                    new_name: old_name,
-                    replacement: Some(new_name),
-                }),
-            );
-        }
-
         self.register(Arc::new(crate::has_value::HasValuePlugin));
         self.register(Arc::new(crate::is_base64::IsBase64Plugin));
         self.register(Arc::new(crate::is_json::IsJsonPlugin));
@@ -206,35 +183,27 @@ impl PluginManager {
     }
 
     pub fn register(&mut self, plugin: Arc<dyn Plugin>) {
-        self.plugins
-            .write()
-            .expect("lock poisoned")
-            .insert(plugin.name().to_string(), plugin);
+        self.register_entry(plugin.name().to_string(), plugin);
     }
 
     pub fn register_with_name(&mut self, name: &str, plugin: Arc<dyn Plugin>) {
-        self.plugins
-            .write()
-            .expect("lock poisoned")
-            .insert(name.to_string(), plugin);
+        self.register_entry(name.to_string(), plugin);
+    }
+
+    fn register_entry(&mut self, name: String, plugin: Arc<dyn Plugin>) {
+        let api: Arc<dyn apif_assert::registry::PluginApi> =
+            Arc::new(PluginApiWrapper(plugin.clone()));
+        self.plugins.insert(name.clone(), plugin);
+        self.plugin_apis.insert(name, api);
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Plugin>> {
         let normalized = normalize_plugin_name(name);
-        self.plugins
-            .read()
-            .expect("lock poisoned")
-            .get(normalized)
-            .cloned()
+        self.plugins.get(normalized).cloned()
     }
 
     pub fn list(&self) -> Vec<Arc<dyn Plugin>> {
-        self.plugins
-            .read()
-            .expect("lock poisoned")
-            .values()
-            .cloned()
-            .collect()
+        self.plugins.values().cloned().collect()
     }
 }
 
@@ -300,15 +269,7 @@ impl apif_assert::registry::PluginRegistry for PluginManager {
         name: &str,
     ) -> Option<std::sync::Arc<dyn apif_assert::registry::PluginApi>> {
         let normalized = normalize_plugin_name(name);
-        self.plugins
-            .read()
-            .expect("lock poisoned")
-            .get(normalized)
-            .map(|p| {
-                let p: Arc<dyn apif_assert::registry::PluginApi> =
-                    Arc::new(PluginApiWrapper(p.clone()));
-                p
-            })
+        self.plugin_apis.get(normalized).cloned()
     }
 }
 
@@ -319,8 +280,7 @@ mod tests {
     #[test]
     fn plugin_manager_new() {
         let manager = PluginManager::new();
-        let plugins = manager.plugins.read().unwrap();
-        assert!(!plugins.is_empty());
+        assert!(!manager.plugins.is_empty());
     }
 
     #[test]
@@ -328,24 +288,55 @@ mod tests {
         let mut manager = PluginManager::new();
         let plugin = Arc::new(crate::uuid::UuidPlugin);
         manager.register(plugin);
-        let plugins = manager.plugins.read().unwrap();
-        assert!(plugins.contains_key("uuid"));
+        assert!(manager.plugins.contains_key("uuid"));
     }
 
     #[test]
     fn plugin_manager_get() {
         let manager = PluginManager::new();
-        let plugin = manager.get("uuid");
+        let plugin = manager.get("is_uuid");
         assert!(plugin.is_some());
-        assert_eq!(plugin.unwrap().name(), "uuid");
+        assert_eq!(plugin.unwrap().name(), "is_uuid");
+    }
+
+    #[test]
+    fn plugin_manager_rejects_deprecated_builtin_aliases() {
+        let manager = PluginManager::new();
+        for alias in [
+            "uuid",
+            "email",
+            "ip",
+            "url",
+            "timestamp",
+            "empty",
+            "scope_message_count",
+            "scope_index",
+        ] {
+            assert!(manager.get(alias).is_none(), "{alias} should be rejected");
+        }
+        for canonical in [
+            "is_uuid",
+            "is_email",
+            "is_ip",
+            "is_url",
+            "is_timestamp",
+            "is_empty",
+            "scope.message_count",
+            "scope.index",
+        ] {
+            assert!(
+                manager.get(canonical).is_some(),
+                "{canonical} should remain registered"
+            );
+        }
     }
 
     #[test]
     fn plugin_manager_get_accepts_at_prefix() {
         let manager = PluginManager::new();
-        let plugin = manager.get("@uuid");
+        let plugin = manager.get("@is_uuid");
         assert!(plugin.is_some());
-        assert_eq!(plugin.unwrap().name(), "uuid");
+        assert_eq!(plugin.unwrap().name(), "is_uuid");
     }
 
     #[test]
@@ -353,15 +344,6 @@ mod tests {
         let manager = PluginManager::new();
         let plugins = manager.list();
         assert!(plugins.len() >= 8);
-    }
-
-    #[test]
-    fn plugin_manager_execute_plugin() {
-        let manager = PluginManager::new();
-        let plugin = manager.get("uuid").unwrap();
-        let context = PluginContext::new(&Value::Null);
-        let result = plugin.execute(&[Value::String("test".to_string())], &context);
-        result.expect("plugin call must succeed");
     }
 
     #[test]
@@ -375,9 +357,9 @@ mod tests {
     #[test]
     fn plugin_manager_empty_registered() {
         let manager = PluginManager::new();
-        let plugin = manager.get("empty");
+        let plugin = manager.get("is_empty");
         assert!(plugin.is_some(), "empty plugin should be registered");
-        assert_eq!(plugin.unwrap().name(), "empty");
+        assert_eq!(plugin.unwrap().name(), "is_empty");
     }
 
     #[test]
@@ -391,7 +373,7 @@ mod tests {
     #[test]
     fn signature_metadata_empty() {
         let manager = PluginManager::new();
-        let signature = manager.get("empty").unwrap().signature();
+        let signature = manager.get("is_empty").unwrap().signature();
         assert_eq!(signature.return_type, TypeInfo::Bool);
         assert_eq!(signature.purity, PluginPurity::Pure);
         assert!(signature.deterministic);
@@ -456,8 +438,8 @@ mod tests {
 
         let manager = PluginManager::new();
         let api = manager
-            .get_plugin("uuid")
-            .expect("uuid should be registered");
+            .get_plugin("is_uuid")
+            .expect("is_uuid should be registered");
 
         let result = api
             .execute(
@@ -487,11 +469,14 @@ mod tests {
 
         let manager = PluginManager::new();
 
-        let plugin = manager.get_plugin("@uuid");
-        assert!(plugin.is_some(), "should find @uuid");
+        let plugin = manager.get_plugin("@is_uuid");
+        assert!(plugin.is_some(), "should find @is_uuid");
 
         let plugin = manager.get_plugin("uuid");
-        assert!(plugin.is_some(), "should find uuid");
+        assert!(
+            plugin.is_none(),
+            "deprecated alias should not be registered"
+        );
     }
 
     #[test]
@@ -507,8 +492,7 @@ mod tests {
         let manager = PluginManager::new();
 
         let is_uuid = manager.get("is_uuid").unwrap();
-        let uuid = manager.get("uuid").unwrap();
-        assert_eq!(is_uuid.description(), uuid.description());
+        assert_eq!(is_uuid.description(), crate::uuid::UuidPlugin.description());
     }
 
     #[test]
@@ -523,14 +507,14 @@ mod tests {
         let map = plugin_signature_map();
         assert!(!map.is_empty(), "plugin signature map should not be empty");
 
-        assert!(map.contains_key("uuid"), "uuid should be in signature map");
+        assert!(!map.contains_key("uuid"), "deprecated alias must be absent");
         assert!(
             map.contains_key("is_uuid"),
             "is_uuid should be in signature map"
         );
         assert!(
-            map.contains_key("email"),
-            "email should be in signature map"
+            map.contains_key("is_email"),
+            "is_email should be in signature map"
         );
         assert!(map.contains_key("len"), "len should be in signature map");
     }

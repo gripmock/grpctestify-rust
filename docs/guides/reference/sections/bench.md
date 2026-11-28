@@ -32,6 +32,38 @@ thresholds.latency_ms.p(95): <120
 thresholds.error_rate_pct: <1.0
 ```
 
+## HTML chart report
+
+Write the built-in time-series charts to a standalone HTML file:
+
+```bash
+grpctestify bench tests/ --log-format html --log-output benchmark.html
+```
+
+Open `benchmark.html` locally; charts use inline SVG and require no network access.
+
+### Custom Rhai series
+
+A trusted reporter script in a convention plugin directory can define `on_bench_chart(report, samples)`.
+It runs once after the benchmark. Return an array of chart definitions; each definition needs a non-empty
+`label`, `units`, and `values` array with one finite number for every sample. The hook receives the
+aggregate report and at most 600 bounded samples. Invalid output or a script error is reported and
+ignored; built-in charts remain. See [Trusting a script](../../plugins/custom-scripts#trusting-a-script).
+
+```rhai
+fn on_bench_chart(report, samples) {
+    let values = [];
+    for sample in samples {
+        values.push(sample.response_payload_bytes);
+    }
+    [#{
+        label: "Response payload total",
+        units: "bytes / interval",
+        values: values
+    }]
+}
+```
+
 ## Key format rules
 
 - Use canonical `snake_case` keys only.
@@ -118,6 +150,29 @@ thresholds.error_rate_pct: <1.0
 - `duration_stop`: `close`, `wait`, `ignore`
 - `assert_mode`: `full`, `sampled`, `off` (compat: `fail_fast`, `collect_all`, `skip`)
 - `cache`: `on`, `off`, `refresh` (also `true`, `false`, `1`, `0`)
+
+## HTML chart intervals and payload bytes
+
+Benchmark chart samples use the configured `progress_interval` and place each completed request in
+the interval containing its completion time. Observed RPS is the interval's completion count divided
+by its elapsed span; target RPS is averaged over requests in that interval. Status counts and latency
+histograms are aggregated per interval. Long runs coalesce adjacent intervals above 600 retained
+samples, preserving counts and distributions at a coarser time resolution.
+
+Request and response byte charts count serialized application messages: protobuf bytes when the
+transport uses protobuf, otherwise the encoded JSON message bytes. They exclude message framing,
+headers, TLS, and other network overhead. Compressed messages are counted after application-message
+encoding but before transport compression (and after decompression for responses).
+
+## Report fields
+
+- `latency_excludes_errors` (report, boolean): `true` when latency statistics and per-endpoint percentiles count only passing requests. `false` when `count_errors_in_latency` is set. Read percentiles with this flag in mind when most requests fail.
+- `details_truncated` (report, boolean): `true` when detail collection reached the 100,000-record cap and later records were dropped.
+- `details[].endpoint` (detail record): the RPC endpoint of the document that produced the record, or `unknown`.
+- `details[].concurrency` (detail record): the effective concurrency used for the level that produced the record. Use it to place a detail row on its sweep level.
+- `error_examples` (report, object): one example error message per error category in `error_distribution`, the first seen, truncated to 200 characters. Use it to learn what a category such as `other` means.
+
+Reports written before schema `bench_report_schema_v3` lack `endpoint` and `concurrency` on detail records; readers treat a missing endpoint as `unknown` and a missing concurrency as `0`.
 
 ## Thresholds
 
@@ -277,6 +332,7 @@ grpctestify bench --list-profiles
 
 ## Related
 
+- [Benchmark methodology and tuning](../../bench-tuning)
 - [Command Line](../api/command-line)
 - [Test File Format](../api/test-files)
 - [META](./meta)

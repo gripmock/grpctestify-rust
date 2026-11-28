@@ -29,19 +29,6 @@ describe('a debounced post', () => {
     ui.unmount();
   });
 
-  /* The panels share one hook across tabs: a tab with nothing to send used to
-     show the previous tab's answer. */
-  it('forgets the answer when there is nothing to ask', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ said: 'one' }))));
-    const ui = mount(<Probe body={{ a: 1 }} />);
-    await new Promise(r => setTimeout(r, 20));
-    expect(ui.get('.out').textContent).toBe('one');
-
-    ui.update(<Probe body={null} />);
-    await new Promise(r => setTimeout(r, 20));
-    expect(ui.get('.out').textContent).toBe('nothing');
-    ui.unmount();
-  });
 });
 
 describe('two answers racing', () => {

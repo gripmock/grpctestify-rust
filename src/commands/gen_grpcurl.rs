@@ -79,10 +79,11 @@ async fn execute_call(
 
     let config = GrpcClientConfig {
         address: parsed.address.clone(),
+        authority: parsed.options.get("authority").cloned(),
         timeout_seconds,
-        tls_config: build_tls_config(&document, document_path),
-        proto_config: build_proto_config(&document, document_path),
-        metadata: (!parsed.headers.is_empty()).then(|| parsed.headers.clone()),
+        tls_config: build_tls_config(&document, document_path).map(std::sync::Arc::new),
+        proto_config: build_proto_config(&document, document_path).map(std::sync::Arc::new),
+        metadata: (!parsed.headers.is_empty()).then(|| std::sync::Arc::new(parsed.headers.clone())),
         target_service: Some(full_service.clone()),
         compression: if parsed.options.get("compression").map(String::as_str) == Some("gzip") {
             CompressionMode::Gzip
@@ -96,6 +97,7 @@ async fn execute_call(
             .and_then(|p| p.parse::<WireProtocol>().ok())
             .unwrap_or_default(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        resolved_addresses: None,
     };
 
     let mut transport = TransportRef::new(&config)

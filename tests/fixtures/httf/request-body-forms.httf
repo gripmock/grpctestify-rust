@@ -1,0 +1,11 @@
+--- ADDRESS ---
+http://localhost:8080
+
+--- ENDPOINT ---
+POST /form
+
+--- REQUEST ---
+name=Ada&age=36
+
+--- ASSERTS ---
+@status() == 200

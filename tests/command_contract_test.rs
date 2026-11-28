@@ -1160,12 +1160,12 @@ test.Service/Method
 }
 
 #[test]
-fn inspect_effective_runtime_kebab_alias_normalizes_to_snake_case() {
+fn inspect_effective_runtime_canonical_options_are_read() {
     let dir = tempfile::tempdir().expect("failed to create temp dir");
     let file = dir.path().join("kebab-alias.gctf");
     let content = r#"--- OPTIONS ---
-retry-delay: 0.5
-no-retry: true
+retry_delay: 0.5
+no_retry: true
 
 --- ENDPOINT ---
 test.Service/Method
@@ -1188,20 +1188,20 @@ test.Service/Method
     let retry_delay = &effective_runtime["retry_delay_seconds"];
     assert_eq!(
         retry_delay["value"], 0.5,
-        "retry_delay should be 0.5 (normalized from kebab retry-delay)"
+        "retry_delay should be read from canonical OPTIONS key"
     );
     assert_eq!(retry_delay["source"], "file_options");
 
     let no_retry = &effective_runtime["no_retry"];
     assert_eq!(
         no_retry["value"], true,
-        "no_retry should be true (normalized from kebab no-retry)"
+        "no_retry should be read from canonical OPTIONS key"
     );
     assert_eq!(no_retry["source"], "file_options");
 }
 
 #[test]
-fn fmt_writes_normalizes_kebab_options_to_snake_case() {
+fn fmt_rejects_kebab_options_without_rewriting() {
     let dir = tempfile::tempdir().expect("failed to create temp dir");
     let file = dir.path().join("kebab-options.gctf");
     let content = r#"--- OPTIONS ---
@@ -1221,48 +1221,14 @@ test.Service/Method
 
     let path = file.to_string_lossy().into_owned();
 
-    // Run fmt -w to normalize
     let write_output = run_cli(&["fmt", "-w", &path]);
-    assert!(
-        write_output.status.success(),
-        "fmt -w command failed\nstderr:\n{}",
-        String::from_utf8_lossy(&write_output.stderr)
-    );
-
-    // Read back and verify kebab was normalized
-    let normalized = std::fs::read_to_string(&file).expect("failed to read normalized file");
-
-    // Should contain snake_case keys, not kebab
-    assert!(
-        normalized.contains("retry_delay:"),
-        "fmt should normalize retry-delay -> retry_delay\ngot:\n{}",
-        normalized
-    );
-    assert!(
-        normalized.contains("no_retry:"),
-        "fmt should normalize no-retry -> no_retry\ngot:\n{}",
-        normalized
-    );
-    assert!(
-        !normalized.contains("retry-delay:"),
-        "fmt should remove retry-delay\ngot:\n{}",
-        normalized
-    );
-    assert!(
-        !normalized.contains("no-retry:"),
-        "fmt should remove no-retry\ngot:\n{}",
-        normalized
-    );
+    assert!(!write_output.status.success());
+    let after = std::fs::read_to_string(&file).expect("failed to read rejected file");
+    assert_eq!(after, content);
 }
 
 #[test]
-fn fmt_writes_normalizes_kebab_attribute_to_snake_case() {
-    // Real gap found while scoping gctf-parser-hardening §7: `check` already
-    // warned on `#[retry-delay(...)]`/`#[no-retry]`, but `fmt` only
-    // canonicalized the OPTIONS-key form, not the `#[...]` attribute form —
-    // `GctfAttribute::format_directive()` re-emitted the attribute's name
-    // verbatim, so the deprecated spelling round-tripped through `fmt -w`
-    // unchanged.
+fn fmt_rejects_kebab_attribute_without_rewriting() {
     let dir = tempfile::tempdir().expect("failed to create temp dir");
     let file = dir.path().join("kebab-attr.gctf");
     let content = r#"--- ENDPOINT ---
@@ -1280,32 +1246,13 @@ test.Service/Method
 
     let path = file.to_string_lossy().into_owned();
     let write_output = run_cli(&["fmt", "-w", &path]);
-    assert!(
-        write_output.status.success(),
-        "fmt -w command failed\nstderr:\n{}",
-        String::from_utf8_lossy(&write_output.stderr)
-    );
-
-    let normalized = std::fs::read_to_string(&file).expect("failed to read normalized file");
-    assert!(
-        normalized.contains("#[retry_delay(0.5)]"),
-        "fmt should normalize #[retry-delay(...)] -> #[retry_delay(...)]\ngot:\n{}",
-        normalized
-    );
-    assert!(
-        normalized.contains("#[no_retry]"),
-        "fmt should normalize #[no-retry] -> #[no_retry]\ngot:\n{}",
-        normalized
-    );
-    assert!(
-        !normalized.contains("retry-delay") && !normalized.contains("no-retry"),
-        "fmt should remove every kebab-case attribute spelling\ngot:\n{}",
-        normalized
-    );
+    assert!(!write_output.status.success());
+    let after = std::fs::read_to_string(&file).expect("failed to read rejected file");
+    assert_eq!(after, content);
 }
 
 #[test]
-fn check_warns_on_kebab_options_keys() {
+fn check_rejects_kebab_options_keys() {
     let dir = tempfile::tempdir().expect("failed to create temp dir");
     let file = dir.path().join("kebab-warn.gctf");
     let content = r#"--- OPTIONS ---
@@ -1329,21 +1276,18 @@ test.Service/Method
     let diagnostics = json
         .get("diagnostics")
         .expect("diagnostics field must exist");
-    let has_deprecation_warning = diagnostics
+    let has_error = diagnostics
         .as_array()
         .unwrap()
         .iter()
-        .any(|d| d["message"].as_str().unwrap().contains("deprecated"));
+        .any(|d| d["severity"].as_str() == Some("Error"));
 
-    assert!(
-        has_deprecation_warning,
-        "check should warn about deprecated kebab options\ngot: {}",
-        serde_json::to_string_pretty(&diagnostics).unwrap()
-    );
+    assert!(!output.status.success());
+    assert!(has_error);
 }
 
 #[test]
-fn check_warns_on_kebab_attribute_keys() {
+fn check_rejects_kebab_attribute_keys() {
     let dir = tempfile::tempdir().expect("failed to create temp dir");
     let file = dir.path().join("kebab-attr-warn.gctf");
     let content = r#"--- ENDPOINT ---
@@ -1365,21 +1309,18 @@ test.Service/Method
     let diagnostics = json
         .get("diagnostics")
         .expect("diagnostics field must exist");
-    let has_deprecation_warning = diagnostics
+    let has_error = diagnostics
         .as_array()
         .unwrap()
         .iter()
-        .any(|d| d["message"].as_str().unwrap().contains("deprecated"));
+        .any(|d| d["severity"].as_str() == Some("Error"));
 
-    assert!(
-        has_deprecation_warning,
-        "check should warn about deprecated kebab attributes\ngot: {}",
-        serde_json::to_string_pretty(&diagnostics).unwrap()
-    );
+    assert!(!output.status.success());
+    assert!(has_error);
 }
 
 #[test]
-fn check_warns_on_deprecated_plugin_call() {
+fn check_rejects_deprecated_plugin_call() {
     let dir = tempfile::tempdir().expect("failed to create temp dir");
     let file = dir.path().join("deprecated-plugin.gctf");
     let content = r#"--- ENDPOINT ---
@@ -1403,23 +1344,43 @@ test.Service/Method
     let diagnostics = json
         .get("diagnostics")
         .expect("diagnostics field must exist");
-    let sem_d001 = diagnostics
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["code"].as_str() == Some("SEM_D001"));
+    let unknown_plugin = diagnostics.as_array().unwrap().iter().find(|d| {
+        d["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Unknown assertion plugin"))
+    });
 
     assert!(
-        sem_d001.is_some(),
-        "check should surface SEM_D001 for a deprecated @uuid() call\ngot: {}",
+        unknown_plugin.is_some(),
+        "check should reject the deprecated @uuid() alias as unknown\ngot: {}",
         serde_json::to_string_pretty(&diagnostics).unwrap()
     );
-    assert!(
-        sem_d001.unwrap()["hint"]
-            .as_str()
-            .unwrap()
-            .contains("fmt --write"),
-        "SEM_D001 hint should point at the fmt auto-fix"
+    assert!(!output.status.success());
+}
+
+#[test]
+fn fmt_rejects_deprecated_plugin_alias_without_rewriting() {
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    let file = dir.path().join("deprecated-plugin.gctf");
+    let content = r#"--- ENDPOINT ---
+test.Service/Method
+
+--- REQUEST ---
+{}
+
+--- RESPONSE ---
+{}
+
+--- ASSERTS ---
+@uuid(.id) == true
+"#;
+    std::fs::write(&file, content).expect("failed to write temp gctf file");
+
+    let output = run_cli(&["fmt", "-w", &file.to_string_lossy()]);
+    assert!(!output.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("failed to read rejected file"),
+        content
     );
 }
 

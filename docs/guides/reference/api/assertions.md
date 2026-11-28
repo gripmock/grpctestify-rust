@@ -72,9 +72,9 @@ Scope behavior:
 @is_timestamp(.created_at)
 ```
 
-The bare forms (`@uuid`, `@email`, `@url`, `@ip`, `@timestamp`, `@empty`) still
-work but are deprecated: `check` reports `SEM_D001` and `fmt --write` rewrites
-them to the `is_*` names.
+The bare aliases (`@uuid`, `@email`, `@url`, `@ip`, `@timestamp`, `@empty`) are
+rejected. Use the canonical `is_*` names shown above; `@is_empty` is the
+canonical empty-value check.
 
 ## String helpers
 

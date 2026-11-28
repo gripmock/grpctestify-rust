@@ -36,43 +36,24 @@ impl Plugin for TrailerExtractPlugin {
     }
 
     fn execute(&self, args: &[Value], context: &PluginContext) -> Result<PluginResult> {
-        if args.is_empty() {
-            return Ok(PluginResult::Assertion(AssertionResult::fail(
-                "@trailer requires 1 argument: the trailer name",
-            )));
-        }
-
-        if args.len() > 1 {
-            return Ok(PluginResult::Assertion(AssertionResult::fail(
-                "@trailer accepts only 1 argument",
-            )));
-        }
-
-        let trailer_name = match &args[0] {
-            Value::String(name) => name.to_lowercase(),
-            _ => {
-                return Ok(PluginResult::Assertion(AssertionResult::fail(
-                    "@trailer argument must be a string",
-                )));
+        let trailer_name = match crate::metadata_name_arg(
+            args,
+            "@trailer requires 1 argument: the trailer name",
+            "@trailer accepts only 1 argument",
+            "@trailer argument must be a string",
+        ) {
+            Ok(name) => name,
+            Err(message) => {
+                return Ok(PluginResult::Assertion(AssertionResult::fail(message)));
             }
         };
 
-        let trailers = match context.trailers {
-            Some(t) => t,
-            None => {
-                return Ok(PluginResult::Value(Value::Null));
-            }
-        };
-
-        let value = trailers
-            .iter()
-            .find(|(k, _)| k.to_lowercase() == trailer_name)
-            .map(|(_, v)| v.clone());
-
-        match value {
-            Some(v) => Ok(PluginResult::Value(Value::String(v))),
-            None => Ok(PluginResult::Value(Value::Null)),
-        }
+        Ok(PluginResult::Value(
+            crate::metadata_value(context.trailers, trailer_name)
+                .cloned()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        ))
     }
 }
 
@@ -106,35 +87,19 @@ impl Plugin for HasTrailerPlugin {
     }
 
     fn execute(&self, args: &[Value], context: &PluginContext) -> Result<PluginResult> {
-        if args.is_empty() {
-            return Ok(PluginResult::Assertion(AssertionResult::fail(
-                "@has_trailer requires 1 argument: the trailer name",
-            )));
-        }
-
-        if args.len() > 1 {
-            return Ok(PluginResult::Assertion(AssertionResult::fail(
-                "@has_trailer accepts only 1 argument",
-            )));
-        }
-
-        let trailer_name = match &args[0] {
-            Value::String(name) => name.to_lowercase(),
-            _ => {
-                return Ok(PluginResult::Assertion(AssertionResult::fail(
-                    "@has_trailer argument must be a string",
-                )));
+        let trailer_name = match crate::metadata_name_arg(
+            args,
+            "@has_trailer requires 1 argument: the trailer name",
+            "@has_trailer accepts only 1 argument",
+            "@has_trailer argument must be a string",
+        ) {
+            Ok(name) => name,
+            Err(message) => {
+                return Ok(PluginResult::Assertion(AssertionResult::fail(message)));
             }
         };
 
-        let trailers = match context.trailers {
-            Some(t) => t,
-            None => return Ok(PluginResult::Value(Value::Bool(false))),
-        };
-
-        let exists = trailers
-            .iter()
-            .any(|(k, _)| k.to_lowercase() == trailer_name);
+        let exists = crate::metadata_value(context.trailers, trailer_name).is_some();
 
         Ok(PluginResult::Value(Value::Bool(exists)))
     }
@@ -224,10 +189,14 @@ mod tests {
 
         let result = plugin.execute(&[], &context).unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@trailer requires 1 argument: the trailer name"
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[test]
@@ -245,10 +214,14 @@ mod tests {
             )
             .unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@trailer accepts only 1 argument"
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[test]
@@ -260,10 +233,14 @@ mod tests {
             .execute(&[Value::Number(123.into())], &context)
             .unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@trailer argument must be a string"
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[test]
@@ -359,6 +336,23 @@ mod tests {
     }
 
     #[test]
+    fn has_trailer_plugin_no_args() {
+        let plugin = HasTrailerPlugin;
+        let context = create_context_with_trailers();
+
+        let result = plugin.execute(&[], &context).unwrap();
+
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@has_trailer requires 1 argument: the trailer name"
+            ),
+            "got: {result:?}"
+        );
+    }
+
+    #[test]
     fn has_trailer_plugin_too_many_args() {
         let plugin = HasTrailerPlugin;
         let context = create_context_with_trailers();
@@ -373,10 +367,14 @@ mod tests {
             )
             .unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@has_trailer accepts only 1 argument"
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[test]
@@ -388,10 +386,14 @@ mod tests {
             .execute(&[Value::Number(123.into())], &context)
             .unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@has_trailer argument must be a string"
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[test]
@@ -404,5 +406,16 @@ mod tests {
     fn has_trailer_plugin_description() {
         let plugin = HasTrailerPlugin;
         assert!(plugin.description().contains("trailer"));
+    }
+
+    #[test]
+    fn trailer_plugin_signatures_remain_distinct() {
+        let extract = TrailerExtractPlugin.signature();
+        let presence = HasTrailerPlugin.signature();
+
+        assert_eq!(extract.return_type, TypeInfo::String);
+        assert!(!extract.safe_for_rewrite);
+        assert_eq!(presence.return_type, TypeInfo::Bool);
+        assert!(presence.safe_for_rewrite);
     }
 }

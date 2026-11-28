@@ -5,14 +5,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::engine::AssertionResult;
 use crate::registry::{AssertionTiming, PluginContext, PluginRegistry, PluginResult};
+use crate::result::AssertionResult;
 use apif_ast::assertion_ast::{AssertionExpr, BinaryOp, Expr, Literal, parse_assertion};
-fn normalize_plugin_name(name: &str) -> &str {
-    let trimmed = name.trim();
-    trimmed.strip_prefix('@').unwrap_or(trimmed)
-}
-
 type ValueResult = std::result::Result<Value, String>;
 
 pub fn regex_with_flags(pattern: &str, flags: &str) -> String {
@@ -30,6 +25,26 @@ pub fn regex_with_flags(pattern: &str, flags: &str) -> String {
 thread_local! {
     static REGEX_CACHE: RefCell<HashMap<String, std::result::Result<Rc<Regex>, String>>> =
         RefCell::new(HashMap::new());
+    static ASSERTION_AST_CACHE: RefCell<HashMap<String, Rc<AssertionExpr>>> =
+        RefCell::new(HashMap::new());
+}
+
+const ASSERTION_AST_CACHE_CAPACITY: usize = 256;
+
+fn cached_assertion_ast(assertion: &str) -> Rc<AssertionExpr> {
+    if let Some(ast) = ASSERTION_AST_CACHE.with(|cache| cache.borrow().get(assertion).cloned()) {
+        return ast;
+    }
+
+    let ast = Rc::new(parse_assertion(assertion));
+    ASSERTION_AST_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= ASSERTION_AST_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(assertion.to_string(), ast.clone());
+    });
+    ast
 }
 
 pub fn cached_regex(pattern: &str) -> std::result::Result<Rc<Regex>, String> {
@@ -98,10 +113,39 @@ pub(crate) fn evaluate_assertion(
         return Ok(None);
     }
 
-    let ast = parse_assertion(trimmed);
-    match &ast {
-        AssertionExpr::Raw(_) => Ok(None),
-        _ => evaluate_ast(registry, &ast, ctx).map(Some),
+    let ast = cached_assertion_ast(trimmed);
+    if matches!(ast.as_ref(), AssertionExpr::Raw(_)) || contains_opaque_plugin_argument(&ast) {
+        Ok(None)
+    } else {
+        evaluate_ast(registry, &ast, ctx).map(Some)
+    }
+}
+
+fn contains_opaque_plugin_argument(expr: &AssertionExpr) -> bool {
+    match expr {
+        AssertionExpr::Binary { left, right, .. }
+        | AssertionExpr::And { left, right }
+        | AssertionExpr::Or { left, right }
+        | AssertionExpr::Xor { left, right } => {
+            contains_opaque_plugin_argument(left) || contains_opaque_plugin_argument(right)
+        }
+        AssertionExpr::Not(inner) | AssertionExpr::NotNot(inner) | AssertionExpr::Paren(inner) => {
+            contains_opaque_plugin_argument(inner)
+        }
+        AssertionExpr::IfThenElse {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            contains_opaque_plugin_argument(condition)
+                || contains_opaque_plugin_argument(then_branch)
+                || contains_opaque_plugin_argument(else_branch)
+        }
+        AssertionExpr::Atom(Expr::PluginCall { args, .. }) => args.iter().any(|arg| {
+            matches!(arg, AssertionExpr::Raw(_)) || contains_opaque_plugin_argument(arg)
+        }),
+        AssertionExpr::Raw(_) => true,
+        AssertionExpr::Atom(_) => false,
     }
 }
 
@@ -162,7 +206,9 @@ fn evaluate_ast(
                 )))
             }
         }
-        AssertionExpr::Binary { op, left, right } => {
+        AssertionExpr::Binary {
+            op, left, right, ..
+        } => {
             let lhs = match eval_value(pm, left, ctx) {
                 Ok(v) => v,
                 Err(e) => return Ok(AssertionResult::Error(e)),
@@ -187,7 +233,7 @@ fn evaluate_ast(
             }
         }
         AssertionExpr::Atom(_) => {
-            if let AssertionExpr::Atom(Expr::PluginCall { name, args }) = expr {
+            if let AssertionExpr::Atom(Expr::PluginCall { name, args, .. }) = expr {
                 eval_plugin_as_assertion(pm, name, args, ctx)
             } else {
                 let val = match eval_value(pm, expr, ctx) {
@@ -287,9 +333,7 @@ fn eval_plugin_as_assertion(
     args: &[AssertionExpr],
     ctx: &EvalCtx,
 ) -> Result<AssertionResult> {
-    let func_name = format!("@{}", name);
-    let resolved_name = normalize_plugin_name(&func_name);
-    if let Some(plugin) = pm.get_plugin(resolved_name) {
+    if let Some(plugin) = pm.get_plugin(name) {
         let plugin_ctx = PluginContext::new(ctx.response)
             .with_headers(ctx.headers)
             .with_trailers(ctx.trailers)
@@ -311,7 +355,7 @@ fn eval_plugin_as_assertion(
                 } else {
                     Ok(AssertionResult::fail(format!(
                         "Plugin {} returned falsy value: {}",
-                        resolved_name, val
+                        name, val
                     )))
                 }
             }
@@ -352,7 +396,9 @@ fn eval_value(pm: &dyn PluginRegistry, expr: &AssertionExpr, ctx: &EvalCtx) -> V
             let rv = eval_value(pm, right, ctx)?;
             Ok(Value::Bool(is_truthy(&lv) != is_truthy(&rv)))
         }
-        AssertionExpr::Binary { op, left, right } => {
+        AssertionExpr::Binary {
+            op, left, right, ..
+        } => {
             let lhs = eval_value(pm, left, ctx)?;
             let rhs = eval_value(pm, right, ctx)?;
             Ok(eval_binary_value(lhs, op, rhs))
@@ -376,10 +422,8 @@ fn eval_value(pm: &dyn PluginRegistry, expr: &AssertionExpr, ctx: &EvalCtx) -> V
 fn eval_atom(pm: &dyn PluginRegistry, atom: &Expr, ctx: &EvalCtx) -> ValueResult {
     match atom {
         Expr::JqPath(p) => Ok(resolve_path(p, ctx.response)),
-        Expr::PluginCall { name, args } => {
-            let func_name = format!("@{}", name);
-            let resolved_name = normalize_plugin_name(&func_name);
-            if let Some(plugin) = pm.get_plugin(resolved_name) {
+        Expr::PluginCall { name, args, .. } => {
+            if let Some(plugin) = pm.get_plugin(name) {
                 let plugin_ctx = PluginContext::new(ctx.response)
                     .with_headers(ctx.headers)
                     .with_trailers(ctx.trailers)
@@ -396,9 +440,9 @@ fn eval_atom(pm: &dyn PluginRegistry, atom: &Expr, ctx: &EvalCtx) -> ValueResult
                         Ok(Value::Bool(false))
                     }
                     Ok(PluginResult::Assertion(AssertionResult::Error(e))) => {
-                        Err(format!("Plugin {} error: {}", resolved_name, e))
+                        Err(format!("Plugin {} error: {}", name, e))
                     }
-                    Err(e) => Err(format!("Plugin {} error: {}", resolved_name, e)),
+                    Err(e) => Err(format!("Plugin {} error: {}", name, e)),
                 }
             } else {
                 Ok(Value::Null)
@@ -422,6 +466,10 @@ fn eval_atom(pm: &dyn PluginRegistry, atom: &Expr, ctx: &EvalCtx) -> ValueResult
         Expr::Variable(name) => match ctx.variables.get(name.as_str()) {
             Some(v) => Ok(v.clone()),
             None => Err(format!("Undefined variable: ${}", name)),
+        },
+        Expr::TemplateVar(name) => match ctx.variables.get(name.as_str()) {
+            Some(v) => Ok(v.clone()),
+            None => Err(format!("Undefined template variable: {}", name)),
         },
         Expr::RegExp { pattern, flags } => Ok(Value::String(regex_with_flags(pattern, flags))),
         Expr::Json(s) | Expr::Yaml(s) => Ok(serde_json::from_str(s).unwrap_or(Value::Null)),
@@ -656,6 +704,14 @@ mod tests {
     }
 
     #[test]
+    fn template_variable_resolves_from_assertion_variables() {
+        let variables = HashMap::from([("user_id".to_string(), json!(42))]);
+        let result = eval_with_vars(&pm(), "{{ user_id }} == 42", &json!({}), &variables);
+
+        assert!(matches!(result, AssertionResult::Pass));
+    }
+
+    #[test]
     fn number_type_annotation_coerces_int64_string_field() {
         let r = eval(
             &pm(),
@@ -847,13 +903,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_plugin_name_assert() {
-        assert_eq!(normalize_plugin_name("@uuid"), "uuid");
-        assert_eq!(normalize_plugin_name("uuid"), "uuid");
-        assert_eq!(normalize_plugin_name(" @uuid "), "uuid");
-    }
-
-    #[test]
     fn test_is_truthy() {
         assert!(!is_truthy(&Value::Null));
         assert!(!is_truthy(&Value::Bool(false)));
@@ -913,6 +962,7 @@ mod tests {
         use apif_ast::assertion_ast::{BinaryOp, Expr};
         let expr = AssertionExpr::Binary {
             op: BinaryOp::Matches,
+            operator_byte_range: None,
             left: Box::new(AssertionExpr::Atom(Expr::JqPath(".name".into()))),
             right: Box::new(AssertionExpr::Atom(Expr::RegExp {
                 pattern: "^TE.*T$".into(),
@@ -926,6 +976,7 @@ mod tests {
 
         let expr = AssertionExpr::Binary {
             op: BinaryOp::Matches,
+            operator_byte_range: None,
             left: Box::new(AssertionExpr::Atom(Expr::JqPath(".name".into()))),
             right: Box::new(AssertionExpr::Atom(Expr::RegExp {
                 pattern: "^TE.*T$".into(),

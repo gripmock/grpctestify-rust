@@ -1,0 +1,20 @@
+--- ADDRESS ---
+https://api.example.test
+
+--- ENDPOINT ---
+POST /users
+
+--- REQUEST ---
+{"name":"Ada"}
+
+--- RESPONSE ---
+{"id":"u-1"}
+
+--- EXTRACT ---
+user = .id
+
+--- ENDPOINT ---
+GET /users/{{user}}
+
+--- ASSERTS ---
+@status() == 200

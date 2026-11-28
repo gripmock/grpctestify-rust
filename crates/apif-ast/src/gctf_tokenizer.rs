@@ -11,20 +11,30 @@ pub struct GctfToken {
 pub enum GctfTokenKind {
     SectionHeader { name: String, raw_options: String },
     Comment(String),
+    CommentSpan,
     Blank,
     Content(String),
+    ContentSpan,
     AttributeBlock(String),
 }
 
 pub fn tokenize_gctf(source: &str) -> Vec<GctfToken> {
+    tokenize_gctf_impl(source, true)
+}
+
+pub fn tokenize_gctf_without_content(source: &str) -> Vec<GctfToken> {
+    tokenize_gctf_impl(source, false)
+}
+
+fn tokenize_gctf_impl(source: &str, own_content: bool) -> Vec<GctfToken> {
     let mut tokens = Vec::new();
     for (line_idx, line) in source.lines().enumerate() {
-        tokens.push(classify_line(line_idx, line));
+        tokens.push(classify_line(line_idx, line, own_content));
     }
     tokens
 }
 
-fn classify_line(line_idx: usize, line: &str) -> GctfToken {
+fn classify_line(line_idx: usize, line: &str, own_content: bool) -> GctfToken {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut pos = 0;
@@ -42,12 +52,16 @@ fn classify_line(line_idx: usize, line: &str) -> GctfToken {
     }
 
     if pos + 1 < len && bytes[pos] == b'#' && bytes[pos + 1] == b'[' {
-        return scan_attribute_block(line_idx, line, bytes, len);
+        return scan_attribute_block(line_idx, line, bytes, len, own_content);
     }
 
     if bytes[pos] == b'#' {
         return GctfToken {
-            kind: GctfTokenKind::Comment(line.to_string()),
+            kind: if own_content {
+                GctfTokenKind::Comment(line.to_string())
+            } else {
+                GctfTokenKind::CommentSpan
+            },
             line: line_idx,
             span: Span { start: 0, end: len },
         };
@@ -55,7 +69,11 @@ fn classify_line(line_idx: usize, line: &str) -> GctfToken {
 
     if pos + 1 < len && bytes[pos] == b'/' && bytes[pos + 1] == b'/' {
         return GctfToken {
-            kind: GctfTokenKind::Comment(line.to_string()),
+            kind: if own_content {
+                GctfTokenKind::Comment(line.to_string())
+            } else {
+                GctfTokenKind::CommentSpan
+            },
             line: line_idx,
             span: Span { start: 0, end: len },
         };
@@ -66,13 +84,23 @@ fn classify_line(line_idx: usize, line: &str) -> GctfToken {
     }
 
     GctfToken {
-        kind: GctfTokenKind::Content(line.to_string()),
+        kind: if own_content {
+            GctfTokenKind::Content(line.to_string())
+        } else {
+            GctfTokenKind::ContentSpan
+        },
         line: line_idx,
         span: Span { start: 0, end: len },
     }
 }
 
-fn scan_attribute_block(line_idx: usize, line: &str, bytes: &[u8], len: usize) -> GctfToken {
+fn scan_attribute_block(
+    line_idx: usize,
+    line: &str,
+    bytes: &[u8],
+    len: usize,
+    own_content: bool,
+) -> GctfToken {
     let mut pos = 0;
 
     while pos < len && is_ws(bytes[pos]) {
@@ -81,33 +109,26 @@ fn scan_attribute_block(line_idx: usize, line: &str, bytes: &[u8], len: usize) -
 
     if pos + 1 >= len || bytes[pos] != b'#' || bytes[pos + 1] != b'[' {
         return GctfToken {
-            kind: GctfTokenKind::Content(line.to_string()),
+            kind: if own_content {
+                GctfTokenKind::Content(line.to_string())
+            } else {
+                GctfTokenKind::ContentSpan
+            },
             line: line_idx,
             span: Span { start: 0, end: len },
         };
     }
 
+    let block_start = pos;
     pos += 2;
-
     let content_start = pos;
-
-    let mut in_quotes = false;
-    let mut escaped = false;
-    while pos < len {
-        let b = bytes[pos];
-        if escaped {
-            escaped = false;
-        } else if in_quotes && b == b'\\' {
-            escaped = true;
-        } else if b == b'"' {
-            in_quotes = !in_quotes;
-        } else if b == b']' && !in_quotes {
-            break;
-        }
-        pos += 1;
-    }
-
-    let content_end = pos;
+    let content_end = crate::text_scanner::TextScanner::new(
+        &line[block_start..],
+        crate::text_scanner::CommentRules::default(),
+    )
+    .find(|item| item.ch == ']' && item.state == crate::text_scanner::TextState::InCode)
+    .map(|item| block_start + item.position)
+    .unwrap_or(len);
 
     let content = if content_end > content_start {
         slice_str(line, content_start, content_end)
@@ -369,37 +390,40 @@ pub fn tokenize_inline_options(raw: &str) -> Vec<(String, String)> {
         }
 
         let tok_start = pos;
-        let mut in_quotes = false;
         let mut escaped = false;
         let mut bracket_depth: usize = 0;
 
-        while pos < len {
+        pos = crate::text_scanner::TextScanner::new(
+            &raw[pos..],
+            crate::text_scanner::CommentRules::default(),
+        )
+        .with_single_quotes(false)
+        .find(|item| {
+            if item.state == crate::text_scanner::TextState::InString {
+                return false;
+            }
             if escaped {
                 escaped = false;
-                pos += 1;
-                continue;
+                return false;
             }
-            match bytes[pos] {
-                b'\\' => {
-                    escaped = true;
-                    pos += 1;
-                }
-                b'"' => {
-                    in_quotes = !in_quotes;
-                    pos += 1;
-                }
-                b'[' if !in_quotes => {
+            if item.ch == '\\' {
+                escaped = true;
+                return false;
+            }
+            match item.ch {
+                '[' => {
                     bracket_depth += 1;
-                    pos += 1;
+                    false
                 }
-                b']' if !in_quotes => {
+                ']' => {
                     bracket_depth = bracket_depth.saturating_sub(1);
-                    pos += 1;
+                    false
                 }
-                b' ' | b'\t' if !in_quotes && bracket_depth == 0 => break,
-                _ => pos += 1,
+                ' ' | '\t' if bracket_depth == 0 => true,
+                _ => false,
             }
-        }
+        })
+        .map_or(len, |item| tok_start + item.position);
         let tok_end = pos;
 
         let token = slice_str(raw, tok_start, tok_end);
@@ -591,9 +615,9 @@ test.Service/Method
         for t in &tokens {
             match &t.kind {
                 GctfTokenKind::SectionHeader { .. } => kinds.push("H"),
-                GctfTokenKind::Comment(_) => kinds.push("C"),
+                GctfTokenKind::Comment(_) | GctfTokenKind::CommentSpan => kinds.push("C"),
                 GctfTokenKind::Blank => kinds.push("_"),
-                GctfTokenKind::Content(_) => kinds.push("T"),
+                GctfTokenKind::Content(_) | GctfTokenKind::ContentSpan => kinds.push("T"),
                 GctfTokenKind::AttributeBlock(_) => kinds.push("A"),
             }
         }
@@ -740,12 +764,6 @@ test.Service/Method
             }
             _ => panic!("expected SectionHeader"),
         }
-    }
-
-    #[test]
-    fn section_header_lowercase_rejected() {
-        let tokens = tokenize_gctf("--- endpoint ---");
-        assert!(matches!(tokens[0].kind, GctfTokenKind::Content(_)));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "apif-http-transport"
-version = "0.2.3"
+version = "0.2.4"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -12,6 +12,14 @@ description = "HTTP transport for .httf test files"
 [dependencies]
 reqwest = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true }
+encoding_rs = "0.8.44"
 
 [dev-dependencies]
+h2 = "0.4"
+http = "1"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-rustls = "0.26"
+
+[lints]
+workspace = true

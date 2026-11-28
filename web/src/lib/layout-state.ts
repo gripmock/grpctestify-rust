@@ -19,7 +19,3 @@ export function workspaceClass(
 }
 
 export const COLUMNS_FIT = '(min-width: 64rem)';
-
-export function columnsFit(width: number, rootPx = 16): boolean {
-  return width >= 64 * rootPx;
-}

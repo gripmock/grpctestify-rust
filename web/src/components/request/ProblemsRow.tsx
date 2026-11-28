@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { addressSourceOf, callAddress, rawIsAuthoritative, structuredSave, useStore, workspaceDirty, type SavePayloadSource } from '../../lib/store';
+import { addressSourceOf, callAddress, rawIsAuthoritative, savePayloadSource, structuredSave, useStore, workspaceDirty } from '../../lib/store';
 import { useShallow } from 'zustand/react/shallow';
 import { useDebouncedPost } from 'luvo/data/useDebouncedPost';
 import { aboutWholeFile, countBySeverity, diagnosticsVoice, matchLineExact, sortProblems, severityLabel } from '../../lib/problems';
@@ -35,14 +35,7 @@ export function ProblemsRow() {
     addressFromHeader: addressSourceOf(s) === 'typed' ? callAddress(s) : null,
   })));
 
-  const saveFrom = useStore(useShallow((s): SavePayloadSource => ({
-    collectionParsed: s.collectionParsed,
-    protocol: s.protocol,
-    request: s.request,
-    address: s.address,
-    addressTouched: s.addressTouched,
-    protocolTouched: s.protocolTouched,
-  })));
+  const saveFrom = useStore(useShallow(savePayloadSource));
   const payloadJson = useMemo(() => JSON.stringify(structuredSave(saveFrom)), [saveFrom]);
   const payload = useMemo(() => JSON.parse(payloadJson), [payloadJson]);
 

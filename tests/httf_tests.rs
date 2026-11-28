@@ -215,27 +215,11 @@ async fn a_body_that_is_not_json_arrives_as_a_string() {
     );
 }
 
-#[tokio::test]
-async fn a_chain_carries_what_it_extracted_into_the_next_step() {
-    let (address, seen) = serve().await;
-    let result = run(&format!(
-        "--- ADDRESS ---\n{address}\n\n--- ENDPOINT ---\nPOST /v1/users\n\n--- REQUEST ---\n{{\"name\": \"Ada\"}}\n\n--- EXTRACT ---\nuser = .id\n\n--- ENDPOINT ---\nGET /v1/users/{{{{user}}}}\n\n--- ASSERTS ---\n.id == \"u-1\"\n"
-    ))
-    .await;
-    assert!(
-        matches!(result.status, TestExecutionStatus::Pass),
-        "{}",
-        reason(&result)
-    );
-    let seen = seen.lock().unwrap_or_else(|e| e.into_inner());
-    assert_eq!(seen.path, "/v1/users/u-1");
-}
-
 /// A later step keeps the address the chain started with — reading the
 /// environment first sent every step after the first to the environment's
 /// address, and only in a project that had one.
 #[tokio::test]
-async fn a_chain_step_keeps_the_address_over_the_environment() {
+async fn a_chain_carries_extracted_values_and_keeps_its_address_over_the_environment() {
     let (address, seen) = serve().await;
     let document = grpctestify::parser::parse_gctf_from_str(
         &format!(

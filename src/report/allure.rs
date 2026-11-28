@@ -84,15 +84,6 @@ impl AllureReporter {
     }
 }
 
-const CATEGORIES_JSON: &str = r#"[
-  {"name": "Assertion mismatch", "matchedStatuses": ["failed"], "messageRegex": "(?s).*(ssertion|xpected|xpect).*"},
-  {"name": "gRPC status error", "matchedStatuses": ["failed"], "messageRegex": "(?s).*gRPC code.*"},
-  {"name": "Connection error", "matchedStatuses": ["failed"], "messageRegex": "(?s).*(onnect|navailable|ransport|refused).*"},
-  {"name": "Timeout", "matchedStatuses": ["failed"], "messageRegex": "(?s).*(imeout|eadline).*"},
-  {"name": "Parse error", "matchedStatuses": ["failed"], "messageRegex": "(?s).*(arse|nvalid|yntax).*"},
-  {"name": "Validation error", "matchedStatuses": ["failed"], "messageRegex": "(?s).*alidation.*"}
-]"#;
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AllureResult {
@@ -217,7 +208,10 @@ fn build_grpc_steps(
     let mut cursor = start;
 
     for (idx, call) in calls.iter().enumerate() {
-        let status = call.status.as_str();
+        let execution = result.steps.get(idx);
+        let status = execution
+            .map(|step| if step.passed { "passed" } else { "failed" })
+            .unwrap_or(call.status.as_str());
 
         let is_last = idx + 1 == total_docs;
         let (step_start, step_stop) = if has_real_durations {
@@ -240,10 +234,12 @@ fn build_grpc_steps(
             (step_start, step_stop)
         };
 
+        let address = execution.and_then(|step| step.address.as_deref());
         let name = format!(
             "{} [{}] (requests: {}, expect: {})",
             call.display_name, call.rpc_mode, call.request_count, call.expectation_kind
         );
+        let name = address.map_or(name.clone(), |address| format!("{name} — {address}"));
 
         let child_steps: Vec<Step> = call
             .phases
@@ -406,6 +402,101 @@ fn write_result_atomically(
     Ok(())
 }
 
+fn write_allure_v3_config(
+    output_dir: &Path,
+    address: Option<&str>,
+    results: &crate::state::TestResults,
+) -> Result<()> {
+    let metrics = &results.metrics;
+    let mut variables = serde_json::Map::from_iter([
+        (
+            "grpctestify.version".to_string(),
+            serde_json::Value::String(env!("CARGO_PKG_VERSION").to_string()),
+        ),
+        (
+            "grpctestify.parallel_jobs".to_string(),
+            serde_json::Value::String(metrics.parallel_jobs.to_string()),
+        ),
+        (
+            "tests.total".to_string(),
+            serde_json::Value::String(results.total().to_string()),
+        ),
+        (
+            "tests.rpc_calls".to_string(),
+            serde_json::Value::String(metrics.rpc_calls.to_string()),
+        ),
+    ]);
+    if let Some(address) = address {
+        variables.insert(
+            "grpctestify.address".to_string(),
+            serde_json::Value::String(address.to_string()),
+        );
+    }
+
+    let statuses = ["failed", "broken"];
+    let config = serde_json::json!({
+        "name": "grpctestify",
+        "environment": "grpctestify",
+        "environments": {
+            "grpctestify": {
+                "name": "grpctestify",
+                "variables": variables,
+                "matcher": "${{ true }}",
+            }
+        },
+        "categories": [
+            {
+                "name": "Assertion mismatch",
+                "matchers": {
+                    "statuses": statuses,
+                    "labels": {"failure_kind": "assertion_failure"},
+                },
+            },
+            {
+                "name": "gRPC status error",
+                "matchers": {
+                    "statuses": statuses,
+                    "message": "[gG][rR][pP][cC] code",
+                },
+            },
+            {
+                "name": "Connection error",
+                "matchers": {
+                    "statuses": statuses,
+                    "message": "[cC]onnect|[uU]navailable|[tT]ransport|[rR]efused",
+                },
+            },
+            {
+                "name": "Timeout",
+                "matchers": {
+                    "statuses": statuses,
+                    "message": "[tT]imeout|[dD]eadline",
+                },
+            },
+            {
+                "name": "Parse error",
+                "matchers": {
+                    "statuses": statuses,
+                    "message": "[pP]arse|[iI]nvalid|[sS]yntax",
+                },
+            },
+            {
+                "name": "Validation error",
+                "matchers": {
+                    "statuses": statuses,
+                    "message": "[vV]alidation",
+                },
+            },
+        ],
+    });
+    let config = format!(
+        "export default {};\n",
+        serde_json::to_string_pretty(&config)?
+    );
+    fs::write(output_dir.join("allurerc.mjs"), config)?;
+    Ok(())
+}
+
 fn build_executor_json() -> Option<String> {
     build_executor_json_from(|k| std::env::var(k).ok())
 }
@@ -444,11 +535,8 @@ impl Reporter for AllureReporter {
     fn on_test_start(&self, _test_name: &str) {}
 
     fn on_test_end(&self, test_name: &str, result: &TestResult) {
-        let status = match result.status {
-            crate::state::TestStatus::Pass => "passed",
-            crate::state::TestStatus::Fail => "failed",
-            crate::state::TestStatus::Skip => "skipped",
-        };
+        let report_test = apif_report::ReportTest::from_result(result, test_name);
+        let status = report_test.outcome;
 
         if let Some(kind) = fixture_kind(test_name) {
             let now = crate::polyfill::runtime::now_unix_millis();
@@ -569,6 +657,13 @@ impl Reporter for AllureReporter {
             },
         ];
 
+        if let Some(failure_kind) = report_test.failure_kind {
+            labels.push(Label {
+                name: "failure_kind".to_string(),
+                value: failure_kind.to_string(),
+            });
+        }
+
         if let Some(package) = first_package.clone() {
             labels.push(Label {
                 name: "parentSuite".to_string(),
@@ -683,25 +778,8 @@ impl Reporter for AllureReporter {
     }
 
     fn on_suite_end(&self, results: &crate::state::TestResults) -> Result<()> {
-        let categories_path = self.output_dir.join("categories.json");
-        if let Err(e) = fs::write(&categories_path, CATEGORIES_JSON) {
-            tracing::warn!("Failed to write Allure categories.json: {e}");
-        }
-
-        let m = &results.metrics;
-        let mut env = format!(
-            "grpctestify.version={}\ngrpctestify.parallel_jobs={}\ntests.total={}\ntests.rpc_calls={}\n",
-            env!("CARGO_PKG_VERSION"),
-            m.parallel_jobs,
-            results.total(),
-            m.rpc_calls,
-        );
-        if let Some(address) = &self.address {
-            env.push_str(&format!("grpctestify.address={address}\n"));
-        }
-        let env_path = self.output_dir.join("environment.properties");
-        if let Err(e) = fs::write(&env_path, env) {
-            tracing::warn!("Failed to write Allure environment.properties: {e}");
+        if let Err(e) = write_allure_v3_config(&self.output_dir, self.address.as_deref(), results) {
+            tracing::warn!("Failed to write Allure configuration: {e}");
         }
 
         if let Some(executor) = build_executor_json()
@@ -965,6 +1043,46 @@ pkg.Service/M
             top_trace.contains("\"pending\""),
             "top trace has actual: {top_trace}"
         );
+        let labels = json["labels"].as_array().expect("labels array");
+        assert!(
+            labels
+                .iter()
+                .any(|label| label["name"] == "failure_kind"
+                    && label["value"] == "assertion_failure"),
+            "assertion failure classification: {labels:?}"
+        );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn allure_classifies_failures_without_assertions_as_execution_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let gctf = dir.path().join("t.gctf");
+        std::fs::write(&gctf, SINGLE_FIXTURE).unwrap();
+        let test_name = gctf.to_string_lossy().into_owned();
+        let out_dir = dir.path().join("allure-results");
+        let reporter = AllureReporter::new(out_dir.clone());
+
+        reporter.on_test_end(
+            &test_name,
+            &TestResult::fail(test_name.clone(), "connection refused".into(), 5, None),
+        );
+
+        let result_file = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().ends_with("-result.json"))
+            .expect("result file");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(result_file).unwrap()).unwrap();
+        let labels = json["labels"].as_array().expect("labels array");
+        assert!(
+            labels
+                .iter()
+                .any(|label| label["name"] == "failure_kind"
+                    && label["value"] == "execution_error"),
+            "execution error classification: {labels:?}"
+        );
     }
 
     #[cfg_attr(miri, ignore)]
@@ -1180,7 +1298,7 @@ pkg.Service/M
 
     #[cfg_attr(miri, ignore)]
     #[test]
-    fn allure_writes_categories_and_environment_sidecars() {
+    fn allure_writes_config_with_categories_and_environment() {
         let dir = tempfile::tempdir().unwrap();
         let out_dir = dir.path().join("allure-results");
         let reporter =
@@ -1191,24 +1309,45 @@ pkg.Service/M
         results.metrics.rpc_calls = 9;
         reporter.on_suite_end(&results).unwrap();
 
-        let categories = std::fs::read_to_string(out_dir.join("categories.json")).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&categories).unwrap();
+        let config = std::fs::read_to_string(out_dir.join("allurerc.mjs")).unwrap();
+        let config = config.strip_prefix("export default ").unwrap();
+        let config = config.strip_suffix(";\n").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(config).unwrap();
+
+        assert_eq!(parsed["environment"], "grpctestify");
+        assert_eq!(
+            parsed["environments"]["grpctestify"]["matcher"],
+            "${{ true }}"
+        );
+        assert_eq!(
+            parsed["environments"]["grpctestify"]["variables"]["grpctestify.address"],
+            "localhost:4770"
+        );
+        assert_eq!(
+            parsed["environments"]["grpctestify"]["variables"]["grpctestify.parallel_jobs"],
+            "4"
+        );
+        assert_eq!(
+            parsed["environments"]["grpctestify"]["variables"]["grpctestify.version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(
+            parsed["environments"]["grpctestify"]["variables"]["tests.total"],
+            "0"
+        );
+        assert_eq!(
+            parsed["environments"]["grpctestify"]["variables"]["tests.rpc_calls"],
+            "9"
+        );
         assert!(
-            parsed
+            parsed["categories"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|c| c["name"] == "Assertion mismatch"),
-            "categories.json must define the Assertion mismatch bucket"
+                .any(|category| category["name"] == "Assertion mismatch")
         );
-
-        let env = std::fs::read_to_string(out_dir.join("environment.properties")).unwrap();
-        assert!(
-            env.contains("grpctestify.address=localhost:4770"),
-            "env: {env}"
-        );
-        assert!(env.contains("grpctestify.parallel_jobs=4"), "env: {env}");
-        assert!(env.contains(env!("CARGO_PKG_VERSION")), "env: {env}");
+        assert!(!out_dir.join("categories.json").exists());
+        assert!(!out_dir.join("environment.properties").exists());
     }
 
     #[cfg_attr(miri, ignore)]

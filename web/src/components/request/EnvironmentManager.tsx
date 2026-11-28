@@ -148,7 +148,7 @@ export function EnvironmentManager({ onClose, defineVar, defineValue }: Props) {
     if (prefilled.current || !defineVar) return;
     prefilled.current = true;
     const active = all.find(e => e.name === activeEnvironment);
-    if (active?.source === 'project') void loadProject(active.name, defineVar, defineValue);
+    if (active?.source === 'project') void loadProject(active.name, defineVar, defineValue); // oxlint-disable-line react/set-state-in-effect -- loadProject updates state after async fetches
   }, [defineVar, defineValue, all, activeEnvironment, loadProject]);
 
   const setRow = (i: number, patch: Partial<Row>) => {

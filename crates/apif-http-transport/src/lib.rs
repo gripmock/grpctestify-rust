@@ -1,27 +1,53 @@
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+pub use reqwest::cookie::Jar as CookieJar;
+pub mod stream;
+
+#[cfg(test)]
+mod stream_tests;
 
 pub const STATUS_HEADER: &str = ":status";
 pub const URL_HEADER: &str = ":url";
 pub const FOLLOW_REDIRECTS_OPTION: &str = "follow_redirects";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpVersion {
+    Http11,
+    Http2,
+    Http2PriorKnowledge,
+}
+
+#[derive(Clone, Default)]
+pub struct HttpRequestOptions {
+    pub connect_timeout: Option<Duration>,
+    pub version: Option<HttpVersion>,
+    pub cookie_jar: Option<Arc<CookieJar>>,
+    pub stream: Option<stream::HttpStreamOptions>,
+}
+
 pub struct HttpCall {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
+    pub body: Option<Vec<u8>>,
     pub timeout: Duration,
     pub follow_redirects: bool,
+    pub options: HttpRequestOptions,
 }
 
 pub struct HttpAnswer {
     pub status: u16,
     pub headers: HashMap<String, String>,
+    pub raw_headers: Vec<(String, String)>,
+    pub request_body_bytes: u64,
     pub body: Value,
     pub raw_body: String,
+    pub raw_body_bytes: Vec<u8>,
     pub duration_ms: u64,
+    pub stream_stop: Option<stream::StreamStop>,
 }
 
 static STAYING_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
@@ -122,6 +148,20 @@ pub fn content_type_of(body: &str) -> &'static str {
 }
 
 pub async fn send(call: HttpCall) -> Result<HttpAnswer, String> {
+    send_inner(call, None).await
+}
+
+pub async fn send_resolved(
+    call: HttpCall,
+    addresses: Vec<std::net::SocketAddr>,
+) -> Result<HttpAnswer, String> {
+    send_inner(call, Some(addresses)).await
+}
+
+async fn send_inner(
+    call: HttpCall,
+    resolved_addresses: Option<Vec<std::net::SocketAddr>>,
+) -> Result<HttpAnswer, String> {
     let method = reqwest::Method::from_bytes(call.method.as_bytes())
         .map_err(|_| format!("{} is not a usable HTTP method", call.method))?;
 
@@ -142,9 +182,59 @@ pub async fn send(call: HttpCall) -> Result<HttpAnswer, String> {
         ));
     }
 
-    let client = client_for(call.follow_redirects)?;
+    let client = if resolved_addresses.is_some()
+        || call.options.connect_timeout.is_some()
+        || call.options.version.is_some()
+        || call.options.cookie_jar.is_some()
+    {
+        let mut builder = reqwest::Client::builder().redirect(if call.follow_redirects {
+            reqwest::redirect::Policy::limited(10)
+        } else {
+            reqwest::redirect::Policy::none()
+        });
+        if let Some(timeout) = call.options.connect_timeout {
+            builder = builder.connect_timeout(timeout);
+        }
+        match call.options.version {
+            Some(HttpVersion::Http11) => builder = builder.http1_only(),
+            Some(HttpVersion::Http2PriorKnowledge) => builder = builder.http2_prior_knowledge(),
+            Some(HttpVersion::Http2) | None => {}
+        }
+        if let Some(cookie_jar) = &call.options.cookie_jar {
+            builder = builder.cookie_provider(cookie_jar.clone());
+        }
+        if let Some(addresses) = resolved_addresses {
+            let host = reqwest::Url::parse(&call.url)
+                .map_err(|_| "invalid HTTP URL".to_string())?
+                .host_str()
+                .ok_or_else(|| "HTTP URL has no host".to_string())?
+                .to_string();
+            builder = builder
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(&host, &addresses);
+        }
+        builder.build().map_err(|error| error.to_string())?
+    } else {
+        client_for(call.follow_redirects)?.clone()
+    };
 
+    send_with_client(call, method, client).await
+}
+
+async fn send_with_client(
+    call: HttpCall,
+    method: reqwest::Method,
+    client: reqwest::Client,
+) -> Result<HttpAnswer, String> {
+    let request_body_bytes = call.body.as_ref().map_or(0, |body| body.len() as u64);
     let mut request = client.request(method, &call.url).timeout(call.timeout);
+    if let Some(version) = call.options.version {
+        request = request.version(match version {
+            HttpVersion::Http11 => reqwest::Version::HTTP_11,
+            HttpVersion::Http2 | HttpVersion::Http2PriorKnowledge => reqwest::Version::HTTP_2,
+        });
+    }
     for (name, value) in &call.headers {
         if name.trim().eq_ignore_ascii_case("content-length") {
             continue;
@@ -157,7 +247,10 @@ pub async fn send(call: HttpCall) -> Result<HttpAnswer, String> {
     }
     if let Some(body) = call.body {
         if !has_header(&call.headers, "content-type") {
-            request = request.header("content-type", content_type_of(&body));
+            let content_type = std::str::from_utf8(&body)
+                .map(content_type_of)
+                .unwrap_or("application/octet-stream");
+            request = request.header("content-type", content_type);
         }
         request = request.body(body);
     }
@@ -166,28 +259,100 @@ pub async fn send(call: HttpCall) -> Result<HttpAnswer, String> {
     let response = request.send().await.map_err(|e| describe(&call.url, e))?;
     let status = response.status().as_u16();
 
-    let mut headers: HashMap<String, String> = response
+    let raw_headers = response
         .headers()
-        .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string())))
-        .collect();
+        .keys()
+        .flat_map(|name| {
+            response
+                .headers()
+                .get_all(name)
+                .iter()
+                .filter_map(move |value| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.to_string(), value.to_string()))
+                })
+        })
+        .collect::<Vec<_>>();
+    let mut headers: HashMap<String, String> = raw_headers.iter().cloned().collect();
     headers.insert(STATUS_HEADER.to_string(), status.to_string());
     let landed = response.url().as_str().to_string();
     if landed != call.url {
         headers.insert(URL_HEADER.to_string(), landed);
     }
 
-    let text = response.text().await.map_err(|e| e.to_string())?;
+    if let Some(options) = call.options.stream {
+        let streamed = stream::consume_response(
+            response,
+            options.format,
+            options.deadline,
+            options.retention_limit_bytes,
+        )
+        .await?;
+        let body = Value::Array(
+            streamed
+                .items
+                .into_iter()
+                .map(stream::StreamItem::into_value)
+                .collect(),
+        );
+        let raw_body = body.to_string();
+        return Ok(HttpAnswer {
+            status,
+            headers,
+            raw_headers,
+            request_body_bytes,
+            raw_body_bytes: raw_body.as_bytes().to_vec(),
+            raw_body,
+            body,
+            duration_ms: started.elapsed().as_millis() as u64,
+            stream_stop: Some(streamed.stop),
+        });
+    }
+
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let raw_body_bytes = response.bytes().await.map_err(|e| e.to_string())?.to_vec();
+    let text = response_text(&raw_body_bytes, content_type.as_deref());
     Ok(HttpAnswer {
         status,
         headers,
+        raw_headers,
+        request_body_bytes,
         body: body_of(&text),
         raw_body: text,
+        raw_body_bytes,
         duration_ms: started.elapsed().as_millis() as u64,
+        stream_stop: None,
     })
 }
 
+fn response_text(bytes: &[u8], content_type: Option<&str>) -> String {
+    if let Some((encoding, bom_length)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding.decode(&bytes[bom_length..]).0.into_owned();
+    }
+    let charset = content_type.and_then(|value| {
+        value.split(';').skip(1).find_map(|parameter| {
+            let (name, value) = parameter.trim().split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| value.trim().trim_matches('"'))
+        })
+    });
+    charset
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8)
+        .decode(bytes)
+        .0
+        .into_owned()
+}
+
 fn describe(url: &str, error: reqwest::Error) -> String {
+    let url = safe_url(url);
     if error.is_timeout() {
         return format!("{url} did not answer in time");
     }
@@ -198,6 +363,17 @@ fn describe(url: &str, error: reqwest::Error) -> String {
         (false, Some(cause)) => format!("{url} did not answer: {cause}"),
         (false, None) => error.to_string(),
     }
+}
+
+fn safe_url(url: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(url) else {
+        return "<invalid URL>".to_string();
+    };
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
 }
 
 fn deepest_cause(error: &dyn std::error::Error) -> Option<String> {
@@ -220,6 +396,7 @@ mod tests {
             body: None,
             timeout: std::time::Duration::from_secs(5),
             follow_redirects: false,
+            options: HttpRequestOptions::default(),
         }
     }
 
@@ -283,6 +460,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_binary_request_body_reaches_the_server_byte_for_byte() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let expected = vec![0x00, 0x80, 0xff, 0x41];
+        let expected_for_server = expected.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            loop {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await.unwrap();
+                headers.push(byte[0]);
+                if headers.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let mut body = vec![0; content_length];
+            socket.read_exact(&mut body).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            body
+        });
+
+        let mut request = call(format!("http://{address}/binary"));
+        request.method = "POST".to_string();
+        request.headers.push((
+            "content-type".to_string(),
+            "application/octet-stream".to_string(),
+        ));
+        request.body = Some(expected.clone());
+        let answer = send(request).await.unwrap();
+
+        assert_eq!(server.await.unwrap(), expected_for_server);
+        assert_eq!(answer.request_body_bytes, expected.len() as u64);
+        assert_eq!(answer.raw_body_bytes.len(), 0);
+    }
+
+    #[tokio::test]
     async fn headers_travel_in_the_order_the_file_wrote_them() {
         let (origin, seen) = serve_once(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
         let mut request = call(format!("{origin}/x"));
@@ -337,6 +563,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resolved_address_is_used_instead_of_resolving_the_hostname_again() {
+        let (origin, _) = serve_once(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").await;
+        let address: std::net::SocketAddr = origin
+            .strip_prefix("http://")
+            .expect("test origin")
+            .parse()
+            .expect("socket address");
+        let call = call(format!("http://pinned.invalid:{}/", address.port()));
+
+        let answer = send_resolved(call, vec![address])
+            .await
+            .expect("pinned local address");
+
+        assert_eq!(answer.status, 200);
+    }
+
+    #[test]
+    fn transport_error_urls_do_not_expose_credentials_or_query_values() {
+        assert_eq!(
+            safe_url("https://user:secret@example.test/path?token=hidden"),
+            "https://example.test/path"
+        );
+    }
+
+    #[tokio::test]
     async fn following_a_redirect_lands_where_it_points() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -366,6 +617,233 @@ mod tests {
             answer.headers.get(URL_HEADER).map(String::as_str),
             Some(format!("http://{addr}/landed").as_str())
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_cookie_jar_keeps_response_cookies_for_later_calls() {
+        use std::sync::{Arc, Mutex};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server_seen = seen.clone();
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).await.unwrap();
+                    request.push(byte[0]);
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                server_seen
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8(request).unwrap().to_ascii_lowercase());
+                let response: &[u8] = if index == 0 {
+                    b"HTTP/1.1 200 OK\r\nset-cookie: session=abc; Path=/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                };
+                socket.write_all(response).await.unwrap();
+            }
+        });
+
+        let jar = Arc::new(CookieJar::default());
+        let mut first = call(format!("http://{address}/first"));
+        first.options.cookie_jar = Some(jar.clone());
+        send(first).await.unwrap();
+        let mut second = call(format!("http://{address}/second"));
+        second.options.cookie_jar = Some(jar);
+        send(second).await.unwrap();
+        server.await.unwrap();
+
+        assert!(
+            seen.lock().unwrap()[1].contains("cookie: session=abc"),
+            "later request should carry the stored cookie: {:?}",
+            seen.lock().unwrap()[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn http2_prior_knowledge_sends_the_protocol_preface() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut preface = [0; 24];
+            socket.read_exact(&mut preface).await.unwrap();
+            preface
+        });
+        let mut request = call(format!("http://{address}/h2"));
+        request.options.version = Some(HttpVersion::Http2PriorKnowledge);
+        let _ = send(request).await;
+
+        assert_eq!(server.await.unwrap(), *b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn http11_requests_use_http11_on_the_wire() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            request
+                .split(|byte| *byte == b'\n')
+                .next()
+                .map(|line| String::from_utf8_lossy(line).trim().to_string())
+                .unwrap()
+        });
+        let mut request = call(format!("http://{address}/http11"));
+        request.options.version = Some(HttpVersion::Http11);
+
+        send(request).await.unwrap();
+
+        assert_eq!(server.await.unwrap(), "GET /http11 HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn explicit_http2_does_not_downgrade_plain_http_to_http11() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 64];
+            let length = socket.read(&mut request).await.unwrap();
+            request[..length].to_vec()
+        });
+        let mut request = call(format!("http://{address}/h2"));
+        request.options.version = Some(HttpVersion::Http2);
+        request.timeout = Duration::from_millis(100);
+        let result = send(request).await;
+        let request = server.await.unwrap();
+
+        assert!(result.is_err());
+        assert!(!request.starts_with(b"GET /h2 HTTP/1.1"));
+    }
+
+    #[tokio::test]
+    async fn explicit_http2_uses_tls_alpn_and_returns_an_http2_response() {
+        use std::sync::Arc;
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+        let certificate = include_bytes!("../../../tests/fixtures/grpc-authority-cert.pem");
+        let private_key = include_bytes!("../../../tests/fixtures/grpc-authority-key.pem");
+        let certificates = CertificateDer::pem_slice_iter(certificate)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let private_key = PrivateKeyDer::from_pem_slice(private_key).unwrap();
+        let mut server_config = tokio_rustls::rustls::ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certificates, private_key)
+        .unwrap();
+        server_config.alpn_protocols = vec![b"h2".to_vec()];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (negotiated_tx, negotiated_rx) = tokio::sync::oneshot::channel();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let stream = acceptor.accept(socket).await.unwrap();
+            let alpn = stream.get_ref().1.alpn_protocol().unwrap().to_vec();
+            let mut connection = h2::server::handshake(stream).await.unwrap();
+            let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+            let version = request.version();
+            let response = http::Response::builder().status(200).body(()).unwrap();
+            respond.send_response(response, true).unwrap();
+            let _ = negotiated_tx.send((alpn, version));
+            while let Some(result) = connection.accept().await {
+                if result.is_err() {
+                    break;
+                }
+            }
+        });
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let mut request = call(format!("https://{address}/h2"));
+        request.options.version = Some(HttpVersion::Http2);
+
+        let answer = send_with_client(request, reqwest::Method::GET, client)
+            .await
+            .unwrap();
+        let (alpn, version) = negotiated_rx.await.unwrap();
+        server.abort();
+        let _ = server.await;
+
+        assert_eq!(answer.status, 200);
+        assert_eq!(alpn, b"h2");
+        assert_eq!(version, reqwest::Version::HTTP_2);
+    }
+
+    #[tokio::test]
+    async fn request_timeout_covers_the_response_wait() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await;
+        });
+        let mut request = call(format!("http://{address}/slow"));
+        request.timeout = Duration::from_millis(30);
+        let sending = tokio::spawn(send(request));
+
+        let _ = accepted_rx.await;
+        let result = sending.await.unwrap();
+        let _ = release_tx.send(());
+        server.await.unwrap();
+
+        let Err(error) = result else {
+            panic!("request should time out before the server responds");
+        };
+        assert!(error.contains("did not answer in time"));
     }
 
     #[test]
@@ -489,6 +967,7 @@ mod no_target {
             body: None,
             timeout: std::time::Duration::from_secs(1),
             follow_redirects: false,
+            options: HttpRequestOptions::default(),
         })
         .await
         .err()

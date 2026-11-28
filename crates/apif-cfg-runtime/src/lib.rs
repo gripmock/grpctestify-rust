@@ -1,3 +1,5 @@
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
 pub trait Clock {
     fn timestamp() -> i64;
     fn rfc3339() -> String;
@@ -11,14 +13,14 @@ impl Clock for SystemClock {
     fn timestamp() -> i64 {
         std::cfg_select! {
             miri => 0,
-            _ => chrono::Utc::now().timestamp(),
+            _ => OffsetDateTime::now_utc().unix_timestamp(),
         }
     }
 
     fn rfc3339() -> String {
         std::cfg_select! {
             miri => "1970-01-01T00:00:00+00:00".to_string(),
-            _ => chrono::Utc::now().to_rfc3339(),
+            _ => format_utc_rfc3339(OffsetDateTime::now_utc()),
         }
     }
 
@@ -45,6 +47,14 @@ impl Clock for SystemClock {
             },
         }
     }
+}
+
+#[allow(clippy::expect_used)]
+fn format_utc_rfc3339(timestamp: OffsetDateTime) -> String {
+    let formatted = timestamp
+        .format(&Rfc3339)
+        .expect("RFC3339 formatting a valid UTC timestamp cannot fail");
+    format!("{}+00:00", formatted.trim_end_matches('Z'))
 }
 
 pub fn now_timestamp() -> i64 {

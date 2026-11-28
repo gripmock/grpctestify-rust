@@ -47,7 +47,7 @@ fn register(engine: &mut Engine) {
     engine.register_fn("is_ip", |s: &str| s.parse::<std::net::IpAddr>().is_ok());
     engine.register_fn("is_url", |s: &str| url::Url::parse(s).is_ok());
     engine.register_fn("is_timestamp", |s: &str| {
-        chrono::DateTime::parse_from_rfc3339(s).is_ok()
+        time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).is_ok()
     });
     engine.register_fn("regex_match", |s: &str, pattern: &str| -> bool {
         apif_assert::cached_regex(pattern)

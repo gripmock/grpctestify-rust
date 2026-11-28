@@ -43,14 +43,14 @@ pub async fn clear_mode_cache() {
     POOL_CACHE.write().await.clear();
 }
 
-pub(crate) async fn pool_for(config: &GrpcClientConfig) -> CachedPool {
+pub(crate) async fn pool_for(config: &GrpcClientConfig) -> anyhow::Result<CachedPool> {
     let key = format!("{}|{:?}", config.address, config.protocol);
     if let Some(cached) = POOL_CACHE.read().await.get(&key) {
-        return cached.clone();
+        return Ok(cached.clone());
     }
-    let pool = load_pool(config).await;
+    let pool = load_pool(config).await?;
     POOL_CACHE.write().await.insert(key, pool.clone());
-    pool
+    Ok(pool)
 }
 
 async fn ask(config: &GrpcClientConfig, message_request: MessageRequest) -> Option<Vec<u8>> {
@@ -120,7 +120,7 @@ pub(crate) fn services_in(response_bytes: &[u8]) -> Vec<String> {
     out
 }
 
-pub(crate) fn files_in(response_bytes: &[u8]) -> Vec<prost_types::FileDescriptorProto> {
+pub(crate) fn files_in(response_bytes: &[u8]) -> Vec<(prost_types::FileDescriptorProto, Vec<u8>)> {
     let mut out = Vec::new();
     for payload in crate::grpc::web::data_frame_payloads(response_bytes) {
         let Ok(response) = ServerReflectionResponse::decode(payload.as_slice()) else {
@@ -129,25 +129,27 @@ pub(crate) fn files_in(response_bytes: &[u8]) -> Vec<prost_types::FileDescriptor
         let Some(MessageResponse::FileDescriptorResponse(files)) = response.message_response else {
             continue;
         };
-        for file in files.file_descriptor_proto {
-            if let Ok(file) = prost_types::FileDescriptorProto::decode(file.as_slice()) {
-                out.push(file);
+        for bytes in files.file_descriptor_proto {
+            if let Ok(file) = prost_types::FileDescriptorProto::decode(bytes.as_slice()) {
+                out.push((file, bytes));
             }
         }
     }
     out
 }
 
-pub(crate) async fn load_pool(config: &GrpcClientConfig) -> Option<prost_reflect::DescriptorPool> {
-    let listed = ask(config, MessageRequest::ListServices(String::new())).await?;
+pub(crate) async fn load_pool(config: &GrpcClientConfig) -> anyhow::Result<CachedPool> {
+    let Some(listed) = ask(config, MessageRequest::ListServices(String::new())).await else {
+        return Ok(None);
+    };
     let seed = services_in(&listed);
     if seed.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut pending = seed;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut files: HashMap<String, prost_types::FileDescriptorProto> = HashMap::new();
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
 
     while let Some(symbol) = pending.pop() {
         if !seen.insert(symbol.clone()) {
@@ -161,7 +163,7 @@ pub(crate) async fn load_pool(config: &GrpcClientConfig) -> Option<prost_reflect
         let Some(bytes) = ask(config, request).await else {
             continue;
         };
-        for mut file in files_in(&bytes) {
+        for (file, raw_file) in files_in(&bytes) {
             let Some(name) = file.name.clone() else {
                 continue;
             };
@@ -173,18 +175,32 @@ pub(crate) async fn load_pool(config: &GrpcClientConfig) -> Option<prost_reflect
                     pending.push(dependency.clone());
                 }
             }
-            file.source_code_info = None;
-            if file.syntax.as_deref() == Some("editions") {
-                file.syntax = Some("proto3".to_string());
-            }
-            files.insert(name, file);
+            files.insert(name, raw_file);
         }
     }
 
-    let mut file: Vec<_> = files.into_values().collect();
-    file.sort_by(|a, b| a.name.cmp(&b.name));
-    prost_reflect::DescriptorPool::from_file_descriptor_set(prost_types::FileDescriptorSet { file })
-        .ok()
+    pool_from_reflected_files(files)
+}
+
+fn pool_from_reflected_files(files: HashMap<String, Vec<u8>>) -> anyhow::Result<CachedPool> {
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut files: Vec<_> = files.into_iter().collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut descriptor_set = Vec::new();
+    for (_, file) in files {
+        prost::encoding::encode_key(
+            1,
+            prost::encoding::WireType::LengthDelimited,
+            &mut descriptor_set,
+        );
+        prost::encoding::encode_varint(file.len() as u64, &mut descriptor_set);
+        descriptor_set.extend_from_slice(&file);
+    }
+    Ok(Some(
+        apif_grpc_transport::tonic::descriptor::load_descriptor_set(&descriptor_set)?,
+    ))
 }
 
 fn collect_modes(response_bytes: &[u8], service_name: &str) -> ServiceModes {
@@ -276,6 +292,98 @@ mod tests {
         };
 
         crate::grpc::web::encode_connect_frame(&response.encode_to_vec())
+    }
+
+    #[test]
+    fn files_in_retains_editions_fields_from_reflection_bytes() {
+        let mut file = FileDescriptorProto {
+            name: Some("editions.proto".to_string()),
+            package: Some("editions".to_string()),
+            syntax: Some("editions".to_string()),
+            message_type: vec![prost_types::DescriptorProto {
+                name: Some("Example".to_string()),
+                field: vec![prost_types::FieldDescriptorProto {
+                    name: Some("value".to_string()),
+                    number: Some(1),
+                    label: Some(prost_types::field_descriptor_proto::Label::Optional as i32),
+                    r#type: Some(prost_types::field_descriptor_proto::Type::Int32 as i32),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        prost::encoding::encode_key(14, prost::encoding::WireType::Varint, &mut file);
+        prost::encoding::encode_varint(1000, &mut file);
+        let response = ServerReflectionResponse {
+            message_response: Some(MessageResponse::FileDescriptorResponse(
+                FileDescriptorResponse {
+                    file_descriptor_proto: vec![file.clone()],
+                },
+            )),
+            ..Default::default()
+        };
+        let framed = crate::grpc::web::encode_connect_frame(&response.encode_to_vec());
+
+        let descriptors = files_in(&framed);
+
+        assert_eq!(descriptors.len(), 1);
+        assert_eq!(descriptors[0].0.syntax.as_deref(), Some("editions"));
+        assert_eq!(descriptors[0].1, file);
+
+        let pool = pool_from_reflected_files(HashMap::from([(
+            "editions.proto".to_string(),
+            descriptors[0].1.clone(),
+        )]))
+        .expect("normalize reflected Editions descriptor")
+        .expect("reflected descriptor pool");
+        assert!(
+            pool.get_message_by_name("editions.Example")
+                .expect("message")
+                .get_field_by_name("value")
+                .expect("field")
+                .supports_presence()
+        );
+    }
+
+    #[test]
+    fn reflected_editions_with_unknown_go_features_are_rejected() {
+        let mut file = FileDescriptorProto {
+            name: Some("editions.proto".to_string()),
+            syntax: Some("editions".to_string()),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut go_features = Vec::new();
+        prost::encoding::encode_key(5, prost::encoding::WireType::Varint, &mut go_features);
+        prost::encoding::encode_varint(1, &mut go_features);
+        let mut features = Vec::new();
+        prost::encoding::encode_key(
+            1002,
+            prost::encoding::WireType::LengthDelimited,
+            &mut features,
+        );
+        prost::encoding::encode_varint(go_features.len() as u64, &mut features);
+        features.extend(go_features);
+        let mut options = Vec::new();
+        prost::encoding::encode_key(50, prost::encoding::WireType::LengthDelimited, &mut options);
+        prost::encoding::encode_varint(features.len() as u64, &mut options);
+        options.extend(features);
+        prost::encoding::encode_key(8, prost::encoding::WireType::LengthDelimited, &mut file);
+        prost::encoding::encode_varint(options.len() as u64, &mut file);
+        file.extend(options);
+        prost::encoding::encode_key(14, prost::encoding::WireType::Varint, &mut file);
+        prost::encoding::encode_varint(1000, &mut file);
+
+        let error =
+            pool_from_reflected_files(HashMap::from([("editions.proto".to_string(), file)]))
+                .expect_err("unknown reflected Go features must fail instead of becoming no pool");
+
+        assert!(
+            format!("{error:#}").contains("Unsupported Go Editions feature field 5"),
+            "{error:#}"
+        );
     }
 
     #[test]

@@ -1,0 +1,22 @@
+### selected environment HTTP
+GET {{httpBase}}/first
+X-Environment: {{marker}}
+> {% client.global.set('graphqlName', response.body.name); %}
+
+### GraphQL uses the HTTP response global
+GRAPHQL {{httpBase}}/graphql
+Content-Type: application/json
+
+query Greeting($name: String!) {
+  greeting(name: $name)
+}
+{"name":"{{graphqlName}}"}
+> {% client.test('graphql response', () => client.assert(response.body.data.greeting === 'Ada')); %}
+
+### WebSocket receives before sending its second message
+WEBSOCKET {{wsUrl}}/events
+
+{"message":"first"}
+=== wait-for-server
+{"message":"{{socketToken}}"}
+> {% client.global.set("socketToken", response.body.token); client.test("websocket response", () => { client.assert(response.body.token === "ws-ready"); }); %}

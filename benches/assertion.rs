@@ -34,6 +34,29 @@ fn bench_assertion(c: &mut Criterion) {
             black_box(s.len());
         });
     });
+
+    let registry = std::sync::Arc::new(grpctestify::plugins::PluginManager::new());
+    let engine = grpctestify::assert::AssertionEngine::with_registry(registry);
+    let response = serde_json::json!({"items": [1, 2, 3]});
+    c.bench_function("assertion/evaluate_builtin_plugin", |b| {
+        b.iter(|| {
+            black_box(
+                engine
+                    .evaluate(black_box("@len(.items) == 3"), &response, None, None)
+                    .unwrap(),
+            );
+        });
+    });
+    let type_method = r#"@url.host("https://example.com/path") == "example.com""#;
+    c.bench_function("assertion/evaluate_type_method", |b| {
+        b.iter(|| {
+            black_box(
+                engine
+                    .evaluate(black_box(type_method), &response, None, None)
+                    .unwrap(),
+            );
+        });
+    });
 }
 
 criterion_group!(assertion_benches, bench_assertion);

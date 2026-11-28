@@ -1,0 +1,10 @@
+### Health check
+https://example.test/health
+Accept: application/json
+
+###
+# @name = Create item
+POST https://example.test/items
+Content-Type: application/json
+
+{"name":"Ada"}

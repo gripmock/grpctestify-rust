@@ -3,6 +3,7 @@ pub mod error_handler;
 pub mod plugin_dir;
 pub mod request_handler;
 pub mod response_handler;
+pub mod retry;
 pub mod runner;
 pub mod runner_helpers;
 pub mod validator;

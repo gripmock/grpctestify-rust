@@ -2,18 +2,19 @@ use super::super::parser::GctfDocument;
 use super::runner_helpers;
 use super::{AssertionHandler, RequestHandler, RequestSendResult, ResponseHandler};
 use crate::assert::{AssertionEngine, JsonComparator, get_json_diff};
-use crate::grpc::{GrpcClient, GrpcClientConfig};
 use crate::parser::ast::{SectionContent, SectionType};
 use crate::plugins::AssertionTiming;
 use crate::report::CoverageCollector;
 use crate::utils::section_header_line;
 use anyhow::Result;
+use prost::Message;
+use prost_reflect::{DynamicMessage, FieldDescriptor, Kind, Value as ReflectValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
@@ -470,10 +471,166 @@ pub struct PreparedDocument {
     full_service: String,
     timeout_seconds: u64,
     compression: apif_grpc_transport::CompressionMode,
-    tls_config: Option<apif_grpc_transport::config::TlsConfig>,
-    proto_config: Option<apif_grpc_transport::config::ProtoConfig>,
+    tls_config: Option<std::sync::Arc<apif_grpc_transport::config::TlsConfig>>,
+    proto_config: Option<std::sync::Arc<apif_grpc_transport::config::ProtoConfig>>,
     protocol: crate::grpc::WireProtocol,
     rpc_mode: RpcModeInfo,
+    request_messages: OnceLock<Result<PreparedRequestMessages, crate::grpc::GrpcError>>,
+    encoded_request_buffer: Mutex<Vec<u8>>,
+}
+
+type PreparedRequestMessages =
+    HashMap<(usize, usize), Result<PreparedRequestMessage, crate::grpc::GrpcError>>;
+
+#[derive(Clone)]
+enum PreparedRequestMessage {
+    Encoded(prost::bytes::Bytes),
+    Template {
+        message: Arc<DynamicMessage>,
+        placeholders: Vec<PreparedPlaceholder>,
+    },
+}
+
+#[derive(Clone)]
+struct PreparedPlaceholder {
+    path: Vec<FieldDescriptor>,
+    variable: String,
+}
+
+impl PreparedRequestMessage {
+    fn unresolved_variables(&self, variables: &HashMap<String, Value>) -> Vec<String> {
+        match self {
+            Self::Encoded(_) => Vec::new(),
+            Self::Template { placeholders, .. } => placeholders
+                .iter()
+                .filter(|placeholder| !variables.contains_key(&placeholder.variable))
+                .map(|placeholder| placeholder.variable.clone())
+                .collect(),
+        }
+    }
+
+    fn encode(
+        &self,
+        variables: &HashMap<String, Value>,
+        buffer: &mut Vec<u8>,
+    ) -> Result<prost::bytes::Bytes, crate::grpc::GrpcError> {
+        let (message, placeholders) = match self {
+            Self::Encoded(bytes) => return Ok(bytes.clone()),
+            Self::Template {
+                message,
+                placeholders,
+            } => (message, placeholders),
+        };
+
+        let mut message = message.as_ref().clone();
+        for placeholder in placeholders {
+            let Some(Value::String(value)) = variables.get(&placeholder.variable) else {
+                return Err(crate::grpc::GrpcError::new(
+                    3,
+                    format!("Missing string variable '{}'", placeholder.variable),
+                ));
+            };
+            set_placeholder_field(
+                &mut message,
+                &placeholder.path,
+                ReflectValue::String(value.clone()),
+            )?;
+        }
+
+        buffer.clear();
+        message
+            .encode(buffer)
+            .map_err(|error| crate::grpc::GrpcError::new(3, error.to_string()))?;
+        Ok(prost::bytes::Bytes::copy_from_slice(buffer))
+    }
+}
+
+fn set_placeholder_field(
+    message: &mut DynamicMessage,
+    path: &[FieldDescriptor],
+    value: ReflectValue,
+) -> Result<(), crate::grpc::GrpcError> {
+    let Some((field, rest)) = path.split_first() else {
+        return Err(crate::grpc::GrpcError::new(3, "Empty protobuf field path"));
+    };
+    if rest.is_empty() {
+        return message
+            .try_set_field(field, value)
+            .map_err(|error| crate::grpc::GrpcError::new(3, error.to_string()));
+    }
+    match message.get_field_mut(field) {
+        ReflectValue::Message(nested) => set_placeholder_field(nested, rest, value),
+        _ => Err(crate::grpc::GrpcError::new(
+            3,
+            format!("Non-message field '{}' in protobuf path", field.name()),
+        )),
+    }
+}
+
+fn placeholder_name(value: &str) -> Option<&str> {
+    let name = value.strip_prefix("{{")?.strip_suffix("}}")?.trim();
+    (!name.is_empty() && !name.contains("{{") && !name.contains("}}")).then_some(name)
+}
+
+fn prepare_placeholder_template(
+    value: &Value,
+    descriptor: &prost_reflect::MessageDescriptor,
+) -> Option<(Value, Vec<PreparedPlaceholder>)> {
+    fn visit(
+        value: &Value,
+        descriptor: &prost_reflect::MessageDescriptor,
+        path: &mut Vec<FieldDescriptor>,
+        placeholders: &mut Vec<PreparedPlaceholder>,
+    ) -> Option<Value> {
+        match value {
+            Value::Object(object) => {
+                let mut prepared = serde_json::Map::with_capacity(object.len());
+                for (name, value) in object {
+                    let field = descriptor.get_field_by_name(name)?;
+                    if let Value::String(text) = value
+                        && let Some(variable) = placeholder_name(text)
+                    {
+                        if field.kind() != Kind::String || field.is_list() || field.is_map() {
+                            return None;
+                        }
+                        path.push(field.clone());
+                        placeholders.push(PreparedPlaceholder {
+                            path: path.clone(),
+                            variable: variable.to_string(),
+                        });
+                        path.pop();
+                        prepared.insert(name.clone(), Value::String(String::new()));
+                    } else if let (Value::Object(_), Kind::Message(nested)) = (value, field.kind())
+                    {
+                        path.push(field);
+                        let nested = visit(value, &nested, path, placeholders)?;
+                        path.pop();
+                        prepared.insert(name.clone(), nested);
+                    } else if value_contains_placeholder(value) {
+                        return None;
+                    } else {
+                        prepared.insert(name.clone(), value.clone());
+                    }
+                }
+                Some(Value::Object(prepared))
+            }
+            value if value_contains_placeholder(value) => None,
+            value => Some(value.clone()),
+        }
+    }
+
+    let mut placeholders = Vec::new();
+    let prepared = visit(value, descriptor, &mut Vec::new(), &mut placeholders)?;
+    Some((prepared, placeholders))
+}
+
+fn value_contains_placeholder(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains("{{"),
+        Value::Array(values) => values.iter().any(value_contains_placeholder),
+        Value::Object(values) => values.values().any(value_contains_placeholder),
+        _ => false,
+    }
 }
 
 pub struct PreparedChain(Vec<Option<PreparedDocument>>);
@@ -495,12 +652,11 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 fn get_actual_rpc_mode(
-    client: &crate::grpc::GrpcClient,
+    descriptor_pool: &prost_reflect::DescriptorPool,
     full_service: &str,
     method_name: &str,
 ) -> RpcModeInfo {
-    client
-        .descriptor_pool()
+    descriptor_pool
         .get_service_by_name(full_service)
         .and_then(|s| s.methods().find(|m| m.name() == method_name))
         .map(|m| {
@@ -687,11 +843,19 @@ pub enum FailureKind {
     Assertion,
 }
 
+#[derive(Clone, Copy)]
+struct HttpEventualOptions {
+    timeout: std::time::Duration,
+    interval: std::time::Duration,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestExecutionResult {
     pub status: TestExecutionStatus,
     pub call_duration_ms: Option<u64>,
     pub call_duration_ns: Option<u64>,
+    pub request_payload_bytes: u64,
+    pub response_payload_bytes: u64,
     pub captured_response: Option<crate::grpc::GrpcResponse>,
     pub meta: crate::state::TestMeta,
     pub config_summary: apif_state::ConfigSummary,
@@ -702,7 +866,9 @@ pub struct TestExecutionResult {
     pub retried: bool,
     pub dialled_address: Option<String>,
     pub document_durations_ms: Vec<u64>,
+    pub steps: Vec<apif_state::TestStepResult>,
     pub extracted: Vec<(String, String)>,
+    pub descriptor_sets: Vec<(String, Vec<u8>)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -744,6 +910,8 @@ impl TestExecutionResult {
             status: TestExecutionStatus::Pass,
             call_duration_ms,
             call_duration_ns: None,
+            request_payload_bytes: 0,
+            response_payload_bytes: 0,
             captured_response: None,
             meta: crate::state::TestMeta::default(),
             config_summary: apif_state::ConfigSummary::default(),
@@ -753,8 +921,10 @@ impl TestExecutionResult {
             assertions: Vec::new(),
             retried: false,
             extracted: Vec::new(),
+            descriptor_sets: Vec::new(),
             dialled_address: None,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
         }
     }
 
@@ -770,11 +940,27 @@ impl TestExecutionResult {
         self
     }
 
+    pub fn with_payload_bytes(mut self, request: u64, response: u64) -> Self {
+        self.request_payload_bytes = request;
+        self.response_payload_bytes = response;
+        self
+    }
+
+    fn with_descriptor_capture(mut self, capture: &Option<(String, Vec<u8>)>) -> Self {
+        if let Some((source, descriptor_set)) = capture {
+            self.descriptor_sets
+                .push((source.clone(), descriptor_set.clone()));
+        }
+        self
+    }
+
     pub fn fail(message: String, call_duration_ms: Option<u64>) -> Self {
         Self {
             status: TestExecutionStatus::Fail(message),
             call_duration_ms,
             call_duration_ns: None,
+            request_payload_bytes: 0,
+            response_payload_bytes: 0,
             captured_response: None,
             meta: crate::state::TestMeta::default(),
             config_summary: apif_state::ConfigSummary::default(),
@@ -784,8 +970,10 @@ impl TestExecutionResult {
             assertions: Vec::new(),
             retried: false,
             extracted: Vec::new(),
+            descriptor_sets: Vec::new(),
             dialled_address: None,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
         }
     }
 
@@ -842,8 +1030,12 @@ struct ChainAccumulator {
     captured_response: Option<crate::grpc::GrpcResponse>,
     retried: bool,
     document_durations_ms: Vec<u64>,
+    steps: Vec<apif_state::TestStepResult>,
     dialled_address: Option<String>,
     extracted: Vec<(String, String)>,
+    descriptor_sets: Vec<(String, Vec<u8>)>,
+    request_payload_bytes: u64,
+    response_payload_bytes: u64,
 }
 
 impl ChainAccumulator {
@@ -880,6 +1072,11 @@ impl ChainAccumulator {
         }
         self.document_durations_ms
             .push(result.call_duration_ms.unwrap_or(0));
+        self.steps.push(apif_state::TestStepResult {
+            address: result.dialled_address.clone(),
+            duration_ms: result.call_duration_ms.unwrap_or(0),
+            passed: matches!(&result.status, TestExecutionStatus::Pass),
+        });
         if self.status.is_none() {
             self.grpc_status = result.grpc_status;
             self.http_status = result.http_status;
@@ -892,6 +1089,9 @@ impl ChainAccumulator {
         if result.captured_response.is_some() {
             self.captured_response = result.captured_response.take();
         }
+        self.descriptor_sets.append(&mut result.descriptor_sets);
+        self.request_payload_bytes += result.request_payload_bytes;
+        self.response_payload_bytes += result.response_payload_bytes;
 
         if matches!(result.status, TestExecutionStatus::Fail(_)) {
             if self.status.is_none() {
@@ -908,6 +1108,8 @@ impl ChainAccumulator {
             status: self.status.unwrap_or(TestExecutionStatus::Pass),
             call_duration_ms: Some(self.total_duration_ms as u64),
             call_duration_ns: Some(self.total_duration_ns),
+            request_payload_bytes: self.request_payload_bytes,
+            response_payload_bytes: self.response_payload_bytes,
             captured_response: self.captured_response,
             meta: crate::state::TestMeta::default(),
             config_summary: apif_state::ConfigSummary::default(),
@@ -918,22 +1120,28 @@ impl ChainAccumulator {
             retried: self.retried,
             dialled_address: self.dialled_address,
             document_durations_ms: self.document_durations_ms,
+            steps: self.steps,
             extracted: self.extracted,
+            descriptor_sets: self.descriptor_sets,
         }
     }
 }
 
 pub struct TestRunner {
     dry_run: bool,
+    quiet_output: bool,
     timeout_seconds: u64,
     no_assert: bool,
     write_mode: bool,
     verbose: bool,
     protocol_override: Option<crate::grpc::WireProtocol>,
     connection_id: u64,
+    force_json_request_path: bool,
     address_override: Option<String>,
     env_address: Option<String>,
+    target_policy: Option<crate::application::target_policy::TargetPolicy>,
     capture_exchange: bool,
+    capture_descriptor_sets: bool,
     assertion_engine: AssertionEngine,
     coverage_collector: Option<Arc<CoverageCollector>>,
     request_handler: RequestHandler,
@@ -1042,15 +1250,19 @@ impl TestRunner {
     ) -> Self {
         Self {
             dry_run,
+            quiet_output: false,
             timeout_seconds,
             no_assert,
             write_mode,
             verbose,
             protocol_override: None,
             connection_id: 0,
+            force_json_request_path: false,
             address_override: None,
             env_address: None,
+            target_policy: None,
             capture_exchange: false,
+            capture_descriptor_sets: true,
             assertion_engine: AssertionEngine::with_registry(PLUGIN_REGISTRY.clone()),
             coverage_collector: coverage_collector.clone(),
             request_handler: RequestHandler::new(no_assert, verbose, coverage_collector.clone()),
@@ -1074,13 +1286,44 @@ impl TestRunner {
         self
     }
 
+    pub fn with_target_policy(
+        mut self,
+        target_policy: crate::application::target_policy::TargetPolicy,
+    ) -> Self {
+        self.target_policy = Some(target_policy);
+        self
+    }
+
     pub fn with_capture_exchange(mut self, capture: bool) -> Self {
         self.capture_exchange = capture;
         self
     }
 
+    pub(crate) fn without_descriptor_capture(mut self) -> Self {
+        self.capture_descriptor_sets = false;
+        self
+    }
+
+    pub fn with_quiet_output(mut self) -> Self {
+        self.quiet_output = true;
+        self
+    }
+
     pub fn with_connection_id(mut self, connection_id: u64) -> Self {
         self.connection_id = connection_id;
+        self
+    }
+
+    pub(crate) fn with_json_request_path(mut self, force: bool) -> Self {
+        self.force_json_request_path = force;
+        self
+    }
+
+    pub(crate) fn with_request_path_counts(
+        mut self,
+        counts: Arc<super::request_handler::RequestPathCounts>,
+    ) -> Self {
+        self.request_handler = self.request_handler.with_request_path_counts(counts);
         self
     }
 
@@ -1146,10 +1389,14 @@ impl TestRunner {
                         method,
                         timeout_seconds,
                         compression,
-                        tls_config: runner_helpers::build_tls_config(doc, document_path),
-                        proto_config: runner_helpers::build_proto_config(doc, document_path),
+                        tls_config: runner_helpers::build_tls_config(doc, document_path)
+                            .map(std::sync::Arc::new),
+                        proto_config: runner_helpers::build_proto_config(doc, document_path)
+                            .map(std::sync::Arc::new),
                         protocol: self.resolve_protocol(doc),
                         rpc_mode: infer_rpc_mode_for_section_types(doc),
+                        request_messages: OnceLock::new(),
+                        encoded_request_buffer: Mutex::new(Vec::new()),
                     })
                 })
                 .collect(),
@@ -1300,7 +1547,7 @@ impl TestRunner {
         steps: &[&GctfDocument],
         addresses: &[Option<String>],
     ) -> Option<String> {
-        if self.address_override.is_some() || self.env_address.is_some() {
+        if self.address_override.is_some() {
             return None;
         }
         steps.iter().enumerate().find_map(|(index, doc)| {
@@ -1308,6 +1555,12 @@ impl TestRunner {
                 return None;
             }
             if addresses.get(index).cloned().flatten().is_some() {
+                return None;
+            }
+            if doc
+                .environment_address_for_transport(self.env_address.as_deref())
+                .is_some()
+            {
                 return None;
             }
             let path = doc
@@ -1336,6 +1589,10 @@ impl TestRunner {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "request_value presence follows from the prepared-payload and retry branches"
+    )]
     async fn run_one(
         &self,
         document: &GctfDocument,
@@ -1442,12 +1699,16 @@ impl TestRunner {
 
         let tls_config = match prepared {
             Some(p) => p.tls_config.clone(),
-            None => runner_helpers::build_tls_config(document, document_path),
+            None => {
+                runner_helpers::build_tls_config(document, document_path).map(std::sync::Arc::new)
+            }
         };
 
         let proto_config = match prepared {
             Some(p) => p.proto_config.clone(),
-            None => runner_helpers::build_proto_config(document, document_path),
+            None => {
+                runner_helpers::build_proto_config(document, document_path).map(std::sync::Arc::new)
+            }
         };
 
         let full_service = match prepared {
@@ -1488,39 +1749,88 @@ impl TestRunner {
             }
             None => None,
         };
-
-        let client_config = GrpcClientConfig {
-            address,
-            timeout_seconds: effective_timeout_seconds,
-            tls_config,
-            proto_config,
-            metadata: request_metadata,
-            target_service: Some(full_service.clone()),
-            compression,
-            connection_id: self.connection_id,
-            protocol: match prepared {
-                Some(p) => p.protocol,
-                None => self.resolve_protocol(document),
-            },
-            version: env!("CARGO_PKG_VERSION").to_string(),
+        let client_protocol = match prepared {
+            Some(p) => p.protocol,
+            None => self.resolve_protocol(document),
         };
+        let client_address = address.clone();
+        let has_tls = tls_config.is_some();
+        let has_proto_config = proto_config.is_some();
 
-        let client_protocol = client_config.protocol;
-        let client_address = client_config.address.clone();
+        let descriptor_source = match &proto_config {
+            Some(cfg) if cfg.descriptor.is_some() => format!(
+                "configured_file; descriptor={}; import_paths={:?}",
+                cfg.descriptor.as_deref().unwrap_or_default(),
+                cfg.import_paths
+            ),
+            Some(cfg) if !cfg.files.is_empty() => format!(
+                "protox_compilation; files={:?}; import_paths={:?}",
+                cfg.files, cfg.import_paths
+            ),
+            Some(cfg) => format!("invalid_proto_config; import_paths={:?}", cfg.import_paths),
+            None => "reflection".to_string(),
+        };
         tracing::debug!(
             "dialing {} ({:?}, service={}, timeout={}s, tls={}, proto_source={})",
             client_address,
             client_protocol,
             full_service,
-            client_config.timeout_seconds,
-            client_config.tls_config.is_some(),
-            if client_config.proto_config.is_some() {
+            effective_timeout_seconds,
+            has_tls,
+            if has_proto_config {
                 "explicit"
             } else {
                 "reflection"
             }
         );
-        let client = GrpcClient::new(client_config).await?;
+        let client =
+            crate::application::call::open_grpc_session(crate::application::call::CallInput {
+                endpoint: format!("{full_service}/{method}"),
+                address: Some(address),
+                protocol: crate::application::call::CallProtocol::Grpc,
+                headers: request_metadata.unwrap_or_default().into_iter().collect(),
+                body: None,
+                http_raw_body: None,
+                http_raw_body_bytes: None,
+                follow_redirects: false,
+                grpc_options: Some(crate::application::call::GrpcCallOptions {
+                    protocol: client_protocol,
+                    authority: document
+                        .get_options()
+                        .and_then(|options| options.get("authority").cloned()),
+                    tls_config: tls_config.map(|config| (*config).clone()),
+                    proto_config: proto_config.map(|config| (*config).clone()),
+                    compression,
+                    connection_id: self.connection_id,
+                    messages: Vec::new(),
+                }),
+                network_policy: self.target_policy.clone(),
+                timeout: std::time::Duration::from_secs(effective_timeout_seconds),
+            })
+            .await
+            .map_err(|failure| anyhow::anyhow!(failure.message))?;
+        let descriptor_pool = client.descriptor_pool();
+        let descriptor_capture = if self.capture_descriptor_sets {
+            let descriptor_files: Vec<_> = descriptor_pool
+                .files()
+                .map(|file| file.file_descriptor_proto().clone())
+                .collect();
+            if descriptor_files.is_empty()
+                || descriptor_pool.get_service_by_name(&full_service).is_none()
+            {
+                None
+            } else {
+                Some((
+                    descriptor_source,
+                    prost_types::FileDescriptorSet {
+                        file: descriptor_files,
+                    }
+                    .encode_to_vec(),
+                ))
+            }
+        } else {
+            None
+        };
 
         let (input_message_type, output_message_type) = if self.coverage_collector.is_some() {
             client
@@ -1537,16 +1847,130 @@ impl TestRunner {
             (None, None)
         };
 
+        let prepared_request_messages = if !self.force_json_request_path
+            && client_protocol == crate::grpc::WireProtocol::Grpc
+        {
+            if let Some(prepared) = prepared {
+                Some(
+                    prepared
+                        .request_messages
+                        .get_or_init(|| {
+                            let input_descriptor = client
+                                .descriptor_pool()
+                                .get_service_by_name(&full_service)
+                                .and_then(|service| {
+                                    service
+                                        .methods()
+                                        .find(|descriptor| descriptor.name() == method)
+                                })
+                                .map(|descriptor| descriptor.input());
+                            let mut templates = Vec::new();
+                            for (section_index, section) in document.sections.iter().enumerate() {
+                                if section.section_type != SectionType::Request {
+                                    continue;
+                                }
+                                match &section.content {
+                                    SectionContent::Json(value) => {
+                                        if let Some((value, placeholders)) =
+                                            input_descriptor.as_ref().and_then(|descriptor| {
+                                                prepare_placeholder_template(value, descriptor)
+                                            })
+                                        {
+                                            templates.push((
+                                                (section_index, 0),
+                                                value,
+                                                placeholders,
+                                            ));
+                                        } else if !value_contains_placeholder(value) {
+                                            templates.push((
+                                                (section_index, 0),
+                                                value.clone(),
+                                                Vec::new(),
+                                            ));
+                                        }
+                                    }
+                                    SectionContent::JsonLines(values) => {
+                                        for (request_index, value) in values.iter().enumerate() {
+                                            if let Some((value, placeholders)) =
+                                                input_descriptor.as_ref().and_then(|descriptor| {
+                                                    prepare_placeholder_template(value, descriptor)
+                                                })
+                                            {
+                                                templates.push((
+                                                    (section_index, request_index),
+                                                    value,
+                                                    placeholders,
+                                                ));
+                                            } else if !value_contains_placeholder(value) {
+                                                templates.push((
+                                                    (section_index, request_index),
+                                                    value.clone(),
+                                                    Vec::new(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    SectionContent::Empty => {
+                                        templates.push((
+                                            (section_index, 0),
+                                            Value::Object(serde_json::Map::new()),
+                                            Vec::new(),
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let requests = templates
+                                .iter()
+                                .map(|(_, value, _)| value.clone())
+                                .collect();
+                            client.prepare_request_messages(requests).map(|messages| {
+                                templates
+                                    .into_iter()
+                                    .zip(messages.unwrap_or_default())
+                                    .map(|((key, _, placeholders), message)| {
+                                        (
+                                            key,
+                                            message.map(|message| {
+                                                if placeholders.is_empty() {
+                                                    PreparedRequestMessage::Encoded(
+                                                        prost::bytes::Bytes::from(
+                                                            message.encode_to_vec(),
+                                                        ),
+                                                    )
+                                                } else {
+                                                    PreparedRequestMessage::Template {
+                                                        message,
+                                                        placeholders,
+                                                    }
+                                                }
+                                            }),
+                                        )
+                                    })
+                                    .collect()
+                            })
+                        })
+                        .as_ref()
+                        .map_err(|error| anyhow::anyhow!(error.clone()))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let inferred_rpc_mode = match prepared {
             Some(p) => p.rpc_mode.clone(),
             None => infer_rpc_mode_for_section_types(document),
         };
         let descriptor_rpc_mode = if client_protocol == crate::grpc::WireProtocol::Grpc
+            && !self.capture_exchange
             && !tracing::enabled!(tracing::Level::DEBUG)
         {
             RpcModeInfo::Unknown
         } else {
-            get_actual_rpc_mode(&client, &full_service, &method)
+            get_actual_rpc_mode(client.descriptor_pool(), &full_service, &method)
         };
         if tracing::enabled!(tracing::Level::DEBUG)
             && let Some(warning) =
@@ -1556,15 +1980,20 @@ impl TestRunner {
         }
 
         let wire_rpc_mode = match (client_protocol, &descriptor_rpc_mode) {
+            (crate::grpc::WireProtocol::Grpc, actual)
+                if !matches!(actual, RpcModeInfo::Unknown) =>
+            {
+                actual.clone()
+            }
             (crate::grpc::WireProtocol::Grpc, _) => inferred_rpc_mode.clone(),
             (_, RpcModeInfo::Unknown) => client
-                .reflect_rpc_mode(&full_service, &method)
+                .reflect_rpc_mode()
                 .await
                 .map_or_else(|| inferred_rpc_mode.clone(), rpc_mode_info),
             (_, actual) => actual.clone(),
         };
-
-        let (tx, rx) = mpsc::channel::<Value>(runner_helpers::REQUEST_CHANNEL_BUFFER);
+        let (tx, rx) =
+            mpsc::channel::<crate::grpc::RequestPayload>(runner_helpers::REQUEST_CHANNEL_BUFFER);
         let request_stream = ReceiverStream::new(rx);
         let mut tx = Some(tx);
 
@@ -1587,13 +2016,9 @@ impl TestRunner {
             && rpc_mode == Some(crate::grpc::RpcMode::Bidi);
         let mut deferred_bidi_expectations: Vec<Value> = Vec::new();
 
-        let full_service_clone = full_service.clone();
-        let method_clone = method.clone();
         let mut client_for_call = client;
         let mut call_handle = Some(AbortOnDrop(Some(tokio::spawn(Box::pin(async move {
-            client_for_call
-                .call_stream(&full_service_clone, &method_clone, request_stream, rpc_mode)
-                .await
+            client_for_call.call_stream(request_stream, rpc_mode).await
         })))));
 
         let mut response_stream = None;
@@ -1605,6 +2030,8 @@ impl TestRunner {
         let mut last_error_timing: Option<AssertionTiming> = None;
         let mut captured_headers: HashMap<String, String> = HashMap::new();
         let mut captured_trailers: HashMap<String, String> = HashMap::new();
+        let mut request_payload_bytes = 0;
+        let mut response_payload_bytes = 0;
         let mut failure_reasons: Vec<String> = Vec::new();
         let mut assertion_records: Vec<apif_state::AssertionRecord> = Vec::new();
         let mut assertion_timing = AssertionScopeTimingState::default();
@@ -1623,7 +2050,12 @@ impl TestRunner {
             .any(|s| s.section_type == SectionType::Request && !s.get_skip());
 
         if !has_request_sections && let Some(tx_ref) = tx.as_mut() {
-            if let Err(e) = tx_ref.send(Value::Object(serde_json::Map::new())).await {
+            if let Err(e) = tx_ref
+                .send(crate::grpc::RequestPayload::Json(Value::Object(
+                    serde_json::Map::new(),
+                )))
+                .await
+            {
                 failure_reasons.push(format!("Failed to send implicit empty request: {}", e));
                 transport_failure = true;
             }
@@ -1631,6 +2063,7 @@ impl TestRunner {
         }
 
         let mut skip_next_section = false;
+        let empty_request = Value::Object(serde_json::Map::new());
 
         let mut captured_response = if effective_write_mode || self.capture_exchange {
             Some(crate::grpc::GrpcResponse::new())
@@ -1721,20 +2154,61 @@ impl TestRunner {
 
                 match section.section_type {
                     SectionType::Request => {
-                        let request_values: Vec<Value> = match &section.content {
-                            SectionContent::Json(req_json) => vec![req_json.clone()],
-                            SectionContent::JsonLines(values) => values.clone(),
-                            SectionContent::Empty => vec![Value::Object(serde_json::Map::new())],
+                        let request_values: Vec<&Value> = match &section.content {
+                            SectionContent::Json(req_json) => vec![req_json],
+                            SectionContent::JsonLines(values) => values.iter().collect(),
+                            SectionContent::Empty => vec![&empty_request],
                             _ => continue,
                         };
 
-                        for mut request_value in request_values {
+                        for (request_index, request_ref) in request_values.into_iter().enumerate() {
+                            let prepared_request = prepared_request_messages
+                                .and_then(|messages| messages.get(&(i, request_index)).cloned());
+                            if !document.metadata.placeholder_free
+                                && !matches!(section.content, SectionContent::Empty)
+                                && let Some(Ok(request)) = &prepared_request
+                            {
+                                let unresolved = request.unresolved_variables(variables);
+                                if !unresolved.is_empty() {
+                                    return Ok(TestExecutionResult::fail(
+                                        format!(
+                                            "Unresolved variable placeholder(s) in REQUEST at line {}: {}",
+                                            section_header_line(section.start_line),
+                                            runner_helpers::format_unresolved_placeholders(
+                                                &unresolved,
+                                            )
+                                        ),
+                                        Some(start_time.elapsed().as_millis() as u64),
+                                    )
+                                    .with_failure_kind(FailureKind::Assertion));
+                                }
+                            }
+                            let prepared_payload = prepared_request.map(|request| {
+                                request.and_then(|request| {
+                                    let Some(prepared) = prepared else {
+                                        return Err(crate::grpc::GrpcError::new(
+                                            3,
+                                            "Prepared request has no prepared document",
+                                        ));
+                                    };
+                                    let mut buffer = prepared
+                                        .encoded_request_buffer
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    request.encode(variables, &mut buffer)
+                                })
+                            });
+                            let mut request_value =
+                                prepared_payload.is_none().then(|| request_ref.clone());
                             let may_substitute = !document.metadata.placeholder_free;
-                            if may_substitute && !matches!(section.content, SectionContent::Empty) {
-                                self.substitute_variables(&mut request_value, variables);
+                            if may_substitute
+                                && !matches!(section.content, SectionContent::Empty)
+                                && let Some(request_value) = request_value.as_mut()
+                            {
+                                self.substitute_variables(request_value, variables);
                                 let mut unresolved = Vec::new();
                                 runner_helpers::collect_unresolved_placeholders(
-                                    &request_value,
+                                    request_value,
                                     variables,
                                     &mut unresolved,
                                 );
@@ -1756,7 +2230,10 @@ impl TestRunner {
                             if let (Some(collector), Some(msg_type)) =
                                 (&self.coverage_collector, &input_message_type)
                             {
-                                collector.record_fields_from_json(msg_type, &request_value);
+                                collector.record_fields_from_json(
+                                    msg_type,
+                                    request_value.as_ref().unwrap_or(request_ref),
+                                );
                             }
 
                             let Some(tx_ref) = tx.as_mut() else {
@@ -1771,8 +2248,7 @@ impl TestRunner {
                             let effective_timeout =
                                 section_timeout.unwrap_or(effective_timeout_seconds);
                             let max_retries = get_retry().unwrap_or(0);
-
-                            let send_with_timeout = |payload: Value| async {
+                            let send_with_timeout = |payload: crate::grpc::RequestPayload| async {
                                 if effective_timeout > 0 {
                                     let send_fut = self.request_handler.send_request(
                                         tx_ref,
@@ -1819,10 +2295,21 @@ impl TestRunner {
                                     })
                                 },
                                 |attempt: SendAttempt| {
-                                    let payload = if attempt.last {
-                                        std::mem::take(&mut request_value)
-                                    } else {
-                                        request_value.clone()
+                                    let payload = match &prepared_payload {
+                                        Some(Ok(bytes)) => {
+                                            crate::grpc::RequestPayload::Bytes(bytes.clone())
+                                        }
+                                        Some(Err(error)) => {
+                                            crate::grpc::RequestPayload::Error(error.clone())
+                                        }
+                                        None => {
+                                            let value = if attempt.last {
+                                                request_value.take().expect("request already sent")
+                                            } else {
+                                                request_ref.clone()
+                                            };
+                                            crate::grpc::RequestPayload::Json(value)
+                                        }
                                     };
                                     send_with_timeout(payload)
                                 },
@@ -1945,7 +2432,7 @@ impl TestRunner {
 
                                         Self::log_response_message(
                                             &msg,
-                                            self.verbose,
+                                            self.verbose && !self.quiet_output,
                                             protocol_display(client_protocol),
                                             &client_address,
                                         );
@@ -1981,6 +2468,13 @@ impl TestRunner {
                                                 );
                                             }
                                         }
+                                    }
+                                    crate::grpc::client::StreamItem::PayloadMetrics {
+                                        request_bytes,
+                                        response_bytes,
+                                    } => {
+                                        request_payload_bytes += request_bytes;
+                                        response_payload_bytes += response_bytes;
                                     }
                                     crate::grpc::client::StreamItem::Trailers(t) => {
                                         if let Some(resp) = &mut captured_response {
@@ -2023,7 +2517,7 @@ impl TestRunner {
                                         section_header_line(section.start_line),
                                         status.message()
                                     ));
-                                    } else if self.verbose {
+                                    } else if self.verbose && !self.quiet_output {
                                         println!("--- RESPONSE (Error) ---");
                                         println!("{}", status.message());
                                     }
@@ -2095,6 +2589,15 @@ impl TestRunner {
                                             if let Some(resp) = &mut captured_response {
                                                 resp.messages.push(msg);
                                             }
+                                        }
+                                        Some(Ok(
+                                            crate::grpc::client::StreamItem::PayloadMetrics {
+                                                request_bytes,
+                                                response_bytes,
+                                            },
+                                        )) => {
+                                            request_payload_bytes += request_bytes;
+                                            response_payload_bytes += response_bytes;
                                         }
                                         _ => break,
                                     }
@@ -2257,7 +2760,7 @@ impl TestRunner {
                                     tracing::debug!("Received Response (for Asserts):\n{}", pretty);
                                 }
 
-                                if effective_no_assert {
+                                if effective_no_assert && !self.quiet_output {
                                     println!("--- RESPONSE (Raw) ---");
                                     if let Some(pretty) = msg_pretty.as_deref() {
                                         println!("{}", pretty);
@@ -2286,6 +2789,13 @@ impl TestRunner {
                                         },
                                     );
                                 }
+                            }
+                            Some(Ok(crate::grpc::client::StreamItem::PayloadMetrics {
+                                request_bytes,
+                                response_bytes,
+                            })) => {
+                                request_payload_bytes += request_bytes;
+                                response_payload_bytes += response_bytes;
                             }
                             Some(Ok(crate::grpc::client::StreamItem::Trailers(t))) => {
                                 if let Some(resp) = &mut captured_response {
@@ -2356,7 +2866,7 @@ impl TestRunner {
                                             protocol: protocol_str(client_protocol),
                                         },
                                     );
-                                } else {
+                                } else if !self.quiet_output {
                                     println!("--- RESPONSE (Error) ---");
                                     println!("{}", status.message());
                                 }
@@ -2497,7 +3007,7 @@ impl TestRunner {
                                                 )
                                             };
 
-                                            if self.verbose {
+                                            if self.verbose && !self.quiet_output {
                                                 println!(
                                                     "[{}@{}] 🔍 gRPC error received: '{}'",
                                                     protocol_display(client_protocol),
@@ -2548,7 +3058,7 @@ impl TestRunner {
                                                 }
                                             }
                                         }
-                                    } else {
+                                    } else if !self.quiet_output {
                                         println!("--- RESPONSE (Error) ---");
                                         println!("{}", e);
                                     }
@@ -2678,12 +3188,12 @@ impl TestRunner {
                                     )
                                 });
 
-                                if effective_no_assert {
+                                if effective_no_assert && !self.quiet_output {
                                     println!("--- RESPONSE (Error) ---");
                                     if let Some(got) = got.as_deref() {
                                         println!("{}", got);
                                     }
-                                } else if self.verbose {
+                                } else if self.verbose && !self.quiet_output {
                                     if let Some(got) = got.as_deref() {
                                         println!(
                                             "[{}@{}] 🔍 gRPC error received: '{}'",
@@ -2783,12 +3293,11 @@ impl TestRunner {
                                     "Expected ERROR at line {}, but received success message or trailers",
                                     section_header_line(section.start_line)
                                 ));
-                                } else {
-                                    if let crate::grpc::client::StreamItem::Message(msg) = msg_item
-                                    {
-                                        println!("--- RESPONSE (Raw) ---");
-                                        println!("{}", runner_helpers::format_json_pretty(&msg));
-                                    }
+                                } else if !self.quiet_output
+                                    && let crate::grpc::client::StreamItem::Message(msg) = msg_item
+                                {
+                                    println!("--- RESPONSE (Raw) ---");
+                                    println!("{}", runner_helpers::format_json_pretty(&msg));
                                 }
                             }
                             None => {
@@ -2868,6 +3377,13 @@ impl TestRunner {
                     Ok(crate::grpc::client::StreamItem::Trailers(t)) => {
                         resp.trailers.extend(t);
                     }
+                    Ok(crate::grpc::client::StreamItem::PayloadMetrics {
+                        request_bytes,
+                        response_bytes,
+                    }) => {
+                        request_payload_bytes += request_bytes;
+                        response_payload_bytes += response_bytes;
+                    }
                     Err(status) => {
                         resp.error = Some(status.message().to_string());
                     }
@@ -2890,19 +3406,21 @@ impl TestRunner {
         );
         let grpc_duration = grpc_elapsed.as_millis() as u64;
         let grpc_duration_ns = grpc_elapsed.as_nanos() as u64;
-
         if !failure_reasons.is_empty() {
             if effective_write_mode
                 && !transport_failure
                 && let Some(resp) = captured_response
             {
-                return Ok(TestExecutionResult::pass(Some(grpc_duration))
+                let result = TestExecutionResult::pass(Some(grpc_duration))
                     .with_call_duration_ns(grpc_duration_ns)
+                    .with_payload_bytes(request_payload_bytes, response_payload_bytes)
                     .with_response(resp)
                     .with_grpc_status(grpc_status.unwrap_or(0))
                     .with_assertions(assertion_records)
                     .dialled(&client_address)
-                    .with_retried(retry_occurred));
+                    .with_retried(retry_occurred)
+                    .with_descriptor_capture(&descriptor_capture);
+                return Ok(result);
             }
 
             let kind = if transport_failure {
@@ -2915,6 +3433,7 @@ impl TestRunner {
                 Some(grpc_duration),
             )
             .with_call_duration_ns(grpc_duration_ns)
+            .with_payload_bytes(request_payload_bytes, response_payload_bytes)
             .with_failure_kind(kind)
             .with_assertions(assertion_records)
             .dialled(&client_address)
@@ -2925,11 +3444,12 @@ impl TestRunner {
             if let Some(resp) = captured_response {
                 result = result.with_response(resp);
             }
-            return Ok(result);
+            return Ok(result.with_descriptor_capture(&descriptor_capture));
         }
 
         let mut result = TestExecutionResult::pass(Some(grpc_duration))
             .with_call_duration_ns(grpc_duration_ns)
+            .with_payload_bytes(request_payload_bytes, response_payload_bytes)
             .with_grpc_status(grpc_status.unwrap_or(0))
             .with_assertions(assertion_records)
             .dialled(&client_address)
@@ -2937,7 +3457,7 @@ impl TestRunner {
         if !transport_failure && let Some(resp) = captured_response {
             result = result.with_response(resp);
         }
-        Ok(result)
+        Ok(result.with_descriptor_capture(&descriptor_capture))
     }
 
     pub fn validate_response(
@@ -2991,7 +3511,213 @@ impl TestRunner {
             .unwrap_or(false)
     }
 
+    fn http_stream_options(
+        document: &GctfDocument,
+        timeout_seconds: u64,
+    ) -> Result<Option<apif_http_transport::stream::HttpStreamOptions>, String> {
+        let options = document.get_options().unwrap_or_default();
+        let Some(format) = options.get("http_stream") else {
+            if options.contains_key("stream_limit_bytes") {
+                return Err("OPTIONS.stream_limit_bytes requires OPTIONS.http_stream".to_string());
+            }
+            return Ok(None);
+        };
+        let format = match format.trim().to_ascii_lowercase().as_str() {
+            "sse" => apif_http_transport::stream::StreamFormat::Sse,
+            "ndjson" => apif_http_transport::stream::StreamFormat::Ndjson,
+            _ => {
+                return Err(format!(
+                    "OPTIONS.http_stream must be `sse` or `ndjson`, got '{format}'"
+                ));
+            }
+        };
+        let has_explicit_timeout = document
+            .sections
+            .iter()
+            .any(|section| section.get_timeout().is_some_and(|timeout| timeout > 0))
+            || options
+                .get("timeout")
+                .is_some_and(|timeout| timeout.trim().parse::<u64>().is_ok_and(|value| value > 0));
+        if !has_explicit_timeout {
+            return Err(
+                "OPTIONS.http_stream requires a positive timeout in OPTIONS.timeout or #[timeout(...)]"
+                    .to_string(),
+            );
+        }
+        let retention_limit_bytes = options
+            .get("stream_limit_bytes")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| {
+                "OPTIONS.stream_limit_bytes must be a positive integer when OPTIONS.http_stream is set"
+                    .to_string()
+            })?;
+        Ok(Some(apif_http_transport::stream::HttpStreamOptions {
+            format,
+            deadline: std::time::Duration::from_secs(timeout_seconds),
+            retention_limit_bytes,
+        }))
+    }
+
     async fn run_http(
+        &self,
+        document: &GctfDocument,
+        variables: &mut HashMap<String, Value>,
+        chain_address: Option<&str>,
+    ) -> TestExecutionResult {
+        let Some((method, _)) = document.parse_http_endpoint() else {
+            return self.run_http_once(document, variables, chain_address).await;
+        };
+        let eventual = match Self::http_eventual_options(document, &method) {
+            Ok(options) => options,
+            Err(error) => {
+                return TestExecutionResult::fail(error, None)
+                    .with_failure_kind(FailureKind::Assertion);
+            }
+        };
+        let Some(eventual) = eventual else {
+            return self.run_http_once(document, variables, chain_address).await;
+        };
+
+        let started = tokio::time::Instant::now();
+        let Some(deadline) = started.checked_add(eventual.timeout) else {
+            return TestExecutionResult::fail(
+                "OPTIONS.eventually_timeout_ms is too large".to_string(),
+                None,
+            )
+            .with_failure_kind(FailureKind::Assertion);
+        };
+        let mut attempts = 0_u32;
+        let mut last_result = None;
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            attempts = attempts.saturating_add(1);
+            let mut attempt_variables = variables.clone();
+            match tokio::time::timeout_at(
+                deadline,
+                self.run_http_once(document, &mut attempt_variables, chain_address),
+            )
+            .await
+            {
+                Ok(result) if matches!(&result.status, TestExecutionStatus::Pass) => {
+                    *variables = attempt_variables;
+                    return Self::with_eventual_summary(result, attempts, started.elapsed());
+                }
+                Ok(result) if Self::is_http_assertion_failure(&result) => {
+                    last_result = Some(result);
+                }
+                Ok(result) => return result,
+                Err(_) => break,
+            }
+
+            let now = tokio::time::Instant::now();
+            if eventual.interval >= deadline.saturating_duration_since(now) {
+                tokio::time::sleep_until(deadline).await;
+                break;
+            }
+            let next_poll = now + eventual.interval;
+            tokio::time::sleep_until(next_poll).await;
+        }
+
+        let elapsed = started.elapsed();
+        match last_result {
+            Some(mut result) => {
+                if let TestExecutionStatus::Fail(message) = &result.status {
+                    result.status = TestExecutionStatus::Fail(format!(
+                        "{message}\nEventually check timed out after {attempts} attempts in {} ms",
+                        elapsed.as_millis()
+                    ));
+                }
+                Self::with_eventual_summary(result, attempts, elapsed)
+            }
+            None => TestExecutionResult::fail(
+                format!(
+                    "Eventually check timed out before an HTTP response after {attempts} attempts in {} ms",
+                    elapsed.as_millis()
+                ),
+                Some(elapsed.as_millis() as u64),
+            )
+            .with_failure_kind(FailureKind::Transport),
+        }
+    }
+
+    fn with_eventual_summary(
+        mut result: TestExecutionResult,
+        attempts: u32,
+        elapsed: std::time::Duration,
+    ) -> TestExecutionResult {
+        let summary = format!(
+            "Eventually check completed after {attempts} attempts in {} ms",
+            elapsed.as_millis()
+        );
+        result.call_duration_ms = Some(elapsed.as_millis() as u64);
+        result.retried = attempts > 1;
+        for assertion in &mut result.assertions {
+            if assertion.passed {
+                assertion.message = Some(summary.clone());
+            }
+        }
+        result
+    }
+
+    fn is_http_assertion_failure(result: &TestExecutionResult) -> bool {
+        result.http_status.is_some()
+            && matches!(&result.status, TestExecutionStatus::Fail(_))
+            && result.assertions.iter().any(|assertion| !assertion.passed)
+    }
+
+    fn http_eventual_options(
+        document: &GctfDocument,
+        method: &str,
+    ) -> Result<Option<HttpEventualOptions>, String> {
+        let options = document.get_options().unwrap_or_default();
+        let timeout = options.get("eventually_timeout_ms");
+        let interval = options.get("eventually_interval_ms");
+        let allow_unsafe = options.get("eventually_allow_unsafe");
+        if timeout.is_none() && interval.is_none() && allow_unsafe.is_none() {
+            return Ok(None);
+        }
+        let parse_positive = |name: &str, value: Option<&String>| {
+            value
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .filter(|value| *value > 0)
+                .ok_or_else(|| format!("OPTIONS.{name} must be a positive integer in milliseconds"))
+        };
+        let timeout_ms = parse_positive("eventually_timeout_ms", timeout)?;
+        let interval_ms = parse_positive("eventually_interval_ms", interval)?;
+        if allow_unsafe.is_some_and(|value| value.trim().parse::<bool>().is_err()) {
+            return Err("OPTIONS.eventually_allow_unsafe must be true or false".to_string());
+        }
+        if !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+            && allow_unsafe.and_then(|value| value.trim().parse::<bool>().ok()) != Some(true)
+        {
+            return Err(format!(
+                "eventual polling for {method} requires OPTIONS.eventually_allow_unsafe: true"
+            ));
+        }
+        let has_assertion = document.sections.iter().any(|section| {
+            !section.get_skip()
+                && match (&section.section_type, &section.content) {
+                    (SectionType::Asserts, SectionContent::Assertions(lines)) => !lines.is_empty(),
+                    (SectionType::Response, SectionContent::Json(_)) => true,
+                    (SectionType::Response, SectionContent::Single(text)) => !text.is_empty(),
+                    _ => false,
+                }
+        });
+        if !has_assertion {
+            return Err(
+                "eventual polling requires a non-empty RESPONSE or ASSERTS section".to_string(),
+            );
+        }
+        Ok(Some(HttpEventualOptions {
+            timeout: std::time::Duration::from_millis(timeout_ms),
+            interval: std::time::Duration::from_millis(interval_ms),
+        }))
+    }
+
+    async fn run_http_once(
         &self,
         document: &GctfDocument,
         variables: &mut HashMap<String, Value>,
@@ -3007,6 +3733,10 @@ impl TestRunner {
         };
 
         let timeout_seconds = Self::http_timeout_seconds(document, self.timeout_seconds);
+        let stream_options = match Self::http_stream_options(document, timeout_seconds) {
+            Ok(options) => options,
+            Err(error) => return TestExecutionResult::fail(error, None),
+        };
 
         let address = match &self.address_override {
             Some(a) => Some(a.clone()),
@@ -3014,7 +3744,11 @@ impl TestRunner {
                 .get_address(None)
                 .filter(|a| !a.trim().is_empty())
                 .or_else(|| chain_address.map(str::to_string))
-                .or_else(|| self.env_address.clone())
+                .or_else(|| {
+                    document
+                        .environment_address_for_transport(self.env_address.as_deref())
+                        .map(str::to_string)
+                })
                 .filter(|a| !a.trim().is_empty()),
         };
         let path = runner_helpers::interpolate_variables(&path, variables).unwrap_or(path);
@@ -3054,32 +3788,142 @@ impl TestRunner {
                     })
                 }
             });
-
         if self.dry_run {
             return TestExecutionResult::pass(Some(0));
         }
 
-        let sent = http::send(http::HttpCall {
-            method: method.clone(),
-            url: url.clone(),
-            headers,
-            body,
-            timeout: std::time::Duration::from_secs(timeout_seconds),
-            follow_redirects,
-        })
-        .await;
-        let answer = match sent {
-            Ok(answer) => answer,
-            Err(message) => {
-                return TestExecutionResult::fail(message, None)
+        let contract = match document
+            .get_options()
+            .and_then(|options| options.get("openapi").cloned())
+        {
+            Some(path) if !path.trim().is_empty() => {
+                let contract_path = std::path::Path::new(path.trim());
+                let contract_path = if contract_path.is_absolute() {
+                    contract_path.to_path_buf()
+                } else {
+                    std::path::Path::new(&document.file_path)
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join(contract_path)
+                };
+                match crate::application::openapi::OpenApiContract::load(&contract_path) {
+                    Ok(contract) => Some(contract),
+                    Err(error) => {
+                        return TestExecutionResult::fail(error, None)
+                            .with_failure_kind(FailureKind::Assertion);
+                    }
+                }
+            }
+            Some(_) => {
+                return TestExecutionResult::fail(
+                    "OPTIONS.openapi must name a local JSON or YAML document".to_string(),
+                    None,
+                )
+                .with_failure_kind(FailureKind::Assertion);
+            }
+            None => None,
+        };
+        let mut request_headers: HashMap<String, String> = headers.iter().cloned().collect();
+        if body.is_some()
+            && !request_headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("content-type"))
+            && let Some(body) = body.as_deref()
+        {
+            request_headers.insert(
+                "content-type".to_string(),
+                http::content_type_of(body).to_string(),
+            );
+        }
+        let request_body = body.as_deref().map(|text| {
+            let content_type = request_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.split(';').next().unwrap_or_default().trim());
+            if content_type.is_some_and(|content_type| {
+                content_type.eq_ignore_ascii_case("application/json")
+                    || content_type.to_ascii_lowercase().ends_with("+json")
+            }) {
+                serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
+            } else {
+                Value::String(text.to_string())
+            }
+        });
+
+        let answer = match crate::application::call::execute_call_with_http_options(
+            crate::application::call::CallInput {
+                endpoint: path.clone(),
+                address: address.clone(),
+                protocol: crate::application::call::CallProtocol::Http {
+                    method: method.clone(),
+                },
+                headers,
+                body: None,
+                http_raw_body: body,
+                http_raw_body_bytes: None,
+                follow_redirects,
+                grpc_options: None,
+                network_policy: self.target_policy.clone(),
+                timeout: std::time::Duration::from_secs(timeout_seconds),
+            },
+            apif_http_transport::HttpRequestOptions {
+                stream: stream_options,
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            crate::application::call::CallOutcome::Http(answer) => answer,
+            crate::application::call::CallOutcome::Failure(failure) => {
+                return TestExecutionResult::fail(failure.message, None)
                     .dialled(&Self::dialled_origin(address.as_deref(), &url))
                     .with_failure_kind(FailureKind::Transport);
             }
+            crate::application::call::CallOutcome::Grpc(_) => {
+                return TestExecutionResult::fail(
+                    "HTTP call returned a gRPC response".to_string(),
+                    None,
+                )
+                .with_failure_kind(FailureKind::Transport);
+            }
         };
+
+        match answer.stream_stop {
+            Some(apif_http_transport::stream::StreamStop::Deadline) => {
+                return TestExecutionResult::fail(
+                    "HTTP stream deadline exceeded".to_string(),
+                    Some(answer.duration_ms),
+                )
+                .with_failure_kind(FailureKind::Transport);
+            }
+            Some(apif_http_transport::stream::StreamStop::RetentionLimit) => {
+                let limit = stream_options.map_or(0, |options| options.retention_limit_bytes);
+                return TestExecutionResult::fail(
+                    format!("HTTP stream reached its {limit}-byte retention limit"),
+                    Some(answer.duration_ms),
+                )
+                .with_failure_kind(FailureKind::Transport);
+            }
+            Some(apif_http_transport::stream::StreamStop::Complete) | None => {}
+        }
 
         let mut failure_reasons: Vec<String> = Vec::new();
         let mut assertion_records: Vec<apif_state::AssertionRecord> = Vec::new();
         let trailers: HashMap<String, String> = HashMap::new();
+        if let Some(contract) = &contract
+            && let Err(error) =
+                contract.validate_exchange(&crate::application::openapi::HttpExchange {
+                    method: &method,
+                    path: &path,
+                    request_headers,
+                    request_body: request_body.as_ref(),
+                    response_status: answer.status,
+                    response_headers: answer.headers.clone(),
+                    response_body: &answer.body,
+                })
+        {
+            failure_reasons.push(error);
+        }
         let timing = AssertionTiming {
             elapsed_ms: answer.duration_ms,
             total_elapsed_ms: answer.duration_ms,
@@ -3274,6 +4118,9 @@ impl TestRunner {
         service: &str,
         method: &str,
     ) {
+        if self.quiet_output {
+            return;
+        }
         println!();
         println!("🔍 Dry-Run Preview: {}", document.file_path);
         println!("═══════════════════════════════════════════════════════════════");
@@ -3685,6 +4532,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_runner_redacts_request_header_secrets_from_responses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response_body = r#"{"token":"Bearer top-secret"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{response_body}",
+            response_body.len()
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+        });
+
+        let source = format!(
+            "--- ADDRESS ---\nhttp://{address}\n\n--- ENDPOINT ---\nGET /secret\n\n--- REQUEST_HEADERS ---\nAuthorization: Bearer top-secret\n\n--- RESPONSE ---\n{{}}\n"
+        );
+        let document = crate::parser::parse_content_with_recovery(&source, "secret.httf").document;
+        let policy = crate::application::target_policy::TargetPolicy::new(vec![]).unwrap();
+        let runner = TestRunner::new(false, 5, false, false, false, None)
+            .with_target_policy(policy)
+            .with_capture_exchange(true);
+        let mut variables = HashMap::new();
+        let result = runner.run_http(&document, &mut variables, None).await;
+
+        let response = result.captured_response.as_ref().unwrap();
+        assert_eq!(
+            response.messages,
+            vec![serde_json::json!({"token": "[REDACTED]"})]
+        );
+        assert!(!format!("{result:?}").contains("top-secret"));
+    }
+
+    #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn an_http_check_names_the_request_it_checked() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3714,6 +4596,409 @@ mod tests {
             result.assertions[0].endpoint.as_deref(),
             Some("GET /v1/users/7"),
         );
+    }
+
+    #[tokio::test]
+    async fn http_sse_options_expose_ordered_events_to_assertions() {
+        let result = run_http_stream(
+            "sse",
+            "text/event-stream",
+            "id: 7\nevent: update\ndata: first\n\nid: 8\ndata: second\n\n",
+            &[
+                ".[0].event == \"update\"",
+                ".[0].id == \"7\"",
+                ".[0].data == \"first\"",
+                ".[1].data == \"second\"",
+            ],
+            4096,
+        )
+        .await;
+
+        assert!(
+            matches!(result.status, TestExecutionStatus::Pass),
+            "{:?}",
+            result.status
+        );
+    }
+
+    #[tokio::test]
+    async fn http_ndjson_options_expose_records_to_assertions() {
+        let result = run_http_stream(
+            "ndjson",
+            "application/x-ndjson",
+            "{\"n\":1}\n{\"n\":2}\n",
+            &[".[0].n == 1", ".[1].n == 2"],
+            4096,
+        )
+        .await;
+
+        assert!(
+            matches!(result.status, TestExecutionStatus::Pass),
+            "{:?}",
+            result.status
+        );
+    }
+
+    #[tokio::test]
+    async fn an_http_stream_retention_limit_fails_the_test() {
+        let result = run_http_stream(
+            "ndjson",
+            "application/x-ndjson",
+            "{\"n\":12345}\n",
+            &[".[0].n == 12345"],
+            4,
+        )
+        .await;
+
+        let TestExecutionStatus::Fail(message) = result.status else {
+            panic!("a truncated stream cannot pass");
+        };
+        assert!(message.contains("4-byte retention limit"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_http_stream_requires_an_explicit_deadline() {
+        let document = crate::parser::parse_content_with_recovery(
+            "--- ENDPOINT ---\nGET http://127.0.0.1:1/stream\n\n--- OPTIONS ---\nhttp_stream: sse\nstream_limit_bytes: 1024\n",
+            "stream.httf",
+        )
+        .document;
+        let result = TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await;
+
+        let TestExecutionStatus::Fail(message) = result.status else {
+            panic!("a stream without an explicit deadline must not run");
+        };
+        assert!(message.contains("requires a positive timeout"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_http_contract_rejects_a_response_body_that_violates_its_schema() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("contract.yaml"),
+            "openapi: 3.1.0\ninfo:\n  title: Items\n  version: 1.0.0\npaths:\n  /v1/items/{id}:\n    get:\n      parameters:\n        - name: id\n          in: path\n          required: true\n          schema:\n            type: integer\n      responses:\n        '200':\n          description: ok\n          content:\n            application/json:\n              schema:\n                type: object\n                required: [id]\n                properties:\n                  id:\n                    type: integer\n",
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            tokio::io::AsyncWriteExt::write_all(
+                &mut socket,
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 14\r\nconnection: close\r\n\r\n{\"id\":\"wrong\"}",
+            )
+            .await
+            .unwrap();
+        });
+        let source = format!(
+            "--- ADDRESS ---\nhttp://{address}\n\n--- ENDPOINT ---\nGET /v1/items/7\n\n--- OPTIONS ---\nopenapi: contract.yaml\n"
+        );
+        let document = crate::parser::parse_content_with_recovery(
+            &source,
+            &directory.path().join("test.httf").to_string_lossy(),
+        )
+        .document;
+
+        let result = TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await;
+
+        let TestExecutionStatus::Fail(message) = result.status else {
+            panic!("a response that violates its contract must fail");
+        };
+        assert!(
+            message.contains("GET /v1/items/{id} response body"),
+            "{message}"
+        );
+        assert!(message.contains("/id"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_remote_contract_reference_is_rejected_before_the_http_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let contract = serde_json::json!({
+            "openapi": "3.1.0",
+            "info": {"title": "Remote", "version": "1"},
+            "paths": {
+                "/v1/items": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "description": "ok",
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "$ref": "https://example.invalid/item.json"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(directory.path().join("contract.json"), contract.to_string()).unwrap();
+        let source = "--- ADDRESS ---\nhttp://127.0.0.1:1\n\n--- ENDPOINT ---\nGET /v1/items\n\n--- OPTIONS ---\nopenapi: contract.json\n";
+        let document = crate::parser::parse_content_with_recovery(
+            source,
+            &directory.path().join("test.httf").to_string_lossy(),
+        )
+        .document;
+
+        let result = TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await;
+
+        let TestExecutionStatus::Fail(message) = result.status else {
+            panic!("remote references are unsupported");
+        };
+        assert!(message.contains("remote reference"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_eventual_http_assertion_retries_until_a_response_passes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for ready in [false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+                let body = serde_json::json!({"ready": ready}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let source = format!(
+            "--- ADDRESS ---\nhttp://{address}\n\n--- ENDPOINT ---\nGET /v1/status\n\n--- OPTIONS ---\neventually_timeout_ms: 1000\neventually_interval_ms: 10\n\n--- ASSERTS ---\n.ready == true\n"
+        );
+        let document = crate::parser::parse_content_with_recovery(&source, "status.httf").document;
+
+        let result = TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await;
+        if matches!(result.status, TestExecutionStatus::Pass) {
+            server.await.unwrap();
+        } else {
+            server.abort();
+        }
+
+        assert!(
+            matches!(result.status, TestExecutionStatus::Pass),
+            "{result:?}"
+        );
+        assert!(result.retried);
+        assert!(
+            result.assertions[0]
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("2 attempts"))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_eventual_http_assertion_reports_first_poll_success() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            tokio::io::AsyncWriteExt::write_all(
+                &mut socket,
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 14\r\nconnection: close\r\n\r\n{\"ready\":true}",
+            )
+            .await
+            .unwrap();
+        });
+        let source = format!(
+            "--- ADDRESS ---\nhttp://{address}\n\n--- ENDPOINT ---\nGET /v1/status\n\n--- OPTIONS ---\neventually_timeout_ms: 1000\neventually_interval_ms: 10\n\n--- ASSERTS ---\n.ready == true\n"
+        );
+        let document = crate::parser::parse_content_with_recovery(&source, "status.httf").document;
+
+        let result = TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await;
+        server.await.unwrap();
+
+        assert!(
+            matches!(result.status, TestExecutionStatus::Pass),
+            "{result:?}"
+        );
+        assert!(!result.retried);
+        assert!(
+            result.assertions[0]
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("1 attempts"))
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_eventual_timing_fails_before_the_http_call() {
+        let source = "--- ADDRESS ---\nhttp://127.0.0.1:1\n\n--- ENDPOINT ---\nGET /v1/status\n\n--- OPTIONS ---\neventually_timeout_ms: 0\neventually_interval_ms: 10\n\n--- ASSERTS ---\n.ready == true\n";
+        let document = crate::parser::parse_content_with_recovery(source, "status.httf").document;
+
+        let result = TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await;
+
+        let TestExecutionStatus::Fail(message) = result.status else {
+            panic!("zero eventual timeout is invalid");
+        };
+        assert!(message.contains("eventually_timeout_ms"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_zero_eventual_interval_fails_before_the_http_call() {
+        let source = "--- ADDRESS ---\nhttp://127.0.0.1:1\n\n--- ENDPOINT ---\nGET /v1/status\n\n--- OPTIONS ---\neventually_timeout_ms: 100\neventually_interval_ms: 0\n\n--- ASSERTS ---\n.ready == true\n";
+        let document = crate::parser::parse_content_with_recovery(source, "status.httf").document;
+
+        let result = TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await;
+
+        let TestExecutionStatus::Fail(message) = result.status else {
+            panic!("zero eventual interval is invalid");
+        };
+        assert!(message.contains("eventually_interval_ms"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_eventual_http_assertion_times_out_with_the_last_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = vec![0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+                let body = r#"{"ready":false}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let source = format!(
+            "--- ADDRESS ---\nhttp://{address}\n\n--- ENDPOINT ---\nGET /v1/status\n\n--- OPTIONS ---\neventually_timeout_ms: 80\neventually_interval_ms: 10\n\n--- ASSERTS ---\n.ready == true\n"
+        );
+        let document = crate::parser::parse_content_with_recovery(&source, "status.httf").document;
+
+        let result = TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await;
+        server.abort();
+
+        let TestExecutionStatus::Fail(message) = result.status else {
+            panic!("a permanently false assertion must time out");
+        };
+        assert!(
+            message.contains("Assertion failed: .ready == true"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Eventually check timed out after"),
+            "{message}"
+        );
+        assert!(message.contains("attempts in"), "{message}");
+    }
+
+    #[test]
+    fn eventual_checks_only_retry_failed_assertion_records() {
+        let mut extraction_failure =
+            TestExecutionResult::fail("Extraction failed".to_string(), None);
+        extraction_failure.http_status = Some(200);
+
+        assert!(!TestRunner::is_http_assertion_failure(&extraction_failure));
+    }
+
+    #[tokio::test]
+    async fn eventual_polling_rejects_unsafe_methods_without_explicit_opt_in() {
+        let source = "--- ADDRESS ---\nhttp://127.0.0.1:1\n\n--- ENDPOINT ---\nPOST /v1/status\n\n--- OPTIONS ---\neventually_timeout_ms: 100\neventually_interval_ms: 10\n\n--- ASSERTS ---\n.ready == true\n";
+        let document = crate::parser::parse_content_with_recovery(source, "status.httf").document;
+
+        let result = TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await;
+
+        let TestExecutionStatus::Fail(message) = result.status else {
+            panic!("POST must not be replayed without explicit opt-in");
+        };
+        assert!(message.contains("eventually_allow_unsafe"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_eventual_http_check_cancels_its_in_flight_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_started_tx, request_started_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            let _ = request_started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let source = format!(
+            "--- ADDRESS ---\nhttp://{address}\n\n--- ENDPOINT ---\nGET /v1/status\n\n--- OPTIONS ---\neventually_timeout_ms: 10000\neventually_interval_ms: 1\n\n--- ASSERTS ---\n.ready == true\n"
+        );
+        let document = crate::parser::parse_content_with_recovery(&source, "status.httf").document;
+        let runner = TestRunner::new(false, 5, false, false, false, None);
+        let task =
+            tokio::spawn(
+                async move { runner.run_http(&document, &mut HashMap::new(), None).await },
+            );
+
+        request_started_rx.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        server.abort();
+    }
+
+    async fn run_http_stream(
+        format: &str,
+        content_type: &str,
+        body: &str,
+        assertions: &[&str],
+        retention_limit_bytes: usize,
+    ) -> TestExecutionResult {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut request).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, response.as_bytes()).await;
+        });
+
+        let assertions = assertions.join("\n");
+        let source = format!(
+            "--- ADDRESS ---\nhttp://{address}\n\n--- ENDPOINT ---\nGET /stream\n\n--- OPTIONS ---\nhttp_stream: {format}\ntimeout: 5\nstream_limit_bytes: {retention_limit_bytes}\n\n--- ASSERTS ---\n{assertions}\n"
+        );
+        let document = crate::parser::parse_content_with_recovery(&source, "stream.httf").document;
+        TestRunner::new(false, 5, false, false, false, None)
+            .run_http(&document, &mut HashMap::new(), None)
+            .await
     }
 
     #[test]
@@ -3815,6 +5100,16 @@ mod tests {
 
     fn runner() -> TestRunner {
         TestRunner::new(false, 30, false, false, false, None)
+    }
+
+    #[test]
+    fn descriptor_capture_is_enabled_by_default_and_can_be_skipped() {
+        assert!(runner().capture_descriptor_sets);
+        assert!(
+            !runner()
+                .without_descriptor_capture()
+                .capture_descriptor_sets
+        );
     }
 
     fn parse(text: &str) -> crate::parser::GctfDocument {
@@ -3977,9 +5272,6 @@ mod tests {
     }
     use crate::polyfill::runtime;
     use serde_json::json;
-    use std::sync::Mutex;
-
-    static ENV_MUTEX: Mutex<()> = Mutex::new(());
 
     #[test]
     fn a_skipped_request_leaves_the_file_as_one_with_no_request() {
@@ -4193,19 +5485,10 @@ chat.ChatService/SendMessages
     }
 
     #[test]
-    fn parse_compression_option_fallback_to_env() {
-        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            std::env::set_var(crate::config::ENV_GRPCTESTIFY_COMPRESSION, "gzip");
-        }
-
+    fn parse_compression_option_rejects_invalid_value() {
         let mut options = crate::parser::OrderedStringMap::new();
         options.insert("compression".to_string(), "invalid".to_string());
         assert_eq!(runner_helpers::parse_compression_option(&options), None);
-
-        unsafe {
-            std::env::remove_var(crate::config::ENV_GRPCTESTIFY_COMPRESSION);
-        }
     }
 
     #[test]
@@ -4239,62 +5522,6 @@ chat.ChatService/SendMessages
             Path::new(&resolved),
             Path::new("tests/fixtures").join("certs").join("ca.crt")
         );
-    }
-
-    #[test]
-    fn tls_env_defaults_uses_grpctestify_prefix() {
-        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-
-        unsafe {
-            std::env::set_var(crate::config::ENV_GRPCTESTIFY_TLS_CA_FILE, "/tmp/ca.pem");
-            std::env::set_var(
-                crate::config::ENV_GRPCTESTIFY_TLS_CERT_FILE,
-                "/tmp/cert.pem",
-            );
-            std::env::set_var(crate::config::ENV_GRPCTESTIFY_TLS_KEY_FILE, "/tmp/key.pem");
-            std::env::set_var(crate::config::ENV_GRPCTESTIFY_TLS_SERVER_NAME, "localhost");
-        }
-
-        let defaults = runner_helpers::read_tls_env_defaults();
-        assert_eq!(defaults.get("ca_cert"), Some(&"/tmp/ca.pem".to_string()));
-        assert_eq!(
-            defaults.get("client_cert"),
-            Some(&"/tmp/cert.pem".to_string())
-        );
-        assert_eq!(
-            defaults.get("client_key"),
-            Some(&"/tmp/key.pem".to_string())
-        );
-        assert_eq!(defaults.get("server_name"), Some(&"localhost".to_string()));
-
-        unsafe {
-            std::env::remove_var(crate::config::ENV_GRPCTESTIFY_TLS_CA_FILE);
-            std::env::remove_var(crate::config::ENV_GRPCTESTIFY_TLS_CERT_FILE);
-            std::env::remove_var(crate::config::ENV_GRPCTESTIFY_TLS_KEY_FILE);
-            std::env::remove_var(crate::config::ENV_GRPCTESTIFY_TLS_SERVER_NAME);
-        }
-    }
-
-    #[test]
-    fn tls_env_defaults_ignores_empty_values() {
-        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-
-        unsafe {
-            std::env::set_var(crate::config::ENV_GRPCTESTIFY_TLS_CA_FILE, "");
-            std::env::set_var(crate::config::ENV_GRPCTESTIFY_TLS_CERT_FILE, "   ");
-            std::env::set_var(crate::config::ENV_GRPCTESTIFY_TLS_KEY_FILE, "");
-            std::env::set_var(crate::config::ENV_GRPCTESTIFY_TLS_SERVER_NAME, " ");
-        }
-
-        let defaults = runner_helpers::read_tls_env_defaults();
-        assert!(defaults.is_empty());
-
-        unsafe {
-            std::env::remove_var(crate::config::ENV_GRPCTESTIFY_TLS_CA_FILE);
-            std::env::remove_var(crate::config::ENV_GRPCTESTIFY_TLS_CERT_FILE);
-            std::env::remove_var(crate::config::ENV_GRPCTESTIFY_TLS_KEY_FILE);
-            std::env::remove_var(crate::config::ENV_GRPCTESTIFY_TLS_SERVER_NAME);
-        }
     }
 
     #[test]

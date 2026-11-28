@@ -1,0 +1,17 @@
+--- ADDRESS ---
+http://localhost:8080
+
+--- ENDPOINT ---
+POST /submit
+
+--- REQUEST ---
+name=Ada&age=36
+
+--- REQUEST_HEADERS ---
+content-type: text/plain
+
+--- RESPONSE ---
+accepted
+
+--- ASSERTS ---
+. == "accepted"

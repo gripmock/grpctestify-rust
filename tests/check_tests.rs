@@ -224,10 +224,7 @@ fn check_surfaces_advisory_optimizer_hints_in_json() {
     );
 }
 
-/// `--- HEADERS ---` (deprecated alias of `--- REQUEST_HEADERS ---`) must be
-/// flagged by `check` — this had zero regression coverage despite the
-/// warning mechanism (`GctfDocument::section_uses_deprecated_headers_alias`)
-/// already being wired into `check`/`inspect`/LSP.
+/// Deprecated section aliases fail validation.
 #[test]
 fn check_flags_deprecated_headers_section() {
     let dir = tempfile::tempdir().unwrap();
@@ -242,17 +239,13 @@ fn check_flags_deprecated_headers_section() {
         .args(["check", "--format", "json", &file.to_string_lossy()])
         .output()
         .expect("failed to run check");
-    let json = support::parse_json_stdout(&output);
-    assert!(
-        json.to_string().contains("DEPRECATED_SECTION"),
-        "expected a DEPRECATED_SECTION warning for HEADERS: {json}"
-    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success());
+    assert!(json.to_string().contains("Unknown section type: HEADERS"));
 }
 
-/// `fmt` must canonicalize `--- HEADERS ---` to `--- REQUEST_HEADERS ---`,
-/// and doing so a second time must be a no-op (idempotent).
 #[test]
-fn fmt_canonicalizes_deprecated_headers_section() {
+fn fmt_rejects_deprecated_headers_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("headers.gctf");
     std::fs::write(
@@ -265,23 +258,12 @@ fn fmt_canonicalizes_deprecated_headers_section() {
         .args(["fmt", "-w", &file.to_string_lossy()])
         .output()
         .expect("failed to run fmt -w");
-    assert!(write_once.status.success(), "{write_once:?}");
+    assert!(!write_once.status.success(), "{write_once:?}");
 
     let formatted = std::fs::read_to_string(&file).unwrap();
     assert!(
-        formatted.contains("--- REQUEST_HEADERS ---"),
-        "expected HEADERS to be canonicalized to REQUEST_HEADERS: {formatted}"
-    );
-    assert!(!formatted.contains("--- HEADERS ---"));
-
-    let check_after = support::cli_command()
-        .args(["fmt", &file.to_string_lossy()])
-        .output()
-        .expect("failed to run fmt (check mode)");
-    assert!(
-        check_after.status.success(),
-        "fmt is not idempotent after canonicalizing HEADERS: {:?}",
-        String::from_utf8_lossy(&check_after.stdout)
+        formatted.contains("--- HEADERS ---"),
+        "fmt must leave rejected input unchanged: {formatted}"
     );
 }
 
@@ -331,13 +313,8 @@ fn check_does_not_flag_non_matching_response_assertion() {
     );
 }
 
-/// `fmt` must canonicalize legacy kebab-case OPTIONS keys
-/// (`retry-delay`/`no-retry` → `retry_delay`/`no_retry`) and sort every
-/// OPTIONS key alphabetically — this already worked
-/// (`src/commands/fmt.rs::format_options_section`) but had no regression
-/// test anywhere.
 #[test]
-fn fmt_canonicalizes_legacy_options_keys_and_order() {
+fn fmt_rejects_legacy_options_keys_without_rewriting() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("options.gctf");
     std::fs::write(
@@ -350,33 +327,11 @@ fn fmt_canonicalizes_legacy_options_keys_and_order() {
         .args(["fmt", "-w", &file.to_string_lossy()])
         .output()
         .expect("failed to run fmt -w");
-    assert!(write_once.status.success(), "{write_once:?}");
+    assert!(!write_once.status.success(), "{write_once:?}");
 
     let formatted = std::fs::read_to_string(&file).unwrap();
-    assert!(!formatted.contains("retry-delay"));
-    assert!(!formatted.contains("no-retry"));
-    assert!(formatted.contains("retry_delay: 1.5"));
-    assert!(formatted.contains("no_retry: false"));
-
-    // Alphabetical: no_retry, retry, retry_delay, timeout.
-    let options_start = formatted.find("--- OPTIONS ---").unwrap();
-    let no_retry_pos = formatted[options_start..].find("no_retry").unwrap();
-    let retry_pos = formatted[options_start..].find("retry:").unwrap();
-    let retry_delay_pos = formatted[options_start..].find("retry_delay").unwrap();
-    let timeout_pos = formatted[options_start..].find("timeout").unwrap();
-    assert!(no_retry_pos < retry_pos);
-    assert!(retry_pos < retry_delay_pos);
-    assert!(retry_delay_pos < timeout_pos);
-
-    let check_after = support::cli_command()
-        .args(["fmt", &file.to_string_lossy()])
-        .output()
-        .expect("failed to run fmt (check mode)");
-    assert!(
-        check_after.status.success(),
-        "fmt is not idempotent after canonicalizing OPTIONS: {:?}",
-        String::from_utf8_lossy(&check_after.stdout)
-    );
+    assert!(formatted.contains("retry-delay: 1.5"));
+    assert!(formatted.contains("no-retry: false"));
 }
 
 /// A duplicate key in a KV section (OPTIONS/TLS/PROTO/REQUEST_HEADERS) used

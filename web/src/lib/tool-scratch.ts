@@ -11,10 +11,6 @@ export function keep<T>(key: string, value: T): void {
   kept.set(key, value);
 }
 
-export function forgetScratch(): void {
-  kept.clear();
-}
-
 export function useKept<T>(
   key: string,
   initial: () => T,

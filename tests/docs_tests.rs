@@ -60,6 +60,50 @@ users.UserService/GetUser
 }
 
 #[test]
+fn docs_discovers_test_families_but_not_request_files() {
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    std::fs::write(
+        dir.path().join("grpc.gctf"),
+        "--- ENDPOINT ---\nusers.UserService/GetUser\n\n--- REQUEST ---\n{}\n\n--- RESPONSE ---\n{}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("http.httf"),
+        "--- ADDRESS ---\nhttps://api.example.test\n\n--- ENDPOINT ---\nGET /from-httf\n\n--- ASSERTS ---\n@status() == 200\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("mixed.apif"),
+        "--- ADDRESS ---\nhttps://api.example.test\n\n--- ENDPOINT ---\nGET /from-apif\n\n--- ASSERTS ---\n@status() == 200\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("request.http"), "GET /not-documented\n").unwrap();
+    std::fs::write(dir.path().join("request.rest"), "GET /not-documented\n").unwrap();
+
+    let out_dir = dir.path().join("docs-out");
+    let output = run_cli(&[
+        "docs",
+        &dir.path().to_string_lossy(),
+        "--output",
+        &out_dir.to_string_lossy(),
+    ]);
+    assert!(
+        output.status.success(),
+        "docs command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let pages = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(pages.contains("users.UserService/GetUser"));
+    assert!(pages.contains("GET /from-httf"));
+    assert!(pages.contains("GET /from-apif"));
+    assert!(!pages.contains("/not-documented"));
+}
+
+#[test]
 fn docs_renders_mermaid_diagram_for_multi_document_chain() {
     let dir = tempfile::tempdir().expect("failed to create temp dir");
     let file = dir.path().join("chain.gctf");
@@ -266,14 +310,6 @@ fn cli_reference_lists_every_command() {
     );
 }
 
-/// Docs must not teach the deprecated plugin spellings. `@uuid`, `@email`,
-/// `@ip`, `@url`, `@timestamp` and `@empty` still work, but `check` reports
-/// `SEM_D001` for them and `fmt --write` rewrites them to the `is_*` names —
-/// so a snippet using them hands the reader code the tool immediately edits.
-/// The API reference taught all five, and `basic-concepts.md` — the
-/// introduction — used `@uuid` too.
-///
-/// Prose *about* the deprecation is fine; this only inspects ```gctf blocks.
 /// The HTTP family's own snippets, by its own rules: `GET /v1/users` is an
 /// endpoint here and a parse error in a `.gctf`.
 #[test]

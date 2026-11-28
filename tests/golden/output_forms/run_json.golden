@@ -1,18 +1,36 @@
 {
-  "total": 2,
-  "passed": 1,
-  "failed": 1,
-  "skipped": 0,
-  "results": [
+  "format": "grpctestify-report",
+  "schema_version": 1,
+  "summary": {
+    "total": 4,
+    "passed": 1,
+    "failed": 3,
+    "skipped": 0,
+    "duration_ms": 0
+  },
+  "tests": [
     {
+      "id": "<TMPDIR>/a_pass.gctf",
       "name": "<TMPDIR>/a_pass.gctf",
       "family": "gctf",
-      "status": "Pass",
+      "outcome": "passed",
+      "failure_kind": null,
       "duration_ms": 0,
       "call_duration_ms": 0,
       "error_message": null,
-      "execution_time": <EPOCH_S>,
-      "assertions": [
+      "metadata": {
+        "name": null,
+        "summary": null,
+        "owner": null
+      },
+      "steps": [
+        {
+          "address": "127.0.0.1:<PORT>",
+          "duration_ms": 0,
+          "passed": true
+        }
+      ],
+      "assertion_diagnostics": [
         {
           "line": 11,
           "expression": ".status == \"SERVING\"",
@@ -21,7 +39,7 @@
           "endpoint": "grpc.health.v1.Health/Check"
         }
       ],
-      "exchange": {
+      "captured_exchange": {
         "headers": {
           "content-type": "application/grpc",
           "date": "<HTTP_DATE>"
@@ -36,7 +54,9 @@
         ],
         "truncated": false
       },
+      "retried": false,
       "document_durations_ms": [0],
+      "row_params": [],
       "config_summary": {
         "sections": [
           "ADDRESS",
@@ -48,14 +68,27 @@
       }
     },
     {
+      "id": "<TMPDIR>/b_fail.gctf",
       "name": "<TMPDIR>/b_fail.gctf",
       "family": "gctf",
-      "status": "Fail",
+      "outcome": "failed",
+      "failure_kind": "assertion_failure",
       "duration_ms": 0,
       "call_duration_ms": 0,
       "error_message": "Validation failed:\n  - Assertion failed at line 10 (assertion at line 11): Assertion failed: .status == \"NOT_SERVING\" (Values: \"SERVING\" vs \"NOT_SERVING\")\n  -     Expected: == \"NOT_SERVING\"\n    Actual:   \"SERVING\"",
-      "execution_time": <EPOCH_S>,
-      "assertions": [
+      "metadata": {
+        "name": null,
+        "summary": null,
+        "owner": null
+      },
+      "steps": [
+        {
+          "address": "127.0.0.1:<PORT>",
+          "duration_ms": 0,
+          "passed": false
+        }
+      ],
+      "assertion_diagnostics": [
         {
           "line": 11,
           "expression": ".status == \"NOT_SERVING\"",
@@ -67,7 +100,7 @@
           "actual": "\"SERVING\""
         }
       ],
-      "exchange": {
+      "captured_exchange": {
         "headers": {
           "content-type": "application/grpc",
           "date": "<HTTP_DATE>"
@@ -82,7 +115,9 @@
         ],
         "truncated": false
       },
+      "retried": false,
       "document_durations_ms": [0],
+      "row_params": [],
       "config_summary": {
         "sections": [
           "ADDRESS",
@@ -92,17 +127,111 @@
         ],
         "chain_steps": 1
       }
+    },
+    {
+      "id": "<TMPDIR>/c_rich_fail.gctf",
+      "name": "chained report failure",
+      "family": "gctf",
+      "outcome": "failed",
+      "failure_kind": "assertion_failure",
+      "duration_ms": 0,
+      "call_duration_ms": 0,
+      "error_message": "Validation failed:\n  - Assertion failed at line 27 (assertion at line 28): Assertion failed: .status == \"NOT_SERVING\" (Values: \"SERVING\" vs \"NOT_SERVING\")\n  -     Expected: == \"NOT_SERVING\"\n    Actual:   \"SERVING\"",
+      "metadata": {
+        "name": "chained report failure",
+        "summary": "Exercises shared report details",
+        "tags": [
+          "reports",
+          "regression"
+        ],
+        "owner": "report-team",
+        "links": [
+          "https://example.test/report"
+        ]
+      },
+      "steps": [
+        {
+          "address": "127.0.0.1:<PORT>",
+          "duration_ms": 0,
+          "passed": true
+        },
+        {
+          "address": "127.0.0.1:<PORT>",
+          "duration_ms": 0,
+          "passed": false
+        }
+      ],
+      "assertion_diagnostics": [
+        {
+          "line": 19,
+          "expression": ".status == \"SERVING\"",
+          "passed": true,
+          "elapsed_ms": 0,
+          "endpoint": "grpc.health.v1.Health/Check"
+        },
+        {
+          "line": 28,
+          "expression": ".status == \"NOT_SERVING\"",
+          "passed": false,
+          "elapsed_ms": 0,
+          "message": "Assertion failed: .status == \"NOT_SERVING\" (Values: \"SERVING\" vs \"NOT_SERVING\")",
+          "endpoint": "grpc.health.v1.Health/Check",
+          "expected": "== \"NOT_SERVING\"",
+          "actual": "\"SERVING\""
+        }
+      ],
+      "captured_exchange": {
+        "headers": {
+          "content-type": "application/grpc",
+          "date": "<HTTP_DATE>"
+        },
+        "trailers": {
+          "grpc-status": "0"
+        },
+        "response": [
+          {
+            "status": "SERVING"
+          }
+        ],
+        "truncated": false
+      },
+      "retried": false,
+      "document_durations_ms": [0],
+      "row_params": [],
+      "config_summary": {
+        "sections": [
+          "META",
+          "ADDRESS",
+          "ENDPOINT",
+          "REQUEST",
+          "ASSERTS"
+        ],
+        "chain_steps": 2
+      }
+    },
+    {
+      "id": "<TMPDIR>/d_execution_error.gctf",
+      "name": "<TMPDIR>/d_execution_error.gctf",
+      "family": "gctf",
+      "outcome": "failed",
+      "failure_kind": "execution_error",
+      "duration_ms": 0,
+      "call_duration_ms": null,
+      "error_message": "Execution error: Could not reach 127.0.0.1:<PORT>: Connection refused (os error 61)",
+      "metadata": {
+        "name": null,
+        "summary": null,
+        "owner": null
+      },
+      "steps": [],
+      "assertion_diagnostics": [],
+      "captured_exchange": null,
+      "retried": false,
+      "document_durations_ms": [0],
+      "row_params": [],
+      "config_summary": {}
     }
   ],
-  "metrics": {
-    "total_duration_ms": 0,
-    "start_time": <EPOCH_S>,
-    "end_time": 0,
-    "rpc_calls": 2,
-    "total_rpc_ms": 0,
-    "sum_test_ms": 0,
-    "parallel_jobs": 1
-  },
   "report_context": {
     "tool": "grpctestify",
     "version":"<VERSION>",

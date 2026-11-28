@@ -2,6 +2,7 @@ use super::proxy::ProxyEnv;
 use crate::config::{GrpcClientConfig, TlsConfig};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 use tokio::sync::RwLock;
@@ -10,8 +11,10 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ChannelCacheKey {
     address: String,
+    authority: Option<String>,
     timeout_seconds: u64,
-    tls_config: Option<TlsConfig>,
+    tls_config: Option<std::sync::Arc<TlsConfig>>,
+    resolved_addresses: Option<std::sync::Arc<Vec<SocketAddr>>>,
     connection_id: u64,
 }
 
@@ -66,8 +69,10 @@ pub async fn create_channel(config: &GrpcClientConfig) -> Result<Channel> {
 
     let cache_key = ChannelCacheKey {
         address: config.address.clone(),
+        authority: config.authority.clone(),
         timeout_seconds: config.timeout_seconds,
         tls_config: config.tls_config.clone(),
+        resolved_addresses: config.resolved_addresses.clone(),
         connection_id: config.connection_id,
     };
 
@@ -105,10 +110,22 @@ pub async fn create_channel(config: &GrpcClientConfig) -> Result<Channel> {
 fn tune(
     endpoint: tonic::transport::Endpoint,
     config: &GrpcClientConfig,
-) -> tonic::transport::Endpoint {
-    endpoint
+) -> Result<tonic::transport::Endpoint> {
+    let endpoint = if let Some(authority) = &config.authority {
+        let origin = authority_origin(authority, config.tls_config.is_some())?;
+        endpoint.origin(origin)
+    } else {
+        endpoint
+    };
+    Ok(endpoint
         .timeout(Duration::from_secs(config.timeout_seconds))
-        .connect_timeout(Duration::from_secs(5))
+        .connect_timeout(Duration::from_secs(5)))
+}
+
+fn authority_origin(authority: &str, tls: bool) -> Result<tonic::transport::Uri> {
+    format!("{}://{authority}", if tls { "https" } else { "http" })
+        .parse()
+        .context("Invalid gRPC authority")
 }
 
 fn endpoint_uri(address: &str, scheme: &str) -> String {
@@ -134,25 +151,25 @@ async fn create_tls_channel(config: &GrpcClientConfig, tls_config: &TlsConfig) -
     }
     let endpoint = Channel::from_shared(endpoint_uri(&config.address, "https"))
         .context("Invalid address format")?;
-    let endpoint = tune(endpoint, config);
+    let endpoint = tune(endpoint, config)?;
     if tls_config.insecure_skip_verify {
         tracing::warn!(
             "SECURITY WARNING: TLS certificate verification is disabled (insecure_skip_verify=true)."
         );
-        return Ok(endpoint
+        let endpoint = endpoint
             .tls_config_with_verifier(tls, insecure::danger_accept_any_server_cert())
-            .context("Failed to configure TLS (insecure)")?
-            .connect_lazy());
+            .context("Failed to configure TLS (insecure)")?;
+        return connect(endpoint, config).await;
     }
     if let Some(ca_path) = &tls_config.ca_cert_path {
         tls = tls.ca_certificate(Certificate::from_pem(
             std::fs::read_to_string(ca_path).context("Failed to read CA certificate")?,
         ));
     }
-    Ok(endpoint
+    let endpoint = endpoint
         .tls_config(tls)
-        .context("Failed to configure TLS")?
-        .connect_lazy())
+        .context("Failed to configure TLS")?;
+    connect(endpoint, config).await
 }
 
 mod insecure {
@@ -210,7 +227,34 @@ mod insecure {
 async fn create_plaintext_channel(config: &GrpcClientConfig) -> Result<Channel> {
     let endpoint = Channel::from_shared(endpoint_uri(&config.address, "http"))
         .context("Invalid address format")?;
-    Ok(tune(endpoint, config).connect_lazy())
+    connect(tune(endpoint, config)?, config).await
+}
+
+async fn connect(
+    endpoint: tonic::transport::Endpoint,
+    config: &GrpcClientConfig,
+) -> Result<Channel> {
+    let Some(addresses) = &config.resolved_addresses else {
+        return Ok(endpoint.connect_lazy());
+    };
+    if addresses.is_empty() {
+        anyhow::bail!("resolved target has no addresses");
+    }
+    let addresses = addresses.clone();
+    let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let connector = tower::service_fn(move |_| {
+        let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % addresses.len();
+        let address = addresses[index];
+        async move {
+            tokio::net::TcpStream::connect(address)
+                .await
+                .map(hyper_util::rt::TokioIo::new)
+        }
+    });
+    endpoint
+        .connect_with_connector(connector)
+        .await
+        .context("failed to connect to a validated target address")
 }
 
 #[cfg(test)]
@@ -220,10 +264,43 @@ mod tests {
     fn cache_key_of(connection_id: u64) -> ChannelCacheKey {
         ChannelCacheKey {
             address: "localhost:50051".to_string(),
+            authority: None,
             timeout_seconds: 30,
             tls_config: None,
+            resolved_addresses: None,
             connection_id,
         }
+    }
+
+    #[test]
+    fn authority_origin_keeps_the_requested_host_independent_of_tls() {
+        let origin = authority_origin("api.example.test", true).expect("authority URI");
+
+        assert_eq!(
+            origin.authority().map(|value| value.as_str()),
+            Some("api.example.test")
+        );
+        assert_eq!(origin.scheme_str(), Some("https"));
+    }
+
+    #[test]
+    fn authority_separates_cached_channels() {
+        let plain = cache_key_of(0);
+        let mut overridden = plain.clone();
+        overridden.authority = Some("api.example.test".to_string());
+
+        assert_ne!(plain, overridden);
+    }
+
+    #[test]
+    fn tune_rejects_an_invalid_authority() {
+        let config = GrpcClientConfig {
+            authority: Some("not an authority".to_string()),
+            ..Default::default()
+        };
+        let endpoint = Channel::from_static("http://localhost:50051");
+
+        assert!(tune(endpoint, &config).is_err());
     }
 
     fn dummy_channel() -> Channel {
@@ -269,10 +346,10 @@ mod tests {
     async fn insecure_skip_verify_builds_channel() {
         let config = GrpcClientConfig {
             address: "localhost:50051".to_string(),
-            tls_config: Some(TlsConfig {
+            tls_config: Some(std::sync::Arc::new(TlsConfig {
                 insecure_skip_verify: true,
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
         let result = create_tls_channel(&config, config.tls_config.as_ref().unwrap()).await;
@@ -287,11 +364,11 @@ mod tests {
     async fn insecure_skip_verify_ignores_ca_path() {
         let config = GrpcClientConfig {
             address: "localhost:50051".to_string(),
-            tls_config: Some(TlsConfig {
+            tls_config: Some(std::sync::Arc::new(TlsConfig {
                 insecure_skip_verify: true,
                 ca_cert_path: Some("/nonexistent/ca.pem".to_string()),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
         let result = create_tls_channel(&config, config.tls_config.as_ref().unwrap()).await;
@@ -302,10 +379,33 @@ mod tests {
     async fn secure_tls_channel_builds() {
         let config = GrpcClientConfig {
             address: "localhost:50051".to_string(),
-            tls_config: Some(TlsConfig::default()),
+            tls_config: Some(std::sync::Arc::new(TlsConfig::default())),
             ..Default::default()
         };
         let result = create_tls_channel(&config, config.tls_config.as_ref().unwrap()).await;
         assert!(result.is_ok(), "default TLS channel should build");
+    }
+
+    #[tokio::test]
+    async fn grpc_channel_connects_only_to_the_pre_resolved_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let config = GrpcClientConfig {
+            address: format!("pinned.invalid:{}", address.port()),
+            connection_id: 741,
+            resolved_addresses: Some(std::sync::Arc::new(vec![address])),
+            ..Default::default()
+        };
+
+        let channel = create_channel(&config).await.expect("pinned channel");
+        let (accepted, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("connection deadline")
+            .expect("accepted connection");
+
+        drop(accepted);
+        drop(channel);
     }
 }

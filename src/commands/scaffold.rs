@@ -156,8 +156,9 @@ async fn load_via_reflection(args: &ScaffoldArgs, service: &str) -> Result<Descr
 
     let config = GrpcClientConfig {
         address,
+        authority: None,
         timeout_seconds: 30,
-        tls_config,
+        tls_config: tls_config.map(std::sync::Arc::new),
         proto_config: None,
         metadata: None,
         target_service: Some(service.to_string()),
@@ -165,6 +166,7 @@ async fn load_via_reflection(args: &ScaffoldArgs, service: &str) -> Result<Descr
         connection_id: 0,
         protocol: args.protocol.parse::<WireProtocol>().unwrap_or_default(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        resolved_addresses: None,
     };
 
     eprintln!("Connecting to {} for reflection...", config.address);

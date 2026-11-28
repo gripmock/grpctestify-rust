@@ -2,7 +2,6 @@ pub mod assertions;
 pub mod builder;
 pub mod content_parser;
 pub mod core;
-pub mod deprecations;
 pub mod document_splitter;
 pub mod error_recovery;
 pub mod json_mod;
@@ -11,7 +10,7 @@ pub mod ternary;
 pub mod ternary_ast;
 pub mod validator;
 
-pub use apif_ast::{assertion_ast, ast, gctf_tokenizer, tokenizer};
+pub use apif_ast::{assertion_ast, ast, gctf_tokenizer, text_scanner, tokenizer};
 
 pub use apif_ast::{
     AssertionExpr, BinaryOp, DEPRECATED_KEBAB_CASE_KEYS, Expr, FileMeta, GctfAttribute,
@@ -28,7 +27,6 @@ pub use core::{
     ParseDiagnostics, parse_gctf, parse_gctf_from_str, parse_gctf_with_diagnostics, serialize_gctf,
     serialize_gctf_as_written,
 };
-pub use deprecations::detect_deprecations;
 pub use document_splitter::split_sections_by_boundary;
 pub use error_recovery::{ErrorRecoveryResult, parse_content_with_recovery, parse_with_recovery};
 pub use ternary::{process_extract_value, ternary_to_jq};

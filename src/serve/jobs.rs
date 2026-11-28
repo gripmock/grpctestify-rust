@@ -212,7 +212,6 @@ pub async fn create_job(
     if req.paths.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "No files to run".to_string()));
     }
-
     let mut files = Vec::with_capacity(req.paths.len());
     for rel in &req.paths {
         reject_traversal(rel)?;
@@ -1058,22 +1057,13 @@ pub(crate) async fn run_with_retries_capturing(
     max_retries: u32,
     retry_delay: f64,
 ) -> anyhow::Result<(crate::execution::runner::TestExecutionResult, Vars)> {
-    let mut attempt = 0u32;
-    loop {
-        let outcome = runner
-            .run_chain(document, vars.clone().unwrap_or_default())
-            .await;
-        let retryable = outcome
-            .as_ref()
-            .is_ok_and(|(result, _)| crate::commands::run::should_retry_result(result));
-        if !retryable || attempt >= max_retries {
-            return outcome;
-        }
-        attempt += 1;
-        if retry_delay > 0.0 {
-            tokio::time::sleep(std::time::Duration::from_secs_f64(retry_delay)).await;
-        }
-    }
+    crate::execution::retry::with_retries(
+        max_retries,
+        retry_delay,
+        || runner.run_chain(document, vars.clone().unwrap_or_default()),
+        |(result, _)| crate::application::test_workflow::batch::should_retry_result(result),
+    )
+    .await
 }
 
 pub(crate) fn retry_plan(document: &crate::parser::GctfDocument) -> (u32, f64) {
@@ -1143,6 +1133,10 @@ fn documents_of(event: &Value) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+fn steps_of(event: &Value) -> Vec<apif_state::TestStepResult> {
+    serde_json::from_value(event["steps"].clone()).unwrap_or_default()
+}
+
 fn config_of(event: &Value) -> apif_state::ConfigSummary {
     serde_json::from_value(event["config"].clone()).unwrap_or_default()
 }
@@ -1178,6 +1172,7 @@ fn result_for(rel: &str, event: &Value, duration_ms: u64) -> apif_state::TestRes
             let mut result = apif_state::TestResult::pass(rel, duration_ms, call_ms);
             result.assertions = assertions_of(event);
             result.document_durations_ms = documents_of(event);
+            result.steps = steps_of(event);
             result.config_summary = config_of(event);
             result.meta = meta_of(event);
             result
@@ -1197,6 +1192,7 @@ fn result_for(rel: &str, event: &Value, duration_ms: u64) -> apif_state::TestRes
             );
             result.assertions = assertions_of(event);
             result.document_durations_ms = documents_of(event);
+            result.steps = steps_of(event);
             result.config_summary = config_of(event);
             result.meta = meta_of(event);
             result.exchange = exchange_of(event);
@@ -1339,6 +1335,9 @@ async fn run_one(
             }
             if !result.document_durations_ms.is_empty() {
                 event["documents"] = json!(result.document_durations_ms);
+            }
+            if !result.steps.is_empty() {
+                event["steps"] = json!(result.steps);
             }
             if !result.extracted.is_empty() {
                 event["extracted"] = json!(result.extracted);
@@ -1616,6 +1615,24 @@ mod tests {
     }
 
     #[test]
+    fn a_result_restores_step_addresses_and_verdicts() {
+        let event = json!({
+            "event": "test_fail",
+            "testId": "checkout.apif",
+            "steps": [{"address":"http://localhost:8080","duration_ms":31,"passed":true},{"address":"grpc.local:4770","duration_ms":12,"passed":false}],
+        });
+        let result = result_for("checkout.apif", &event, 43);
+        assert_eq!(result.steps.len(), 2);
+        assert_eq!(
+            result.steps[0].address.as_deref(),
+            Some("http://localhost:8080")
+        );
+        assert!(result.steps[0].passed);
+        assert_eq!(result.steps[1].address.as_deref(), Some("grpc.local:4770"));
+        assert!(!result.steps[1].passed);
+    }
+
+    #[test]
     fn a_stopped_chain_keeps_the_steps_that_ran() {
         let event = json!({
             "event": "test_fail",
@@ -1766,6 +1783,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         })
     }
 

@@ -42,78 +42,37 @@ pub fn from_str(json_str: &str) -> Result<Value, anyhow::Error> {
 
 fn tokenize_strip_comments(input: &str) -> (String, usize) {
     let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    let mut depth: usize = 0;
     let mut max_depth: usize = 0;
 
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' | '\'' => {
-                let quote = ch;
-                out.push(ch);
-                while let Some(c) = chars.next() {
-                    out.push(c);
-                    if c == '\\' {
-                        if let Some(escaped) = chars.next() {
-                            out.push(escaped);
-                        }
-                    } else if c == quote {
-                        break;
-                    }
+    for item in apif_ast::text_scanner::TextScanner::new(
+        input,
+        apif_ast::text_scanner::CommentRules {
+            hash: true,
+            slash_slash: true,
+            block: true,
+        },
+    ) {
+        match item.state {
+            apif_ast::text_scanner::TextState::InComment => {
+                if item.ch == '\n' {
+                    out.push(item.ch);
                 }
             }
-            '/' => {
-                if let Some(kind) = chars.next_if_map(|next| match next {
-                    '/' | '*' => Ok(next),
-                    _ => Err(next),
-                }) {
-                    if kind == '/' {
-                        for c in chars.by_ref() {
-                            if c == '\n' {
-                                out.push(c);
-                                break;
-                            }
-                        }
-                    } else {
-                        loop {
-                            match chars.next() {
-                                Some('*') => {
-                                    if chars.next_if_eq(&'/').is_some() {
-                                        break;
-                                    }
-                                }
-                                Some(c) if c == '\n' => {
-                                    out.push(c);
-                                }
-                                Some(_) => {}
-                                None => break,
-                            }
-                        }
-                    }
-                } else {
-                    out.push(ch)
+            apif_ast::text_scanner::TextState::InString => out.push(item.ch),
+            apif_ast::text_scanner::TextState::InCode => {
+                if matches!(item.ch, '{' | '[') {
+                    max_depth = max_depth.max(item.bracket_depth);
                 }
-            }
-            '#' => {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        out.push(c);
-                        break;
-                    }
+                if item.ch == '_'
+                    && out.chars().next_back().is_some_and(|c| c.is_ascii_digit())
+                    && input[item.position + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit())
+                {
+                    continue;
                 }
-            }
-            '_' if out.chars().next_back().is_some_and(|c| c.is_ascii_digit())
-                && chars.peek().is_some_and(|c| c.is_ascii_digit()) => {}
-            c => {
-                match c {
-                    '{' | '[' => {
-                        depth += 1;
-                        max_depth = max_depth.max(depth);
-                    }
-                    '}' | ']' => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                out.push(c);
+                out.push(item.ch);
             }
         }
     }

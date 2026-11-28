@@ -1,0 +1,11 @@
+--- ENDPOINT ---
+example.Service/Check
+
+--- REQUEST ---
+{}
+
+--- RESPONSE ---
+{"status": 200}
+
+--- ASSERTS ---
+.status == 200

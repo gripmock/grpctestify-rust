@@ -20,15 +20,21 @@ impl CallClientFactory for GrpcClientFactory {
     async fn create_client(&self, config: &CallClientConfig) -> Result<Box<dyn CallClient>> {
         let grpc_config = GrpcClientConfig {
             address: config.address.clone(),
+            authority: None,
             timeout_seconds: config.timeout_seconds,
-            tls_config: config.tls.as_ref().map(convert_tls),
+            tls_config: config
+                .tls
+                .as_ref()
+                .map(convert_tls)
+                .map(std::sync::Arc::new),
             proto_config: None,
-            metadata: config.metadata.clone(),
+            metadata: config.metadata.clone().map(std::sync::Arc::new),
             target_service: None,
             compression: crate::config::compression_from_env(),
             connection_id: 0,
             protocol: WireProtocol::Grpc,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            resolved_addresses: None,
         };
 
         let client = GrpcClient::new(grpc_config).await?;
@@ -64,13 +70,15 @@ impl CallClient for GrpcCallClient {
         anyhow::ensure!(parts.len() == 2, "invalid endpoint format: {}", endpoint);
         let (full_service, method_name) = (parts[0].to_string(), parts[1].to_string());
 
-        let request_stream: Pin<Box<dyn futures::Stream<Item = Value> + Send>> = match request {
+        let request_stream: Pin<
+            Box<dyn futures::Stream<Item = crate::grpc::RequestPayload> + Send>,
+        > = match request {
             CallRequest::Unary(val) => {
                 let (tx, rx) = mpsc::channel(1);
-                tx.send(val).await.ok();
+                tx.send(crate::grpc::RequestPayload::Json(val)).await.ok();
                 Box::pin(ReceiverStream::new(rx))
             }
-            CallRequest::Streaming(s) => s,
+            CallRequest::Streaming(s) => Box::pin(s.map(crate::grpc::RequestPayload::Json)),
         };
 
         let (_headers, stream) = self
@@ -78,13 +86,16 @@ impl CallClient for GrpcCallClient {
             .call_stream(&full_service, &method_name, request_stream, None)
             .await?;
 
-        Ok(Box::pin(stream.map(|item| match item {
-            Ok(StreamItem::Message(msg)) => Ok(CallStreamItem::Message(msg)),
-            Ok(StreamItem::Trailers(t)) => Ok(CallStreamItem::Trailers(t)),
-            Err(status) => Err(CallError {
-                code: status.code() as i32,
-                message: status.message().to_string(),
-            }),
+        Ok(Box::pin(stream.filter_map(|item| {
+            futures::future::ready(match item {
+                Ok(StreamItem::Message(msg)) => Some(Ok(CallStreamItem::Message(msg))),
+                Ok(StreamItem::Trailers(t)) => Some(Ok(CallStreamItem::Trailers(t))),
+                Ok(StreamItem::PayloadMetrics { .. }) => None,
+                Err(status) => Some(Err(CallError {
+                    code: status.code() as i32,
+                    message: status.message().to_string(),
+                })),
+            })
         })))
     }
 }

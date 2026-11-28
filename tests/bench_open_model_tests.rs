@@ -59,4 +59,9 @@ async fn the_open_model_records_every_arrival() {
         summary["slowest_ns"].as_u64().unwrap() >= summary["fastest_ns"].as_u64().unwrap(),
         "latency samples must have been recorded, not just counted: {summary}"
     );
+    let dispatch = &report["dispatch"];
+    assert_eq!(dispatch["count"].as_u64().unwrap(), REQUESTS);
+    assert!(dispatch["rps_observed"].as_f64().unwrap() > 0.0);
+    assert!(dispatch["lag_p95_ns"].as_u64().is_some());
+    assert_eq!(report["options_resolved"]["max_rps"]["value"], "2000");
 }

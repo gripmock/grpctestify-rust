@@ -1,0 +1,15 @@
+--- ADDRESS ---
+__ADDRESS__
+
+--- PROTO ---
+files: __PROTO_FILE__
+
+--- ENDPOINT ---
+echo.EchoService/Echo
+
+--- REQUEST ---
+{"text": "echo", "count": 2}
+
+--- ASSERTS ---
+.text == "echo"
+.count > 0

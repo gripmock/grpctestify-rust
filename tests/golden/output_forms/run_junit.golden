@@ -1,9 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<testsuites name="grpctestify" time="<N>" tests="2" failures="1" errors="0" skipped="0">
-<testsuite name="e2e" time="<N>" tests="2" failures="1" errors="0" skipped="0">
+<testsuites name="grpctestify" time="<N>" tests="4" failures="2" errors="1" skipped="0">
+<testsuite name="e2e" time="<N>" tests="4" failures="2" errors="1" skipped="0">
     <testcase name="<TMPDIR>/a_pass.gctf" classname="a_pass" time="<N>">
       <properties>
+        <property name="test_id" value="<TMPDIR>/a_pass.gctf"/>
         <property name="family" value="gctf"/>
+        <property name="step.1.passed" value="true"/>
+        <property name="step.1.duration_ms" value="0"/>
+        <property name="step.1.address" value="127.0.0.1:<PORT>"/>
+        <property name="assertion.1.line" value="11"/>
+        <property name="assertion.1.expression" value=".status == &quot;SERVING&quot;"/>
+        <property name="assertion.1.passed" value="true"/>
+        <property name="assertion.1.elapsed_ms" value="0"/>
+        <property name="assertion.1.endpoint" value="grpc.health.v1.Health/Check"/>
       </properties>
       <system-out>=== Captured exchange ===
 headers:
@@ -18,7 +27,20 @@ response:
     </testcase>
     <testcase name="<TMPDIR>/b_fail.gctf" classname="b_fail" time="<N>">
       <properties>
+        <property name="test_id" value="<TMPDIR>/b_fail.gctf"/>
         <property name="family" value="gctf"/>
+        <property name="failure_kind" value="assertion_failure"/>
+        <property name="step.1.passed" value="false"/>
+        <property name="step.1.duration_ms" value="0"/>
+        <property name="step.1.address" value="127.0.0.1:<PORT>"/>
+        <property name="assertion.1.line" value="11"/>
+        <property name="assertion.1.expression" value=".status == &quot;NOT_SERVING&quot;"/>
+        <property name="assertion.1.passed" value="false"/>
+        <property name="assertion.1.elapsed_ms" value="0"/>
+        <property name="assertion.1.expected" value="== &quot;NOT_SERVING&quot;"/>
+        <property name="assertion.1.actual" value="&quot;SERVING&quot;"/>
+        <property name="assertion.1.message" value="Assertion failed: .status == &quot;NOT_SERVING&quot; (Values: &quot;SERVING&quot; vs &quot;NOT_SERVING&quot;)"/>
+        <property name="assertion.1.endpoint" value="grpc.health.v1.Health/Check"/>
       </properties>
       <failure message="Validation failed:
   - Assertion failed at line 10 (assertion at line 11): Assertion failed: .status == &quot;NOT_SERVING&quot; (Values: &quot;SERVING&quot; vs &quot;NOT_SERVING&quot;)
@@ -41,6 +63,66 @@ response:
 {
   &quot;status&quot;: &quot;SERVING&quot;
 }</system-out>
+    </testcase>
+    <testcase name="chained report failure" classname="c_rich_fail" time="<N>">
+      <properties>
+        <property name="tag" value="reports"/>
+        <property name="tag" value="regression"/>
+        <property name="test_id" value="<TMPDIR>/c_rich_fail.gctf"/>
+        <property name="family" value="gctf"/>
+        <property name="owner" value="report-team"/>
+        <property name="summary" value="Exercises shared report details"/>
+        <property name="link" value="https://example.test/report"/>
+        <property name="failure_kind" value="assertion_failure"/>
+        <property name="step.1.passed" value="true"/>
+        <property name="step.1.duration_ms" value="0"/>
+        <property name="step.1.address" value="127.0.0.1:<PORT>"/>
+        <property name="step.2.passed" value="false"/>
+        <property name="step.2.duration_ms" value="0"/>
+        <property name="step.2.address" value="127.0.0.1:<PORT>"/>
+        <property name="assertion.1.line" value="19"/>
+        <property name="assertion.1.expression" value=".status == &quot;SERVING&quot;"/>
+        <property name="assertion.1.passed" value="true"/>
+        <property name="assertion.1.elapsed_ms" value="0"/>
+        <property name="assertion.1.endpoint" value="grpc.health.v1.Health/Check"/>
+        <property name="assertion.2.line" value="28"/>
+        <property name="assertion.2.expression" value=".status == &quot;NOT_SERVING&quot;"/>
+        <property name="assertion.2.passed" value="false"/>
+        <property name="assertion.2.elapsed_ms" value="0"/>
+        <property name="assertion.2.expected" value="== &quot;NOT_SERVING&quot;"/>
+        <property name="assertion.2.actual" value="&quot;SERVING&quot;"/>
+        <property name="assertion.2.message" value="Assertion failed: .status == &quot;NOT_SERVING&quot; (Values: &quot;SERVING&quot; vs &quot;NOT_SERVING&quot;)"/>
+        <property name="assertion.2.endpoint" value="grpc.health.v1.Health/Check"/>
+      </properties>
+      <failure message="Validation failed:
+  - Assertion failed at line 27 (assertion at line 28): Assertion failed: .status == &quot;NOT_SERVING&quot; (Values: &quot;SERVING&quot; vs &quot;NOT_SERVING&quot;)
+  -     Expected: == &quot;NOT_SERVING&quot;
+    Actual:   &quot;SERVING&quot;" type="AssertionError">Validation failed:
+  - Assertion failed at line 27 (assertion at line 28): Assertion failed: .status == &quot;NOT_SERVING&quot; (Values: &quot;SERVING&quot; vs &quot;NOT_SERVING&quot;)
+  -     Expected: == &quot;NOT_SERVING&quot;
+    Actual:   &quot;SERVING&quot;
+
+  line 28: .status == &quot;NOT_SERVING&quot;
+    expected: == &quot;NOT_SERVING&quot;
+    actual:   &quot;SERVING&quot;</failure>
+      <system-out>=== Captured exchange ===
+headers:
+  content-type: application/grpc
+  date: <HTTP_DATE>
+trailers:
+  grpc-status: 0
+response:
+{
+  &quot;status&quot;: &quot;SERVING&quot;
+}</system-out>
+    </testcase>
+    <testcase name="<TMPDIR>/d_execution_error.gctf" classname="d_execution_error" time="<N>">
+      <properties>
+        <property name="test_id" value="<TMPDIR>/d_execution_error.gctf"/>
+        <property name="family" value="gctf"/>
+        <property name="failure_kind" value="execution_error"/>
+      </properties>
+      <error message="Execution error: Could not reach 127.0.0.1:<PORT>: Connection refused (os error 61)" type="ExecutionError">Execution error: Could not reach 127.0.0.1:<PORT>: Connection refused (os error 61)</error>
     </testcase>
   </testsuite>
 </testsuites>

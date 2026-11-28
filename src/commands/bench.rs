@@ -21,198 +21,15 @@ use tracing::{info, warn};
 
 const MAX_LATENCY_SAMPLES: usize = 100_000;
 
+mod config;
+pub(crate) use config::resolved_options;
+pub use config::{
+    BenchConfigResolved, BenchOptionSource, BenchProgress, DurationStopMode, ProgressSink,
+};
+const ERROR_EXAMPLE_MAX_CHARS: usize = 200;
+
 fn parse_bench_num<T: std::str::FromStr>(value: &str, default: T) -> T {
     value.replace('_', "").parse().unwrap_or(default)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DurationStopMode {
-    Close,
-    Wait,
-    Ignore,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BenchOptionSource {
-    Cli,
-    BenchSection,
-    Default,
-}
-
-impl BenchOptionSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Cli => "cli",
-            Self::BenchSection => "bench_section",
-            Self::Default => "default",
-        }
-    }
-}
-
-impl DurationStopMode {
-    fn parse(raw: &str) -> Result<Self> {
-        match raw.trim_ascii().to_ascii_lowercase().as_str() {
-            "close" => Ok(Self::Close),
-            "wait" => Ok(Self::Wait),
-            "ignore" => Ok(Self::Ignore),
-            other => anyhow::bail!(
-                "invalid duration-stop mode '{}', expected close|wait|ignore",
-                other
-            ),
-        }
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct BenchProgress {
-    pub elapsed_s: f64,
-    pub requests: u64,
-    pub errors: u64,
-    pub rps: f64,
-    pub target_rps: f64,
-    pub error_pct: f64,
-}
-
-pub type ProgressSink = std::sync::Arc<dyn Fn(BenchProgress) + Send + Sync>;
-
-#[derive(Clone)]
-pub struct BenchConfigResolved {
-    pub profile: String,
-    pub mode: String,
-    pub protocol: crate::grpc::WireProtocol,
-    pub concurrency: u32,
-    pub requests: Option<u64>,
-    pub duration: Option<Duration>,
-    pub ramp_up: Option<Duration>,
-    pub warmup: Option<Duration>,
-    pub warmup_mode: String,
-    pub max_duration: Option<Duration>,
-    pub cool_down: Option<Duration>,
-    pub max_rps: Option<f64>,
-    pub load_schedule: String,
-    pub load_start: Option<f64>,
-    pub load_step: Option<f64>,
-    pub load_end: Option<f64>,
-    pub load_step_duration: Option<Duration>,
-    pub load_max_duration: Option<Duration>,
-    pub concurrency_schedule: String,
-    pub concurrency_start: Option<u32>,
-    pub concurrency_end: Option<u32>,
-    pub concurrency_step: Option<u32>,
-    pub concurrency_step_duration: Option<Duration>,
-    pub load_midpoint: Option<f64>,
-    pub load_amplitude: Option<f64>,
-    pub load_frequency: Option<f64>,
-    pub load_spike_target: Option<f64>,
-    pub load_spike_after: Option<f64>,
-    pub load_spike_duration: Option<f64>,
-    pub load_profile: Option<Vec<(f64, f64)>>,
-    pub connections: u32,
-    pub connect_timeout: Duration,
-    pub request_timeout: Option<Duration>,
-    pub collect_details: bool,
-    pub keepalive: Option<Duration>,
-    pub cpus: Option<usize>,
-    pub name: Option<String>,
-    pub assert_mode: String,
-    pub no_assert: bool,
-    pub sample_rate: f64,
-    pub cache: bool,
-    pub cache_ttl: Option<Duration>,
-    pub skip_first: u32,
-    pub count_errors_in_latency: bool,
-    pub duration_stop: DurationStopMode,
-    pub latency_percentiles: Vec<String>,
-    pub progress_interval: Duration,
-    pub thresholds: HashMap<String, String>,
-    pub option_sources: HashMap<String, BenchOptionSource>,
-    pub progress_sink: Option<ProgressSink>,
-    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    pub calibration_address: Option<String>,
-    pub address_override: Option<String>,
-    pub sources: Vec<crate::bench::sources::SourceDefinition>,
-}
-
-impl Default for BenchConfigResolved {
-    fn default() -> Self {
-        Self {
-            profile: "functional".to_string(),
-            mode: "fixed".to_string(),
-            protocol: crate::grpc::WireProtocol::Grpc,
-            concurrency: 1,
-            requests: Some(100),
-            duration: None,
-            ramp_up: None,
-            warmup: None,
-            warmup_mode: "warmup".to_string(),
-            cool_down: None,
-            max_duration: None,
-            max_rps: None,
-            load_schedule: "const".to_string(),
-            load_start: None,
-            load_step: None,
-            load_end: None,
-            load_step_duration: None,
-            load_max_duration: None,
-            concurrency_schedule: "const".to_string(),
-            concurrency_start: None,
-            concurrency_end: None,
-            concurrency_step: None,
-            concurrency_step_duration: None,
-            load_midpoint: None,
-            load_amplitude: None,
-            load_frequency: None,
-            load_spike_target: None,
-            load_spike_after: None,
-            load_spike_duration: None,
-            load_profile: None,
-            connections: 1,
-            connect_timeout: Duration::from_secs(10),
-            request_timeout: None,
-            collect_details: false,
-            keepalive: None,
-            cpus: None,
-            name: None,
-            assert_mode: "collect_all".to_string(),
-            no_assert: false,
-            sample_rate: 1.0,
-            cache: true,
-            cache_ttl: None,
-            skip_first: 0,
-            count_errors_in_latency: false,
-            duration_stop: DurationStopMode::Wait,
-            latency_percentiles: vec![
-                "p50".to_string(),
-                "p90".to_string(),
-                "p95".to_string(),
-                "p99".to_string(),
-            ],
-            progress_interval: Duration::from_secs(5),
-            thresholds: HashMap::new(),
-            progress_sink: None,
-            cancel: None,
-            calibration_address: None,
-            address_override: None,
-            option_sources: {
-                let mut s = HashMap::new();
-                for key in [
-                    "concurrency",
-                    "connections",
-                    "load_schedule",
-                    "load_start",
-                    "load_step",
-                    "load_end",
-                    "load_step_duration",
-                    "load_max_duration",
-                    "progress_interval",
-                ] {
-                    s.insert(key.to_string(), BenchOptionSource::Default);
-                }
-                s
-            },
-            sources: Vec::new(),
-        }
-    }
 }
 
 fn interpolate_custom_profile(profile: &[(f64, f64)], t: f64) -> f64 {
@@ -283,427 +100,6 @@ fn parse_duration_sec(s: &str) -> Option<f64> {
     }
 }
 
-macro_rules! cli_config_field {
-    (string_clone, $config:expr, $cli:expr, $field:ident, $key:literal) => {
-        if let Some(v) = &$cli.$field {
-            $config.$field = v.clone();
-        }
-    };
-    (direct, $config:expr, $cli:expr, $field:ident, $key:literal) => {
-        if let Some(v) = $cli.$field {
-            $config.$field = v;
-            $config
-                .option_sources
-                .insert($key.to_string(), BenchOptionSource::Cli);
-        }
-    };
-    (option_direct, $config:expr, $cli:expr, $field:ident, $key:literal) => {
-        if let Some(v) = $cli.$field {
-            $config.$field = Some(v);
-            $config
-                .option_sources
-                .insert($key.to_string(), BenchOptionSource::Cli);
-        }
-    };
-    (duration, $config:expr, $cli:expr, $field:ident) => {
-        if let Some(v) = &$cli.$field {
-            $config.$field = Some(parse_duration(v)?);
-        }
-    };
-    (bool_flag, $config:expr, $cli:expr, $field:ident) => {
-        if $cli.$field {
-            $config.$field = true;
-        }
-    };
-    (string_source, $config:expr, $cli:expr, $field:ident, $key:literal) => {
-        if let Some(v) = &$cli.$field {
-            $config.$field = v.clone();
-            $config
-                .option_sources
-                .insert($key.to_string(), BenchOptionSource::Cli);
-        }
-    };
-    (f64_source, $config:expr, $cli:expr, $field:ident, $key:literal) => {
-        if let Some(v) = $cli.$field {
-            $config.$field = Some(v);
-            $config
-                .option_sources
-                .insert($key.to_string(), BenchOptionSource::Cli);
-        }
-    };
-    (duration_source, $config:expr, $cli:expr, $field:ident, $key:literal) => {
-        if let Some(v) = &$cli.$field {
-            $config.$field = Some(parse_duration(v)?);
-            $config
-                .option_sources
-                .insert($key.to_string(), BenchOptionSource::Cli);
-        }
-    };
-}
-
-impl BenchConfigResolved {
-    fn apply_bench_section(&mut self, bench: &crate::parser::OrderedStringMap) -> Result<()> {
-        for key in bench.keys() {
-            self.option_sources
-                .insert(key.clone(), BenchOptionSource::BenchSection);
-        }
-
-        if let Some(mode) = bench.get("mode") {
-            self.mode = mode.clone();
-        }
-        if let Some(p) = bench.get("profile") {
-            self.profile = p.clone();
-        }
-        if let Some(c) = bench.get("concurrency") {
-            self.concurrency = parse_bench_num(c, 1);
-            self.option_sources
-                .insert("concurrency".to_string(), BenchOptionSource::BenchSection);
-        }
-        if let Some(n) = bench.get("requests") {
-            self.requests = Some(parse_bench_num(n, 100));
-        }
-        if let Some(d) = bench.get("duration") {
-            self.duration = Some(parse_duration(d)?);
-        }
-        if let Some(d) = bench_value(bench, "ramp_up") {
-            self.ramp_up = Some(parse_duration(d)?);
-        }
-        if let Some(d) = bench.get("warmup") {
-            self.warmup = Some(parse_duration(d)?);
-        }
-        if let Some(v) = bench.get("warmup_mode") {
-            self.warmup_mode = v.clone();
-        }
-        if let Some(d) = bench.get("cool_down") {
-            self.cool_down = Some(parse_duration(d)?);
-        }
-        if let Some(d) = bench_value(bench, "max_duration") {
-            self.max_duration = Some(parse_duration(d)?);
-        }
-        if let Some(rps) = bench_value(bench, "max_rps") {
-            self.max_rps = Some(parse_bench_num(rps, 0.0));
-        }
-        if let Some(v) = bench_value(bench, "load_schedule") {
-            self.load_schedule = v.clone();
-            self.option_sources
-                .insert("load_schedule".to_string(), BenchOptionSource::BenchSection);
-        }
-        if let Some(v) = bench.get("load_profile") {
-            self.load_profile = parse_custom_profile(v);
-        }
-        if let Some(v) = bench.get("load_midpoint") {
-            self.load_midpoint = v.replace('_', "").parse::<f64>().ok();
-        }
-        if let Some(v) = bench.get("load_amplitude") {
-            self.load_amplitude = v.replace('_', "").parse::<f64>().ok();
-        }
-        if let Some(v) = bench.get("load_frequency") {
-            self.load_frequency = v.replace('_', "").parse::<f64>().ok();
-        }
-        if let Some(v) = bench.get("load_spike_target") {
-            self.load_spike_target = v.replace('_', "").parse::<f64>().ok();
-        }
-        if let Some(v) = bench.get("load_spike_after") {
-            self.load_spike_after = v.replace('_', "").parse::<f64>().ok();
-        }
-        if let Some(v) = bench.get("load_spike_duration") {
-            self.load_spike_duration = v.replace('_', "").parse::<f64>().ok();
-        }
-        if let Some(v) = bench_value(bench, "load_start") {
-            self.load_start = v.replace('_', "").parse::<f64>().ok();
-            self.option_sources
-                .insert("load_start".to_string(), BenchOptionSource::BenchSection);
-        }
-        if let Some(v) = bench_value(bench, "load_step") {
-            self.load_step = v.replace('_', "").parse::<f64>().ok();
-            self.option_sources
-                .insert("load_step".to_string(), BenchOptionSource::BenchSection);
-        }
-        if let Some(v) = bench_value(bench, "load_end") {
-            self.load_end = v.replace('_', "").parse::<f64>().ok();
-            self.option_sources
-                .insert("load_end".to_string(), BenchOptionSource::BenchSection);
-        }
-        if let Some(v) = bench_value(bench, "load_step_duration") {
-            self.load_step_duration = Some(parse_duration(v)?);
-            self.option_sources.insert(
-                "load_step_duration".to_string(),
-                BenchOptionSource::BenchSection,
-            );
-        }
-        if let Some(v) = bench_value(bench, "concurrency_schedule") {
-            self.concurrency_schedule = v.trim().to_ascii_lowercase();
-        }
-        if let Some(v) = bench_value(bench, "concurrency_start") {
-            self.concurrency_start = Some(parse_bench_num(v, 1));
-        }
-        if let Some(v) = bench_value(bench, "concurrency_end") {
-            self.concurrency_end = Some(parse_bench_num(v, 1));
-        }
-        if let Some(v) = bench_value(bench, "concurrency_step") {
-            self.concurrency_step = Some(parse_bench_num(v, 1));
-        }
-        if let Some(v) = bench_value(bench, "concurrency_step_duration") {
-            self.concurrency_step_duration = Some(parse_duration(v)?);
-        }
-        if let Some(v) = bench_value(bench, "load_max_duration") {
-            self.load_max_duration = Some(parse_duration(v)?);
-            self.option_sources.insert(
-                "load_max_duration".to_string(),
-                BenchOptionSource::BenchSection,
-            );
-        }
-        if let Some(v) = bench.get("connections") {
-            self.connections = parse_bench_num(v, 1);
-            self.option_sources
-                .insert("connections".to_string(), BenchOptionSource::BenchSection);
-        }
-        if let Some(v) = bench_value(bench, "request_timeout") {
-            self.request_timeout = Some(parse_duration(v)?);
-        }
-        if let Some(v) = bench_value(bench, "connect_timeout") {
-            self.connect_timeout = parse_duration(v)?;
-        }
-        if let Some(v) = bench.get("keepalive") {
-            self.keepalive = Some(parse_duration(v)?);
-        }
-        if let Some(v) = bench.get("cpus") {
-            self.cpus = Some(parse_bench_num(v, 1));
-        }
-        if let Some(v) = bench.get("name") {
-            self.name = Some(v.clone());
-        }
-        if let Some(am) = bench_value(bench, "assert_mode") {
-            self.assert_mode = am.clone();
-        }
-        if let Some(v) = bench_value(bench, "no_assert") {
-            self.no_assert = v == "true" || v == "1";
-        }
-        if let Some(v) = bench_value(bench, "duration_stop") {
-            self.duration_stop = DurationStopMode::parse(v)?;
-        }
-        if let Some(sr) = bench_value(bench, "sample_rate") {
-            self.sample_rate = parse_sample_rate(sr)?;
-        }
-        if let Some(v) = bench_value(bench, "skip_first") {
-            self.skip_first = parse_bench_num(v, 0);
-        }
-        if let Some(v) = bench_value(bench, "count_errors_in_latency") {
-            self.count_errors_in_latency = v == "true" || v == "1";
-        }
-        if let Some(v) = bench_value(bench, "latency_percentiles") {
-            self.latency_percentiles = parse_latency_percentiles(v);
-        }
-        if let Some(v) = bench_value(bench, "progress_interval") {
-            self.progress_interval = parse_duration(v)?;
-            self.option_sources.insert(
-                "progress_interval".to_string(),
-                BenchOptionSource::BenchSection,
-            );
-        }
-        if let Some(cache) = bench.get("cache") {
-            self.cache = cache == "true" || cache == "1";
-        }
-        if let Some(ttl) = bench.get("cache_ttl") {
-            self.cache_ttl = Some(parse_duration(ttl)?);
-        }
-
-        for (key, value) in bench {
-            if let Some(metric) = key.strip_prefix("thresholds.") {
-                self.thresholds.insert(metric.to_string(), value.clone());
-            }
-        }
-
-        if let Some(sources_yaml) = bench.get("sources") {
-            self.sources = serde_yaml_ng::from_str::<Vec<crate::bench::sources::SourceDefinition>>(
-                sources_yaml,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "BENCH.sources is not a valid list of source definitions: {e}. \
-                     A malformed block used to be ignored, leaving every \
-                     `{{{{source.column}}}}` placeholder unsubstituted."
-                )
-            })?;
-        }
-        Ok(())
-    }
-
-    pub fn from_bench_section(
-        bench_section: Option<&crate::parser::OrderedStringMap>,
-    ) -> Result<Self> {
-        let mut config = Self::default();
-        if let Some(bench) = bench_section {
-            config.apply_bench_section(bench)?;
-        }
-        if config.option_sources.get("connections") == Some(&BenchOptionSource::Default) {
-            config.connections = default_connections(config.concurrency);
-        }
-        if config.connections == 0 {
-            anyhow::bail!("connections must be greater than 0");
-        }
-        if config.connections > config.concurrency {
-            anyhow::bail!(
-                "connections ({}) cannot exceed concurrency ({})",
-                config.connections,
-                config.concurrency
-            );
-        }
-        if config.duration.is_some() {
-            config.requests = None;
-        }
-
-        Ok(config)
-    }
-
-    pub fn from_cli_and_bench(
-        cli: &BenchArgs,
-        bench_section: Option<&crate::parser::OrderedStringMap>,
-    ) -> Result<Self> {
-        let defaults = Self::default();
-        let mut config = defaults;
-
-        if let Some(bench) = bench_section {
-            config.apply_bench_section(bench)?;
-        }
-        config.protocol = cli.protocol.parse().unwrap_or_default();
-        cli_config_field!(string_clone, config, cli, profile, "profile");
-        cli_config_field!(string_clone, config, cli, mode, "mode");
-        cli_config_field!(direct, config, cli, concurrency, "concurrency");
-        cli_config_field!(option_direct, config, cli, requests, "requests");
-        cli_config_field!(duration_source, config, cli, duration, "duration");
-        cli_config_field!(duration_source, config, cli, ramp_up, "ramp_up");
-        cli_config_field!(duration_source, config, cli, warmup, "warmup");
-        cli_config_field!(duration_source, config, cli, max_duration, "max_duration");
-        cli_config_field!(option_direct, config, cli, max_rps, "max_rps");
-        cli_config_field!(string_source, config, cli, load_schedule, "load_schedule");
-        cli_config_field!(f64_source, config, cli, load_start, "load_start");
-        cli_config_field!(f64_source, config, cli, load_step, "load_step");
-        cli_config_field!(f64_source, config, cli, load_end, "load_end");
-        cli_config_field!(
-            duration_source,
-            config,
-            cli,
-            load_step_duration,
-            "load_step_duration"
-        );
-        cli_config_field!(
-            duration_source,
-            config,
-            cli,
-            load_max_duration,
-            "load_max_duration"
-        );
-        if let Some(v) = &cli.concurrency_schedule {
-            config.concurrency_schedule = v.trim().to_ascii_lowercase();
-            config
-                .option_sources
-                .insert("concurrency_schedule".to_string(), BenchOptionSource::Cli);
-        }
-        cli_config_field!(
-            option_direct,
-            config,
-            cli,
-            concurrency_start,
-            "concurrency_start"
-        );
-        cli_config_field!(
-            option_direct,
-            config,
-            cli,
-            concurrency_end,
-            "concurrency_end"
-        );
-        cli_config_field!(
-            option_direct,
-            config,
-            cli,
-            concurrency_step,
-            "concurrency_step"
-        );
-        cli_config_field!(
-            duration_source,
-            config,
-            cli,
-            concurrency_step_duration,
-            "concurrency_step_duration"
-        );
-        cli_config_field!(direct, config, cli, connections, "connections");
-        if let Some(v) = &cli.request_timeout {
-            config.request_timeout = Some(parse_duration(v)?);
-        }
-
-        config.collect_details = canonical_bench_format(&cli.format) == "detail-json";
-        if let Some(v) = &cli.connect_timeout {
-            config.connect_timeout = parse_duration(v)?;
-        }
-        if let Some(v) = &cli.keepalive {
-            config.keepalive = Some(parse_duration(v)?);
-        }
-        if let Some(v) = cli.cpus {
-            config.cpus = Some(v);
-        }
-        if let Some(v) = &cli.name {
-            config.name = Some(v.clone());
-        }
-        if let Some(am) = &cli.assert_mode {
-            config.assert_mode = am.clone();
-        }
-        cli_config_field!(bool_flag, config, cli, no_assert);
-        if let Some(sr) = cli.sample_rate {
-            if !sr.is_finite() || !(0.0..=1.0).contains(&sr) {
-                anyhow::bail!("--sample-rate must be between 0 and 1, got {sr}");
-            }
-            config.sample_rate = sr;
-        }
-        if let Some(cache) = cli.cache {
-            config.cache = cache;
-        }
-        if let Some(skip) = cli.skip_first {
-            config.skip_first = skip;
-        }
-        if let Some(count_err) = cli.count_errors_in_latency {
-            config.count_errors_in_latency = count_err;
-        }
-        if let Some(dur_stop) = &cli.duration_stop {
-            config.duration_stop = DurationStopMode::parse(dur_stop)?;
-        }
-        if let Some(v) = &cli.latency_percentiles {
-            config.latency_percentiles = parse_latency_percentiles(v);
-        }
-        if let Some(v) = &cli.progress_interval {
-            config.progress_interval = parse_duration(v)?;
-            config
-                .option_sources
-                .insert("progress_interval".to_string(), BenchOptionSource::Cli);
-        }
-
-        let profile_name = config.profile.clone();
-        apply_profile_defaults(&mut config, &profile_name);
-
-        if config.option_sources.get("connections") == Some(&BenchOptionSource::Default) {
-            config.connections = default_connections(config.concurrency);
-        }
-
-        if config.connections == 0 {
-            anyhow::bail!("connections must be greater than 0");
-        }
-        if config.connections > config.concurrency {
-            anyhow::bail!(
-                "connections ({}) cannot exceed concurrency ({})",
-                config.connections,
-                config.concurrency
-            );
-        }
-
-        if config.duration.is_some() {
-            config.requests = None;
-        }
-
-        Ok(config)
-    }
-}
-
 fn parse_duration(s: &str) -> Result<Duration> {
     let s = s.trim_ascii();
     if s.is_empty() {
@@ -770,7 +166,7 @@ struct ClientCpuSampler {
 impl ClientCpuSampler {
     fn start() -> Option<Self> {
         let pid = sysinfo::get_current_pid().ok()?;
-        let system = sysinfo::System::new();
+        let system = sysinfo::System::new().ok()?;
         let mut sampler = Self {
             system,
             pid,
@@ -1123,14 +519,86 @@ struct BenchMetrics {
     slowest_ns: u64,
     grpc_status: BTreeMap<String, u64>,
     error_dist: BTreeMap<String, u64>,
+    error_examples: BTreeMap<String, String>,
     latency: LatencyHistogram,
+    dispatch_lag: LatencyHistogram,
+    dispatch_lag_total_ns: u64,
     per_endpoint: BTreeMap<String, PerEndpointData>,
     details: Vec<crate::report::bench::BenchDetail>,
+    details_truncated: bool,
+    detail_budget: usize,
+    concurrency: u32,
     collect_details: bool,
     count_errors_in_latency: bool,
     sample_stride: u64,
     sample_counter: u64,
     skip_first_remaining: u32,
+    chart_samples: BTreeMap<u64, BenchIntervalMetrics>,
+    chart_interval_ms: u64,
+    chart_stride: u64,
+}
+
+#[derive(Default, Debug, Clone)]
+struct BenchIntervalMetrics {
+    elapsed_ms: u64,
+    count: u64,
+    interval_ms: u64,
+    target_rps: f64,
+    latency: LatencyHistogram,
+    grpc_status_counts: BTreeMap<String, u64>,
+    request_payload_bytes: u64,
+    response_payload_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct BenchSample<'a> {
+    interval_ms: u64,
+    elapsed_ms: u64,
+    target_rps: f64,
+    latency_ns: u64,
+    status: &'a str,
+    request_payload_bytes: u64,
+    response_payload_bytes: u64,
+}
+
+impl BenchIntervalMetrics {
+    fn record(&mut self, sample: BenchSample<'_>) {
+        self.elapsed_ms = sample.elapsed_ms;
+        self.interval_ms = sample.interval_ms;
+        self.target_rps = sample.target_rps;
+        self.count += 1;
+        self.latency.record(sample.latency_ns);
+        bump(
+            &mut self.grpc_status_counts,
+            if sample.status.is_empty() {
+                "OK"
+            } else {
+                sample.status
+            },
+        );
+        self.request_payload_bytes += sample.request_payload_bytes;
+        self.response_payload_bytes += sample.response_payload_bytes;
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        if other.count > 0 {
+            self.target_rps = if self.count == 0 {
+                other.target_rps
+            } else {
+                (self.target_rps * self.count as f64 + other.target_rps * other.count as f64)
+                    / (self.count + other.count) as f64
+            };
+            self.elapsed_ms = self.elapsed_ms.max(other.elapsed_ms);
+            self.interval_ms = self.interval_ms.max(other.interval_ms);
+        }
+        self.count += other.count;
+        self.latency.merge(&other.latency);
+        for (status, count) in other.grpc_status_counts {
+            *self.grpc_status_counts.entry(status).or_default() += count;
+        }
+        self.request_payload_bytes += other.request_payload_bytes;
+        self.response_payload_bytes += other.response_payload_bytes;
+    }
 }
 
 fn parse_sample_rate(raw: &str) -> Result<f64> {
@@ -1155,6 +623,14 @@ fn sample_stride_from_rate(rate: f64) -> u64 {
 }
 
 impl BenchMetrics {
+    fn detail_budget_or_cap(&self) -> usize {
+        if self.detail_budget == 0 {
+            MAX_LATENCY_SAMPLES
+        } else {
+            self.detail_budget
+        }
+    }
+
     fn with_capacity(_hint: usize) -> Self {
         let mut grpc_status = BTreeMap::new();
         grpc_status.insert("OK".to_string(), 0);
@@ -1214,7 +690,11 @@ impl BenchMetrics {
         bump(&mut self.grpc_status, status_key);
 
         if let Some(err) = error {
-            bump(&mut self.error_dist, categorize_error(err));
+            let category = categorize_error(err);
+            bump(&mut self.error_dist, category);
+            self.error_examples
+                .entry(category.to_string())
+                .or_insert_with(|| err.chars().take(ERROR_EXAMPLE_MAX_CHARS).collect());
         }
 
         self.sample_counter += 1;
@@ -1254,14 +734,35 @@ impl BenchMetrics {
             }
         }
 
-        if self.collect_details && self.details.len() < MAX_LATENCY_SAMPLES {
-            self.details.push(crate::report::bench::BenchDetail {
-                timestamp: crate::polyfill::runtime::now_timestamp(),
-                latency_ns,
-                status: status.to_string(),
-                error: error.map(|s| s.to_string()),
-            });
+        if self.collect_details {
+            if self.details.len() < self.detail_budget_or_cap() {
+                self.details.push(crate::report::bench::BenchDetail {
+                    timestamp: crate::polyfill::runtime::now_timestamp(),
+                    latency_ns,
+                    status: status.to_string(),
+                    error: error.map(|s| s.to_string()),
+                    endpoint: endpoint.to_string(),
+                    concurrency: self.concurrency,
+                });
+            } else {
+                self.details_truncated = true;
+            }
         }
+    }
+
+    fn record_chart_sample(&mut self, sample: BenchSample<'_>) {
+        let interval_ms = sample.interval_ms.max(1);
+        self.chart_interval_ms = interval_ms;
+        let interval_index = sample.elapsed_ms / interval_ms;
+        let bucket_start = interval_index / self.chart_stride.max(1) * self.chart_stride.max(1);
+        self.chart_samples
+            .entry(bucket_start)
+            .or_default()
+            .record(BenchSample {
+                interval_ms: interval_ms.saturating_mul(self.chart_stride.max(1)),
+                ..sample
+            });
+        self.coalesce_chart_samples();
     }
 
     fn compute_percentile(&self, p: f64) -> u64 {
@@ -1330,7 +831,15 @@ impl BenchMetrics {
         buckets
     }
 
-    fn merge_from(&mut self, other: Self) {
+    fn merge_from(&mut self, mut other: Self) {
+        let interval_ms = self.chart_interval_ms.max(other.chart_interval_ms);
+        if interval_ms > 0 {
+            self.chart_interval_ms = interval_ms;
+            let stride = self.chart_stride.max(other.chart_stride).max(1);
+            self.rebin_chart_samples(stride);
+            other.rebin_chart_samples(stride);
+        }
+
         self.count += other.count;
         self.ok += other.ok;
         self.errors += other.errors;
@@ -1351,8 +860,20 @@ impl BenchMetrics {
         for (k, v) in other.error_dist {
             *self.error_dist.entry(k).or_insert(0) += v;
         }
+        for (k, v) in other.error_examples {
+            self.error_examples.entry(k).or_insert(v);
+        }
 
         self.latency.merge(&other.latency);
+        for (interval, sample) in other.chart_samples {
+            self.chart_samples
+                .entry(interval)
+                .or_default()
+                .merge_from(sample);
+        }
+        self.coalesce_chart_samples();
+        self.dispatch_lag.merge(&other.dispatch_lag);
+        self.dispatch_lag_total_ns += other.dispatch_lag_total_ns;
         for (endpoint, data) in other.per_endpoint {
             let ep = self.per_endpoint.entry(endpoint).or_default();
             ep.count += data.count;
@@ -1361,9 +882,63 @@ impl BenchMetrics {
         }
 
         self.details.extend(other.details);
-        if self.details.len() > MAX_LATENCY_SAMPLES {
-            self.details.truncate(MAX_LATENCY_SAMPLES);
+        self.details_truncated |= other.details_truncated;
+        let budget = self.detail_budget_or_cap();
+        if self.details.len() > budget {
+            self.details.truncate(budget);
+            self.details_truncated = true;
         }
+    }
+
+    fn record_dispatch(&mut self, arrival: Instant, dispatched: Instant) {
+        let lag_ns = dispatched.saturating_duration_since(arrival).as_nanos() as u64;
+        self.dispatch_lag.record(lag_ns);
+        self.dispatch_lag_total_ns += lag_ns;
+    }
+
+    fn rebin_chart_samples(&mut self, stride: u64) {
+        if self.chart_stride == stride || self.chart_samples.is_empty() {
+            self.chart_stride = stride;
+            return;
+        }
+
+        let interval_ms = self.chart_interval_ms.saturating_mul(stride);
+        let mut rebinned = BTreeMap::new();
+        for (start, sample) in std::mem::take(&mut self.chart_samples) {
+            let bucket_start = start / stride * stride;
+            let bucket = rebinned
+                .entry(bucket_start)
+                .or_insert_with(|| BenchIntervalMetrics {
+                    interval_ms,
+                    ..Default::default()
+                });
+            bucket.merge_from(sample);
+            bucket.interval_ms = interval_ms;
+        }
+        self.chart_samples = rebinned;
+        self.chart_stride = stride;
+    }
+
+    fn coalesce_chart_samples(&mut self) {
+        while self.chart_samples.len() > 600 {
+            self.rebin_chart_samples(self.chart_stride.max(1).saturating_mul(2));
+        }
+    }
+
+    fn shift_chart_samples(&mut self, offset_ms: u64) {
+        if offset_ms == 0 || self.chart_samples.is_empty() {
+            return;
+        }
+        let stride = self.chart_stride.max(1);
+        let bucket_ms = self.chart_interval_ms.max(1).saturating_mul(stride).max(1);
+        let shift = offset_ms.div_ceil(bucket_ms).saturating_mul(stride);
+        self.chart_samples = std::mem::take(&mut self.chart_samples)
+            .into_iter()
+            .map(|(index, mut sample)| {
+                sample.elapsed_ms = sample.elapsed_ms.saturating_add(offset_ms);
+                (index.saturating_add(shift), sample)
+            })
+            .collect();
     }
 }
 
@@ -1449,10 +1024,24 @@ pub(crate) async fn run_benchmark(
     tags: &[String],
     skip_tags: &[String],
 ) -> Result<BenchReport> {
+    Ok(
+        run_benchmark_with_metrics(test_paths, config, exclude, tags, skip_tags)
+            .await?
+            .0,
+    )
+}
+
+async fn run_benchmark_with_metrics(
+    test_paths: &[std::path::PathBuf],
+    config: &BenchConfigResolved,
+    exclude: &[String],
+    tags: &[String],
+    skip_tags: &[String],
+) -> Result<(BenchReport, BenchMetrics)> {
     let levels = concurrency_levels(config)?;
+    let level_count = levels.len().max(1);
     if levels.len() == 1 {
-        let (report, _) = run_benchmark_level(test_paths, config, exclude, tags, skip_tags).await?;
-        return Ok(report);
+        return run_benchmark_level(test_paths, config, exclude, tags, skip_tags).await;
     }
 
     eprintln!(
@@ -1475,6 +1064,7 @@ pub(crate) async fn run_benchmark(
     for level in levels {
         let mut level_config = config.clone();
         level_config.concurrency = level;
+        level_config.detail_budget = MAX_LATENCY_SAMPLES / level_count;
         level_config.connections = level_config.connections.min(level).max(1);
         if let Some(per_level) = config.concurrency_step_duration {
             level_config.duration = Some(per_level);
@@ -1482,9 +1072,10 @@ pub(crate) async fn run_benchmark(
         }
 
         eprintln!("[bench] concurrency level {level}");
-        let (report, metrics) =
+        let (report, mut metrics) =
             run_benchmark_level(test_paths, &level_config, exclude, tags, skip_tags).await?;
 
+        metrics.shift_chart_samples(total_elapsed.as_millis() as u64);
         total_elapsed += Duration::from_nanos(report.summary.total_ns / u64::from(level).max(1));
         level_summaries.push(crate::report::bench::BenchLevelSummary {
             concurrency: level,
@@ -1492,13 +1083,7 @@ pub(crate) async fn run_benchmark(
             latency_distribution: report.latency_distribution.clone(),
             grpc_status_distribution: report.grpc_status_distribution.clone(),
         });
-        merged = Some(match merged {
-            Some(mut acc) => {
-                acc.merge_from(metrics);
-                acc
-            }
-            None => metrics,
-        });
+        merged = Some(accumulate_level(merged, metrics));
         last_report = Some(report);
     }
 
@@ -1513,11 +1098,25 @@ pub(crate) async fn run_benchmark(
             client_cpu_seconds: None,
         },
         config,
-        merged,
+        merged.clone(),
         None,
     )?;
     report.levels = level_summaries;
-    Ok(report)
+    Ok((report, merged))
+}
+
+fn accumulate_level(merged: Option<BenchMetrics>, level: BenchMetrics) -> BenchMetrics {
+    match merged {
+        Some(mut acc) => {
+            acc.merge_from(level);
+            acc
+        }
+        None => {
+            let mut acc = BenchMetrics::default();
+            acc.merge_from(level);
+            acc
+        }
+    }
 }
 
 async fn run_benchmark_level(
@@ -1574,6 +1173,16 @@ async fn run_benchmark_level(
     if !invalid.is_empty() {
         anyhow::bail!("invalid test document(s):\n  {}", invalid.join("\n  "));
     }
+    if config.diagnose_request_path
+        && config.sources.is_empty()
+        && test_docs
+            .iter()
+            .any(|(_, document)| !document.metadata.placeholder_free)
+    {
+        anyhow::bail!(
+            "request-path diagnostics require placeholder-free documents without data sources"
+        );
+    }
 
     let test_files: Vec<std::path::PathBuf> = test_docs.iter().map(|(f, _)| f.clone()).collect();
 
@@ -1593,7 +1202,10 @@ async fn run_benchmark_level(
         });
     }
 
-    let mut metrics = BenchMetrics::default();
+    let mut metrics = BenchMetrics {
+        detail_budget: config.detail_budget,
+        ..Default::default()
+    };
     let progress_count = Arc::new(AtomicU64::new(0));
     let progress_errors = Arc::new(AtomicU64::new(0));
     let progress_done = Arc::new(AtomicBool::new(false));
@@ -1642,6 +1254,30 @@ async fn run_benchmark_level(
     } else {
         None
     };
+
+    if config.diagnose_request_path {
+        let counts = Arc::new(crate::execution::request_handler::RequestPathCounts::default());
+        let runner = worker_runner(config, 0).with_request_path_counts(Arc::clone(&counts));
+        for (_, document) in &test_docs {
+            let prepared = runner.prepare(document);
+            let variables = match &source_config {
+                Some(source) => source.next_row_variables()?.unwrap_or_default(),
+                None => HashMap::new(),
+            };
+            runner
+                .run_test_prepared(document, variables, &prepared)
+                .await?;
+        }
+        if let Some(source) = &source_config
+            && let Err(error) = source.rewind()
+        {
+            warn!("source reset failed after request-path diagnostics: {error}");
+        }
+        let (dynamic, json, conversion_error) = counts.snapshot();
+        eprintln!(
+            "request-path diagnostics: dynamic={dynamic} json={json} conversion_error={conversion_error}"
+        );
+    }
 
     eprintln!("Starting benchmark...");
     let run_start = Instant::now();
@@ -1725,6 +1361,8 @@ async fn run_benchmark_level(
                     cfg.skip_first,
                     cfg.collect_details,
                 );
+                local.concurrency = cfg.concurrency;
+                local.detail_budget = cfg.detail_budget;
                 let runner = Arc::new(worker_runner(&cfg, connection_id));
                 let endpoints: Vec<Arc<str>> = docs
                     .iter()
@@ -1761,12 +1399,31 @@ async fn run_benchmark_level(
                             None => std::collections::HashMap::new(),
                         };
 
-                        let (lat_ns, status, error, passed) =
-                            execute_bench_iteration_with_runner(&runner, gctf_doc, prep, vars)
-                                .await;
+                        let started = Instant::now();
+                        let outcome = run_request_with_runner(&runner, gctf_doc, prep, vars).await;
+                        let lat_ns = outcome
+                            .call_duration_ns
+                            .unwrap_or_else(|| started.elapsed().as_nanos() as u64);
+                        let status = outcome.status;
+                        let error = outcome.error;
+                        let passed = outcome.passed;
+                        let request_payload_bytes = outcome.request_payload_bytes;
+                        let response_payload_bytes = outcome.response_payload_bytes;
                         let finished_at = Instant::now();
                         if should_record_after_deadline(cfg.duration_stop, finished_at, deadline) {
                             local.record(lat_ns, &status, error.as_deref(), endpoint, passed);
+                            let elapsed_ms = finished_at
+                                .saturating_duration_since(schedule_start)
+                                .as_millis() as u64;
+                            local.record_chart_sample(BenchSample {
+                                interval_ms: cfg.progress_interval.as_millis() as u64,
+                                elapsed_ms,
+                                target_rps: target_rps_at(&cfg, Duration::from_millis(elapsed_ms)),
+                                latency_ns: lat_ns,
+                                status: &status,
+                                request_payload_bytes,
+                                response_payload_bytes,
+                            });
                             progress_count.fetch_add(1, Ordering::Relaxed);
                             if status != "OK" {
                                 progress_errors.fetch_add(1, Ordering::Relaxed);
@@ -1831,6 +1488,8 @@ async fn run_benchmark_level(
                     cfg.skip_first,
                     cfg.collect_details,
                 );
+                local.concurrency = cfg.concurrency;
+                local.detail_budget = cfg.detail_budget;
                 let runner = Arc::new(worker_runner(&cfg, connection_id));
                 let endpoints: Vec<Arc<str>> = docs
                     .iter()
@@ -1881,10 +1540,30 @@ async fn run_benchmark_level(
                             None => std::collections::HashMap::new(),
                         };
 
-                        let (lat_ns, status, error, passed) =
-                            execute_bench_iteration_with_runner(&runner, gctf_doc, prep, vars)
-                                .await;
+                        let started = Instant::now();
+                        let outcome = run_request_with_runner(&runner, gctf_doc, prep, vars).await;
+                        let lat_ns = outcome
+                            .call_duration_ns
+                            .unwrap_or_else(|| started.elapsed().as_nanos() as u64);
+                        let status = outcome.status;
+                        let error = outcome.error;
+                        let passed = outcome.passed;
+                        let request_payload_bytes = outcome.request_payload_bytes;
+                        let response_payload_bytes = outcome.response_payload_bytes;
+                        let finished_at = Instant::now();
                         local.record(lat_ns, &status, error.as_deref(), endpoint, passed);
+                        let elapsed_ms = finished_at
+                            .saturating_duration_since(schedule_start)
+                            .as_millis() as u64;
+                        local.record_chart_sample(BenchSample {
+                            interval_ms: cfg.progress_interval.as_millis() as u64,
+                            elapsed_ms,
+                            target_rps: target_rps_at(&cfg, Duration::from_millis(elapsed_ms)),
+                            latency_ns: lat_ns,
+                            status: &status,
+                            request_payload_bytes,
+                            response_payload_bytes,
+                        });
                         progress_count.fetch_add(1, Ordering::Relaxed);
                         if status != "OK" {
                             progress_errors.fetch_add(1, Ordering::Relaxed);
@@ -2249,6 +1928,8 @@ async fn run_open_model(
         config.skip_first,
         config.collect_details,
     );
+    metrics.concurrency = config.concurrency;
+    metrics.detail_budget = config.detail_budget;
 
     let semaphore = Arc::new(tokio::sync::Semaphore::new(
         config.concurrency.max(1) as usize
@@ -2285,19 +1966,32 @@ async fn run_open_model(
         }
 
         let slot = doc_cursor % docs.len();
+        let Some(permit) =
+            acquire_open_permit(&semaphore, &mut tasks, &mut metrics, &shutdown).await
+        else {
+            break;
+        };
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        while let Some(joined) = tasks.try_join_next() {
+            record_arrival(&mut metrics, joined.ok().flatten());
+        }
         let doc = Arc::clone(&docs[slot]);
         let endpoint = Arc::clone(&endpoints[slot]);
         let prep = Arc::clone(&prepared[slot]);
         let vars = next_source_vars(&source_config);
 
-        let permits = Arc::clone(&semaphore);
         let runner = Arc::clone(&runners[round_robin_index(doc_cursor, runners.len())]);
         let progress_count = Arc::clone(&progress_count);
         let progress_errors = Arc::clone(&progress_errors);
         let duration_stop = config.duration_stop;
+        let interval_ms = config.progress_interval.as_millis() as u64;
+        let target_rps = target_rps_at(config, arrival_offset);
 
+        metrics.record_dispatch(arrival_instant, Instant::now());
         tasks.spawn(Box::pin(async move {
-            let _permit = permits.acquire_owned().await;
+            let _permit = permit;
             let outcome = run_request_with_runner(&runner, &doc, &prep, vars).await;
             let finished_at = Instant::now();
             let lat_ns = latency_ns_from_arrival(arrival_instant, finished_at);
@@ -2318,6 +2012,13 @@ async fn run_open_model(
                 error: outcome.error,
                 endpoint,
                 passed: outcome.passed,
+                elapsed_ms: finished_at
+                    .saturating_duration_since(schedule_start)
+                    .as_millis() as u64,
+                interval_ms,
+                target_rps,
+                request_payload_bytes: outcome.request_payload_bytes,
+                response_payload_bytes: outcome.response_payload_bytes,
             })
         }));
 
@@ -2339,12 +2040,44 @@ async fn run_open_model(
     metrics
 }
 
+async fn acquire_open_permit(
+    semaphore: &Arc<tokio::sync::Semaphore>,
+    tasks: &mut JoinSet<Option<ArrivalOutcome>>,
+    metrics: &mut BenchMetrics,
+    shutdown: &AtomicBool,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Ok(permit) = Arc::clone(semaphore).try_acquire_owned() {
+            return Some(permit);
+        }
+        tokio::select! {
+            permit = Arc::clone(semaphore).acquire_owned() => return permit.ok(),
+            joined = tasks.join_next(), if !tasks.is_empty() => {
+                record_arrival(metrics, joined.and_then(Result::ok).flatten());
+            }
+            _ = tokio::time::sleep(OPEN_IDLE_STEP) => {
+                if shutdown.load(Ordering::Relaxed) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 struct ArrivalOutcome {
     lat_ns: u64,
     status: Cow<'static, str>,
     error: Option<String>,
     endpoint: Arc<str>,
     passed: bool,
+    elapsed_ms: u64,
+    interval_ms: u64,
+    target_rps: f64,
+    request_payload_bytes: u64,
+    response_payload_bytes: u64,
 }
 
 fn record_arrival(metrics: &mut BenchMetrics, outcome: Option<ArrivalOutcome>) {
@@ -2356,6 +2089,15 @@ fn record_arrival(metrics: &mut BenchMetrics, outcome: Option<ArrivalOutcome>) {
             &o.endpoint,
             o.passed,
         );
+        metrics.record_chart_sample(BenchSample {
+            interval_ms: o.interval_ms,
+            elapsed_ms: o.elapsed_ms,
+            target_rps: o.target_rps,
+            latency_ns: o.lat_ns,
+            status: &o.status,
+            request_payload_bytes: o.request_payload_bytes,
+            response_payload_bytes: o.response_payload_bytes,
+        });
     }
 }
 
@@ -2419,6 +2161,8 @@ struct RequestOutcome {
     status: Cow<'static, str>,
     error: Option<String>,
     passed: bool,
+    request_payload_bytes: u64,
+    response_payload_bytes: u64,
 }
 
 async fn run_request_with_runner(
@@ -2440,6 +2184,8 @@ async fn run_request_with_runner(
                     TestExecutionStatus::Fail(msg) => Some(msg),
                 },
                 passed,
+                request_payload_bytes: result.request_payload_bytes,
+                response_payload_bytes: result.response_payload_bytes,
             }
         }
         Err(e) => RequestOutcome {
@@ -2447,6 +2193,8 @@ async fn run_request_with_runner(
             status: Cow::Borrowed("ERROR"),
             error: Some(e.to_string()),
             passed: false,
+            request_payload_bytes: 0,
+            response_payload_bytes: 0,
         },
     }
 }
@@ -2479,7 +2227,13 @@ fn worker_runner(config: &BenchConfigResolved, connection_id: u64) -> crate::exe
         None,
     )
     .with_protocol(config.protocol)
-    .with_connection_id(connection_id);
+    .with_connection_id(connection_id)
+    .with_json_request_path(config.force_json_request_path);
+    let runner = if config.capture_descriptor_sets {
+        runner
+    } else {
+        runner.without_descriptor_capture()
+    };
     match config
         .calibration_address
         .as_ref()
@@ -2811,6 +2565,22 @@ fn build_report(
     } else {
         0.0
     };
+    let dispatch =
+        (!metrics.dispatch_lag.is_empty()).then(|| crate::report::bench::DispatchStats {
+            count: metrics.dispatch_lag.total,
+            rps_observed: if elapsed.as_secs_f64() > 0.0 {
+                metrics.dispatch_lag.total as f64 / elapsed.as_secs_f64()
+            } else {
+                0.0
+            },
+            lag_average_ns: metrics
+                .dispatch_lag_total_ns
+                .checked_div(metrics.dispatch_lag.total)
+                .unwrap_or(0),
+            lag_p50_ns: metrics.dispatch_lag.percentile(50.0),
+            lag_p95_ns: metrics.dispatch_lag.percentile(95.0),
+            lag_max_ns: metrics.dispatch_lag.max,
+        });
 
     let latency_dist = metrics.to_percentiles(&config.latency_percentiles);
     let histogram = metrics.to_histogram(10);
@@ -2839,6 +2609,15 @@ fn build_report(
             source: source_for("progress_interval"),
         },
     );
+    if let Some(v) = config.max_rps {
+        options_resolved.insert(
+            "max_rps".to_string(),
+            crate::report::bench::BenchOptionValue {
+                value: v.to_string(),
+                source: source_for("max_rps"),
+            },
+        );
+    }
     if let Some(v) = config.load_start {
         options_resolved.insert(
             "load_start".to_string(),
@@ -2907,12 +2686,16 @@ fn build_report(
             slowest_ns: metrics.slowest_ns,
             rps_observed: rps,
         },
+        dispatch,
         latency_distribution: latency_dist,
         histogram,
         grpc_status_distribution: metrics.grpc_status,
         error_distribution: metrics.error_dist,
+        error_examples: metrics.error_examples,
         threshold_evaluation: threshold_results,
         details: metrics.details,
+        details_truncated: metrics.details_truncated,
+        latency_excludes_errors: !config.count_errors_in_latency,
         tags: {
             let effective_model =
                 if exec_model_for(&config.mode) == ExecModel::Open && has_target_rate(config) {
@@ -2967,9 +2750,28 @@ fn build_report(
             )
         }),
         levels: Vec::new(),
+        time_series: Vec::new(),
     };
 
     Ok(report)
+}
+
+fn chart_time_samples(metrics: &BenchMetrics) -> Vec<crate::report::bench::BenchTimeSample> {
+    metrics
+        .chart_samples
+        .values()
+        .map(|sample| crate::report::bench::BenchTimeSample {
+            elapsed_ms: sample.elapsed_ms,
+            count: sample.count,
+            target_rps: sample.target_rps,
+            latency_p25_ns: sample.latency.percentile(25.0),
+            latency_p50_ns: sample.latency.percentile(50.0),
+            latency_p95_ns: sample.latency.percentile(95.0),
+            grpc_status_counts: sample.grpc_status_counts.clone(),
+            request_payload_bytes: sample.request_payload_bytes,
+            response_payload_bytes: sample.response_payload_bytes,
+        })
+        .collect()
 }
 
 pub fn validate_bench_config(doc: &crate::parser::GctfDocument) -> Result<()> {
@@ -3008,7 +2810,7 @@ pub async fn handle_bench(args: &BenchArgs) -> Result<()> {
         let yaml_content = std::fs::read_to_string(profile_file)
             .with_context(|| format!("Failed to read profile file: {}", profile_file.display()))?;
         let profiles: HashMap<String, HashMap<String, String>> =
-            serde_yaml_ng::from_str(&yaml_content).context("Invalid profile YAML format")?;
+            yaml_serde::from_str(&yaml_content).context("Invalid profile YAML format")?;
         for (name, mut keys) in profiles {
             if let Some(parent) = keys.remove("extends") {
                 let parent_keys = crate::bench::schema::apply_profile(&parent);
@@ -3062,10 +2864,10 @@ pub async fn handle_bench(args: &BenchArgs) -> Result<()> {
     let mut config = BenchConfigResolved::from_cli_and_bench(args, bench_section.as_ref())?;
     config.address_override = args.address.clone();
 
-    let _calibration = if args.calibrate {
-        let target = crate::bench::calibrate::CalibrationTarget::spawn().await?;
+    let mut calibration = if args.calibrate {
+        let target = crate::bench::calibrate::CalibrationProcess::spawn().await?;
         eprintln!(
-            "Calibrating against the built-in no-op target ({})",
+            "Calibrating against the out-of-process no-op target ({})",
             target.address()
         );
         config.calibration_address = Some(target.address().to_string());
@@ -3175,7 +2977,7 @@ pub async fn handle_bench(args: &BenchArgs) -> Result<()> {
     }
     eprintln!();
 
-    let report = run_benchmark(
+    let (report, chart_metrics) = run_benchmark_with_metrics(
         &test_paths,
         &config,
         &args.exclude,
@@ -3260,7 +3062,7 @@ pub async fn handle_bench(args: &BenchArgs) -> Result<()> {
         let tmpl = env.get_template("report").unwrap();
         let report_json = serde_json::to_value(&report)?;
         let rendered = tmpl
-            .render(minijinja::Value::from_serialize(&report_json))
+            .render(minijinja::value::Serde(&report_json))
             .context("Template rendering failed")?;
         if let Some(output) = &args.output {
             std::fs::write(output, &rendered)?;
@@ -3323,7 +3125,13 @@ pub async fn handle_bench(args: &BenchArgs) -> Result<()> {
                 }
             }
             "html" => {
-                let html = report.to_html();
+                let chart_samples = chart_time_samples(&chart_metrics);
+                let custom_series =
+                    crate::report::rhai_reporter::load_configured_bench_chart_series(
+                        &report,
+                        &chart_samples,
+                    );
+                let html = report.to_html_with_chart_series(&chart_samples, &custom_series);
                 if let Some(output) = &args.output {
                     std::fs::write(output, html)?;
                     eprintln!("HTML report written to: {}", output.display());
@@ -3353,6 +3161,10 @@ pub async fn handle_bench(args: &BenchArgs) -> Result<()> {
 
     if let Some(why) = report.failure_reason() {
         anyhow::bail!("{why}");
+    }
+
+    if let Some(target) = calibration.take() {
+        target.shutdown().await?;
     }
 
     Ok(())
@@ -3580,12 +3392,26 @@ mod tests {
             skip_tags: vec![],
             exclude: vec![],
             report_template: None,
+            collect_details: false,
             allure_output_dir: None,
             profile_file: None,
             call: None,
             data: None,
+            diagnose_request_path: false,
+            force_json_request_path: false,
+            capture_descriptor_sets: false,
             list_profiles: false,
         }
+    }
+
+    #[test]
+    fn capture_descriptor_sets_flag_reaches_the_benchmark_runner_config() {
+        let mut args = base_args();
+        args.capture_descriptor_sets = true;
+
+        let config = BenchConfigResolved::from_cli_and_bench(&args, None).expect("config");
+
+        assert!(config.capture_descriptor_sets);
     }
 
     #[test]
@@ -3668,6 +3494,64 @@ mod tests {
         assert_eq!(arrivals[1], Duration::from_millis(10));
     }
 
+    #[tokio::test]
+    async fn open_admission_waits_for_capacity_before_spawning() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&semaphore).acquire_owned().await.unwrap();
+        let mut tasks = JoinSet::new();
+        let mut metrics = BenchMetrics::default();
+        let shutdown = AtomicBool::new(false);
+        let waiting = acquire_open_permit(&semaphore, &mut tasks, &mut metrics, &shutdown);
+        tokio::pin!(waiting);
+
+        tokio::select! {
+            _ = &mut waiting => panic!("admission must wait while capacity is occupied"),
+            _ = tokio::task::yield_now() => {}
+        }
+
+        drop(held);
+        let permit = waiting.await.unwrap();
+        assert_eq!(semaphore.available_permits(), 0);
+        drop(permit);
+        assert_eq!(semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scheduled_arrival_waits_for_capacity_past_the_duration_deadline() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = Arc::clone(&semaphore).acquire_owned().await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut tasks = JoinSet::new();
+        let mut metrics = BenchMetrics::default();
+        let shutdown = AtomicBool::new(false);
+        let permit = {
+            let waiting = acquire_open_permit(&semaphore, &mut tasks, &mut metrics, &shutdown);
+            tokio::pin!(waiting);
+            tokio::select! {
+                _ = &mut waiting => panic!("admission must wait for the held permit"),
+                _ = tokio::task::yield_now() => {}
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(tokio::time::Instant::now() >= deadline);
+
+            drop(held);
+            waiting.await.unwrap()
+        };
+        drop(permit);
+    }
+
+    #[test]
+    fn dispatch_lag_uses_the_intended_arrival_timestamp() {
+        let arrival = Instant::now();
+        let dispatch = arrival + Duration::from_millis(7);
+        let mut metrics = BenchMetrics::default();
+        metrics.record_dispatch(arrival, dispatch);
+
+        assert_eq!(metrics.dispatch_lag.total, 1);
+        assert_eq!(metrics.dispatch_lag_total_ns, 7_000_000);
+        assert_eq!(metrics.dispatch_lag.max, 7_000_000);
+    }
+
     #[test]
     fn open_schedule_duration_arrival_count() {
         let rate = 50.0;
@@ -3704,14 +3588,9 @@ mod tests {
     fn latency_measured_from_arrival() {
         let arrival = Instant::now();
         let delay = Duration::from_millis(20);
-        std::thread::sleep(delay);
-        let finished = Instant::now();
+        let finished = arrival + delay;
         let lat_ns = latency_ns_from_arrival(arrival, finished);
-        assert!(
-            lat_ns >= delay.as_nanos() as u64,
-            "latency {lat_ns}ns should be >= induced delay {}ns",
-            delay.as_nanos()
-        );
+        assert_eq!(lat_ns, delay.as_nanos() as u64);
     }
 
     #[test]
@@ -3782,6 +3661,222 @@ mod tests {
             m.latency.record(s);
         }
         m
+    }
+
+    #[test]
+    fn interval_metrics_aggregate_latency_status_and_payload_bytes() {
+        let mut sample = BenchIntervalMetrics::default();
+        sample.record(BenchSample {
+            interval_ms: 1000,
+            elapsed_ms: 100,
+            target_rps: 30.0,
+            latency_ns: 10,
+            status: "OK",
+            request_payload_bytes: 12,
+            response_payload_bytes: 34,
+        });
+        sample.record(BenchSample {
+            interval_ms: 1000,
+            elapsed_ms: 200,
+            target_rps: 30.0,
+            latency_ns: 20,
+            status: "Unavailable",
+            request_payload_bytes: 56,
+            response_payload_bytes: 78,
+        });
+
+        assert_eq!(sample.elapsed_ms, 200);
+        assert_eq!(sample.count, 2);
+        assert_eq!(sample.interval_ms, 1000);
+        assert_eq!(sample.target_rps, 30.0);
+        assert_eq!(
+            sample.count as f64 * 1000.0 / sample.interval_ms as f64,
+            2.0
+        );
+        assert_eq!(sample.latency.total, 2);
+        assert_eq!(sample.grpc_status_counts["OK"], 1);
+        assert_eq!(sample.grpc_status_counts["Unavailable"], 1);
+        assert_eq!(sample.request_payload_bytes, 68);
+        assert_eq!(sample.response_payload_bytes, 112);
+    }
+
+    #[test]
+    fn chart_samples_use_progress_intervals_and_derive_observed_rps() {
+        let mut metrics = BenchMetrics::default();
+        metrics.record_chart_sample(BenchSample {
+            interval_ms: 1000,
+            elapsed_ms: 120,
+            target_rps: 30.0,
+            latency_ns: 10,
+            status: "OK",
+            request_payload_bytes: 12,
+            response_payload_bytes: 34,
+        });
+        metrics.record_chart_sample(BenchSample {
+            interval_ms: 1000,
+            elapsed_ms: 900,
+            target_rps: 30.0,
+            latency_ns: 20,
+            status: "OK",
+            request_payload_bytes: 56,
+            response_payload_bytes: 78,
+        });
+        metrics.record_chart_sample(BenchSample {
+            interval_ms: 1000,
+            elapsed_ms: 1100,
+            target_rps: 60.0,
+            latency_ns: 30,
+            status: "Unavailable",
+            request_payload_bytes: 1,
+            response_payload_bytes: 2,
+        });
+
+        assert_eq!(metrics.chart_samples.len(), 2);
+        assert_eq!(metrics.chart_samples[&0].count, 2);
+        assert_eq!(metrics.chart_samples[&0].count, 2);
+        assert_eq!(metrics.chart_samples[&1].count, 1);
+        assert_eq!(
+            metrics.chart_samples[&1].grpc_status_counts["Unavailable"],
+            1
+        );
+        let samples = chart_time_samples(&metrics);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].elapsed_ms, 900);
+        assert_eq!(samples[0].count, 2);
+        assert_eq!(samples[0].grpc_status_counts["OK"], 2);
+        assert!(samples[0].latency_p25_ns > 0);
+        assert!(samples[0].latency_p50_ns > 0);
+        assert!(samples[0].latency_p95_ns > 0);
+        assert_eq!(samples[0].request_payload_bytes, 68);
+        assert_eq!(samples[0].response_payload_bytes, 112);
+    }
+
+    #[test]
+    fn chart_samples_coalesce_repeatedly_without_losing_metrics_or_order() {
+        let mut metrics = BenchMetrics::default();
+        for i in 0..1300u64 {
+            metrics.record_chart_sample(BenchSample {
+                interval_ms: 1000,
+                elapsed_ms: i * 1000,
+                target_rps: 60.0,
+                latency_ns: i + 1,
+                status: if i % 2 == 0 { "OK" } else { "Unavailable" },
+                request_payload_bytes: 3,
+                response_payload_bytes: 5,
+            });
+        }
+
+        assert!(metrics.chart_samples.len() <= 600);
+        assert_eq!(
+            metrics.chart_samples.values().map(|s| s.count).sum::<u64>(),
+            1300
+        );
+        assert_eq!(
+            metrics
+                .chart_samples
+                .values()
+                .map(|s| s.latency.total)
+                .sum::<u64>(),
+            1300
+        );
+        assert_eq!(
+            metrics
+                .chart_samples
+                .values()
+                .map(|s| s.grpc_status_counts.values().sum::<u64>())
+                .sum::<u64>(),
+            1300
+        );
+        assert_eq!(
+            metrics
+                .chart_samples
+                .values()
+                .map(|s| s.request_payload_bytes)
+                .sum::<u64>(),
+            3900
+        );
+        assert_eq!(
+            metrics
+                .chart_samples
+                .values()
+                .map(|s| s.response_payload_bytes)
+                .sum::<u64>(),
+            6500
+        );
+        assert!(
+            metrics
+                .chart_samples
+                .values()
+                .map(|s| s.elapsed_ms)
+                .is_sorted()
+        );
+    }
+
+    #[test]
+    fn merging_workers_rebins_samples_to_one_shared_resolution() {
+        let mut fine = BenchMetrics::default();
+        let mut coarse = BenchMetrics::default();
+        for i in 0..1200u64 {
+            fine.record_chart_sample(BenchSample {
+                interval_ms: 1000,
+                elapsed_ms: i * 1000,
+                target_rps: 60.0,
+                latency_ns: i + 1,
+                status: "OK",
+                request_payload_bytes: 1,
+                response_payload_bytes: 2,
+            });
+        }
+        for i in 0..1300u64 {
+            coarse.record_chart_sample(BenchSample {
+                interval_ms: 1000,
+                elapsed_ms: i * 1000,
+                target_rps: 60.0,
+                latency_ns: i + 1,
+                status: "OK",
+                request_payload_bytes: 1,
+                response_payload_bytes: 2,
+            });
+        }
+
+        fine.merge_from(coarse);
+
+        assert!(fine.chart_samples.len() <= 600);
+        assert!(
+            fine.chart_samples
+                .values()
+                .all(|sample| sample.interval_ms == 4000)
+        );
+        assert_eq!(
+            fine.chart_samples.values().map(|s| s.count).sum::<u64>(),
+            2500
+        );
+        assert_eq!(
+            fine.chart_samples
+                .values()
+                .map(|s| s.request_payload_bytes)
+                .sum::<u64>(),
+            2500
+        );
+    }
+
+    #[test]
+    fn chart_samples_shift_across_sequential_concurrency_levels() {
+        let mut metrics = BenchMetrics::default();
+        metrics.record_chart_sample(BenchSample {
+            interval_ms: 1000,
+            elapsed_ms: 900,
+            target_rps: 20.0,
+            latency_ns: 10,
+            status: "OK",
+            request_payload_bytes: 3,
+            response_payload_bytes: 5,
+        });
+
+        metrics.shift_chart_samples(2000);
+
+        assert_eq!(metrics.chart_samples.len(), 1);
+        assert_eq!(metrics.chart_samples[&2].elapsed_ms, 2900);
     }
 
     #[test]
@@ -4064,10 +4159,14 @@ mod tests {
             skip_tags: vec![],
             exclude: vec![],
             report_template: None,
+            collect_details: false,
             allure_output_dir: None,
             profile_file: None,
             call: None,
             data: None,
+            diagnose_request_path: false,
+            force_json_request_path: false,
+            capture_descriptor_sets: false,
             list_profiles: false,
         };
 
@@ -4149,10 +4248,14 @@ mod tests {
             skip_tags: vec![],
             exclude: vec![],
             report_template: None,
+            collect_details: false,
             allure_output_dir: None,
             profile_file: None,
             call: None,
             data: None,
+            diagnose_request_path: false,
+            force_json_request_path: false,
+            capture_descriptor_sets: false,
             list_profiles: false,
         };
 
@@ -4221,10 +4324,14 @@ mod tests {
             skip_tags: vec![],
             exclude: vec![],
             report_template: None,
+            collect_details: false,
             allure_output_dir: None,
             profile_file: None,
             call: None,
             data: None,
+            diagnose_request_path: false,
+            force_json_request_path: false,
+            capture_descriptor_sets: false,
             list_profiles: false,
         };
 
@@ -4286,10 +4393,14 @@ mod tests {
             skip_tags: vec![],
             exclude: vec![],
             report_template: None,
+            collect_details: false,
             allure_output_dir: None,
             profile_file: None,
             call: None,
             data: None,
+            diagnose_request_path: false,
+            force_json_request_path: false,
+            capture_descriptor_sets: false,
             list_profiles: false,
         };
 
@@ -4383,10 +4494,14 @@ mod tests {
             skip_tags: vec![],
             exclude: vec![],
             report_template: None,
+            collect_details: false,
             allure_output_dir: None,
             profile_file: None,
             call: None,
             data: None,
+            diagnose_request_path: false,
+            force_json_request_path: false,
+            capture_descriptor_sets: false,
             list_profiles: false,
         };
 
@@ -4476,10 +4591,14 @@ mod tests {
             skip_tags: vec![],
             exclude: vec![],
             report_template: None,
+            collect_details: false,
             allure_output_dir: None,
             profile_file: None,
             call: None,
             data: None,
+            diagnose_request_path: false,
+            force_json_request_path: false,
+            capture_descriptor_sets: false,
             list_profiles: false,
         };
 
@@ -4535,10 +4654,14 @@ mod tests {
             skip_tags: vec![],
             exclude: vec![],
             report_template: None,
+            collect_details: false,
             allure_output_dir: None,
             profile_file: None,
             call: None,
             data: None,
+            diagnose_request_path: false,
+            force_json_request_path: false,
+            capture_descriptor_sets: false,
             list_profiles: false,
         };
 
@@ -4844,6 +4967,114 @@ mod tests {
         assert_eq!(m.latency.buckets[2], 1);
         assert_eq!(m.latency.buckets[4], 1);
         assert_eq!(m.count, 6);
+    }
+
+    #[test]
+    fn a_later_sweep_level_is_not_dropped_by_the_first_levels_budget() {
+        let mut first = BenchMetrics::for_worker(0, false, 1, 0, true);
+        first.detail_budget = 3;
+        first.concurrency = 1;
+        for i in 0..3 {
+            first.record(i, "OK", None, "e", true);
+        }
+
+        let mut second = BenchMetrics::for_worker(0, false, 1, 0, true);
+        second.detail_budget = 3;
+        second.concurrency = 2;
+        for i in 0..3 {
+            second.record(i, "OK", None, "e", true);
+        }
+
+        let merged = accumulate_level(None, first);
+        let merged = accumulate_level(Some(merged), second);
+        assert_eq!(merged.details.len(), 6);
+        assert_eq!(
+            merged.details.iter().filter(|d| d.concurrency == 2).count(),
+            3
+        );
+    }
+
+    #[test]
+    fn an_error_bucket_keeps_one_bounded_example() {
+        let mut m = BenchMetrics::default();
+        let long = format!("No matching stub found {}", "x".repeat(500));
+        m.record(1, "Unavailable", Some(&long), "e", false);
+        m.record(2, "Unavailable", Some("second message"), "e", false);
+
+        let example = m
+            .error_examples
+            .get("other")
+            .expect("other bucket has an example")
+            .clone();
+        assert!(example.starts_with("No matching stub found"));
+        assert!(example.chars().count() <= ERROR_EXAMPLE_MAX_CHARS);
+
+        let mut other = BenchMetrics::default();
+        other.record(3, "Unavailable", Some("a later message"), "e", false);
+        m.merge_from(other);
+        assert_eq!(
+            m.error_examples.get("other").map(String::as_str),
+            Some(example.as_str()),
+            "the first example per bucket wins across merges"
+        );
+    }
+
+    #[test]
+    fn a_level_that_exactly_fills_its_budget_is_not_truncated() {
+        let mut m = BenchMetrics::for_worker(0, false, 1, 0, true);
+        m.detail_budget = 3;
+        for i in 0..3 {
+            m.record(i, "OK", None, "e", true);
+        }
+        assert_eq!(m.details.len(), 3);
+        assert!(!m.details_truncated);
+    }
+
+    #[test]
+    fn each_sweep_level_keeps_its_own_detail_budget() {
+        let mut first = BenchMetrics::for_worker(0, false, 1, 0, true);
+        first.detail_budget = 3;
+        first.concurrency = 1;
+        for i in 0..5 {
+            first.record(i, "OK", None, "e", true);
+        }
+        assert_eq!(first.details.len(), 3);
+        assert!(first.details_truncated);
+
+        let mut second = BenchMetrics::for_worker(0, false, 1, 0, true);
+        second.detail_budget = 3;
+        second.concurrency = 2;
+        for i in 0..2 {
+            second.record(i, "OK", None, "e", true);
+        }
+        assert_eq!(second.details.len(), 2);
+        assert!(!second.details_truncated);
+
+        let mut sweep = BenchMetrics {
+            collect_details: true,
+            ..Default::default()
+        };
+        sweep.merge_from(first);
+        sweep.merge_from(second);
+        assert_eq!(sweep.details.len(), 5);
+        assert_eq!(
+            sweep.details.iter().filter(|d| d.concurrency == 1).count(),
+            3
+        );
+        assert_eq!(
+            sweep.details.iter().filter(|d| d.concurrency == 2).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn detail_collection_is_capped_and_marks_truncation() {
+        let mut m = BenchMetrics::for_worker(0, false, 1, 0, true);
+        for i in 0..(MAX_LATENCY_SAMPLES as u64 + 1) {
+            m.record(i, "OK", None, "e", true);
+        }
+        assert_eq!(m.details.len(), MAX_LATENCY_SAMPLES);
+        assert!(m.details_truncated);
     }
 
     #[test]

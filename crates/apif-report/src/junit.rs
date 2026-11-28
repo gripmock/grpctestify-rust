@@ -1,6 +1,7 @@
 use super::Reporter;
+use crate::{ReportTest, ReportView};
 use anyhow::{Context, Result};
-use apif_state::{TestResults, TestStatus};
+use apif_state::TestResults;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
@@ -26,7 +27,7 @@ struct TestCaseBuilder {
     name: String,
     classname: String,
     duration_ms: u64,
-    status: TestStatus,
+    status: &'static str,
     error_message: Option<String>,
     failure_body: Option<String>,
     system_out: Option<String>,
@@ -67,7 +68,7 @@ impl TestCaseBuilder {
         }
 
         match self.status {
-            TestStatus::Fail if self.is_execution_error => {
+            "failed" if self.is_execution_error => {
                 let msg = self.error_message.as_deref().unwrap_or("Test errored");
                 xml.push_str(&format!(
                     "      <error message=\"{}\" type=\"ExecutionError\">{}</error>\n",
@@ -75,7 +76,7 @@ impl TestCaseBuilder {
                     escape_xml(msg)
                 ));
             }
-            TestStatus::Fail => {
+            "failed" => {
                 let msg = self.error_message.as_deref().unwrap_or("Test failed");
                 let body = self.failure_body.as_deref().unwrap_or(msg);
                 xml.push_str(&format!(
@@ -84,14 +85,15 @@ impl TestCaseBuilder {
                     escape_xml(body)
                 ));
             }
-            TestStatus::Skip => {
+            "skipped" => {
                 let msg = self.error_message.as_deref().unwrap_or("Test skipped");
                 xml.push_str(&format!(
                     "      <skipped message=\"{}\" />\n",
                     escape_xml(msg)
                 ));
             }
-            TestStatus::Pass => {}
+            "passed" => {}
+            _ => unreachable!(),
         }
 
         if let Some(out) = &self.system_out {
@@ -106,8 +108,8 @@ impl TestCaseBuilder {
     }
 }
 
-fn build_system_out(result: &apif_state::TestResult) -> Option<String> {
-    let ex = result.exchange.as_ref()?;
+fn build_system_out(result: &ReportTest<'_>) -> Option<String> {
+    let ex = result.captured_exchange?;
     let mut out = String::from("=== Captured exchange ===");
     if !ex.headers.is_empty() {
         out.push_str("\nheaders:");
@@ -134,8 +136,12 @@ fn build_system_out(result: &apif_state::TestResult) -> Option<String> {
     Some(out)
 }
 
-fn build_failure_body(result: &apif_state::TestResult) -> Option<String> {
-    let failed: Vec<_> = result.assertions.iter().filter(|a| !a.passed).collect();
+fn build_failure_body(result: &ReportTest<'_>) -> Option<String> {
+    let failed: Vec<_> = result
+        .assertion_diagnostics
+        .iter()
+        .filter(|a| !a.passed)
+        .collect();
     if failed.is_empty() {
         return None;
     }
@@ -160,8 +166,8 @@ fn build_failure_body(result: &apif_state::TestResult) -> Option<String> {
     Some(body)
 }
 
-fn is_execution_error(result: &apif_state::TestResult) -> bool {
-    result.status == TestStatus::Fail && !result.assertions.iter().any(|a| !a.passed)
+fn is_execution_error(result: &ReportTest<'_>) -> bool {
+    result.failure_kind == Some("execution_error")
 }
 
 pub struct JunitReporter {
@@ -176,17 +182,17 @@ impl JunitReporter {
 
 impl Reporter for JunitReporter {
     fn on_suite_end(&self, results: &TestResults) -> Result<()> {
-        let metrics = results.metrics();
-        let duration = metrics.total_duration_ms as f64 / 1000.0;
-        let total = results.total();
-        let skipped = results.skipped();
+        let report = ReportView::from_results(results);
+        let duration = report.summary.duration_ms as f64 / 1000.0;
+        let total = report.summary.total;
+        let skipped = report.summary.skipped;
 
-        let (failures, errors): (usize, usize) = results
-            .all()
+        let (failures, errors): (usize, usize) = report
+            .tests
             .iter()
-            .filter(|r| r.status == TestStatus::Fail)
-            .fold((0, 0), |(f, e), r| {
-                if is_execution_error(r) {
+            .filter(|test| test.outcome == "failed")
+            .fold((0, 0), |(f, e), test| {
+                if is_execution_error(test) {
                     (f, e + 1)
                 } else {
                     (f + 1, e)
@@ -200,35 +206,74 @@ impl Reporter for JunitReporter {
             duration, total, failures, errors, skipped, duration, total, failures, errors, skipped
         );
 
-        for result in results.all() {
-            let display_name = result.meta.name.as_deref().unwrap_or(&result.name);
-            let classname = std::path::Path::new(&result.name)
+        for test in &report.tests {
+            let classname = std::path::Path::new(test.id)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "unknown".to_string());
 
             let mut extra_properties = Vec::new();
-            extra_properties.push(("family".to_string(), result.family.clone()));
-            if let Some(owner) = &result.meta.owner {
+            extra_properties.push(("test_id".to_string(), test.id.to_string()));
+            extra_properties.push(("family".to_string(), test.family.to_string()));
+            if let Some(owner) = &test.metadata.owner {
                 extra_properties.push(("owner".to_string(), owner.clone()));
             }
-            if let Some(summary) = &result.meta.summary {
+            if let Some(summary) = &test.metadata.summary {
                 extra_properties.push(("summary".to_string(), summary.clone()));
             }
-            for link in &result.meta.links {
+            for link in &test.metadata.links {
                 extra_properties.push(("link".to_string(), link.clone()));
+            }
+            if let Some(failure_kind) = test.failure_kind {
+                extra_properties.push(("failure_kind".to_string(), failure_kind.to_string()));
+            }
+            for (index, step) in test.steps.iter().enumerate() {
+                let prefix = format!("step.{}", index + 1);
+                extra_properties.push((format!("{prefix}.passed"), step.passed.to_string()));
+                extra_properties.push((
+                    format!("{prefix}.duration_ms"),
+                    step.duration_ms.to_string(),
+                ));
+                if let Some(address) = &step.address {
+                    extra_properties.push((format!("{prefix}.address"), address.clone()));
+                }
+            }
+            for (index, assertion) in test.assertion_diagnostics.iter().enumerate() {
+                let prefix = format!("assertion.{}", index + 1);
+                extra_properties.push((format!("{prefix}.line"), assertion.line.to_string()));
+                extra_properties
+                    .push((format!("{prefix}.expression"), assertion.expression.clone()));
+                extra_properties.push((format!("{prefix}.passed"), assertion.passed.to_string()));
+                extra_properties.push((
+                    format!("{prefix}.elapsed_ms"),
+                    assertion.elapsed_ms.to_string(),
+                ));
+                for (field, value) in [
+                    ("expected", assertion.expected.as_ref()),
+                    ("actual", assertion.actual.as_ref()),
+                    ("message", assertion.message.as_ref()),
+                    ("endpoint", assertion.endpoint.as_ref()),
+                    ("hint", assertion.hint.as_ref()),
+                ] {
+                    if let Some(value) = value {
+                        extra_properties.push((format!("{prefix}.{field}"), value.clone()));
+                    }
+                }
+            }
+            if test.retried {
+                extra_properties.push(("retried".to_string(), "true".to_string()));
             }
 
             let tc = TestCaseBuilder {
-                name: display_name.to_string(),
+                name: test.name.to_string(),
                 classname,
-                duration_ms: result.duration_ms,
-                status: result.status,
-                error_message: result.error_message.clone(),
-                failure_body: build_failure_body(result),
-                system_out: build_system_out(result),
-                is_execution_error: is_execution_error(result),
-                tags: result.meta.tags.clone(),
+                duration_ms: test.duration_ms,
+                status: test.outcome,
+                error_message: test.error_message.map(str::to_string),
+                failure_body: build_failure_body(test),
+                system_out: build_system_out(test),
+                is_execution_error: is_execution_error(test),
+                tags: test.metadata.tags.clone(),
                 extra_properties,
             };
             xml.push_str(&tc.to_xml());
@@ -281,7 +326,7 @@ mod tests {
             name: "ctrl".into(),
             classname: "suite".into(),
             duration_ms: 10,
-            status: TestStatus::Fail,
+            status: "failed",
             error_message: Some("boom\u{0}\u{1b}[31mred\u{7}".into()),
             failure_body: None,
             system_out: None,
@@ -303,7 +348,7 @@ mod tests {
             name: "test1".into(),
             classname: "suite".into(),
             duration_ms: 100,
-            status: TestStatus::Pass,
+            status: "passed",
             error_message: None,
             failure_body: None,
             system_out: None,
@@ -332,7 +377,7 @@ mod tests {
             name: "test2".into(),
             classname: "suite".into(),
             duration_ms: 200,
-            status: TestStatus::Fail,
+            status: "failed",
             error_message: Some("assertion failed".into()),
             failure_body: None,
             system_out: None,
@@ -351,7 +396,7 @@ mod tests {
             name: "test3".into(),
             classname: "suite".into(),
             duration_ms: 50,
-            status: TestStatus::Skip,
+            status: "skipped",
             error_message: Some("not ready".into()),
             failure_body: None,
             system_out: None,
@@ -369,7 +414,7 @@ mod tests {
             name: "test".into(),
             classname: "suite".into(),
             duration_ms: 100,
-            status: TestStatus::Pass,
+            status: "passed",
             error_message: None,
             failure_body: None,
             system_out: None,
@@ -417,6 +462,11 @@ mod tests {
                 expected: Some("active".into()),
                 actual: Some("pending".into()),
                 hint: None,
+            }])
+            .with_steps(vec![apif_state::TestStepResult {
+                address: Some("127.0.0.1:4770".into()),
+                duration_ms: 8,
+                passed: false,
             }]);
         r.meta = TestMeta {
             owner: Some("team-a".into()),
@@ -442,6 +492,18 @@ mod tests {
         assert!(
             xml.contains("name=\"link\" value=\"http://x\""),
             "link prop: {xml}"
+        );
+        assert!(
+            xml.contains("name=\"step.1.address\" value=\"127.0.0.1:4770\""),
+            "step address: {xml}"
+        );
+        assert!(
+            xml.contains("name=\"step.1.passed\" value=\"false\""),
+            "step outcome: {xml}"
+        );
+        assert!(
+            xml.contains("name=\"assertion.1.expected\" value=\"active\""),
+            "assertion property: {xml}"
         );
     }
 
@@ -492,6 +554,8 @@ mod tests {
             xml.contains("<failure message=\"1 assertion failed\""),
             "assertion failure must be <failure>: {xml}"
         );
+        assert!(xml.contains("failure_kind\" value=\"execution_error\""));
+        assert!(xml.contains("failure_kind\" value=\"assertion_failure\""));
     }
 
     #[cfg_attr(miri, ignore)]

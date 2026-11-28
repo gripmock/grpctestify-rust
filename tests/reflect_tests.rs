@@ -36,7 +36,7 @@ async fn reflect_list_methods_shows_signatures() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reflect_describe_shows_request_response_types() {
+async fn reflect_describe_shows_types_fields_and_enum_values() {
     let address = spawn_health_server().await;
     let output = run_cli(&[
         "reflect",
@@ -51,6 +51,18 @@ async fn reflect_describe_shows_request_response_types() {
     assert!(
         stdout.contains("HealthCheckRequest") && stdout.contains("HealthCheckResponse"),
         "expected request/response types described: {stdout}"
+    );
+    assert!(
+        stdout.contains("service") && stdout.contains("string"),
+        "expected the request's `service: string` field: {stdout}"
+    );
+    assert!(
+        stdout.contains("status") && stdout.contains("ServingStatus"),
+        "expected the response's `status: ServingStatus` field: {stdout}"
+    );
+    assert!(
+        stdout.contains("SERVING") && stdout.contains("NOT_SERVING"),
+        "expected the enum's possible values listed: {stdout}"
     );
 }
 
@@ -131,33 +143,6 @@ async fn reflect_json_format_is_valid_json() {
     let services: Vec<String> =
         serde_json::from_slice(&output.stdout).expect("valid JSON service list");
     assert!(services.iter().any(|s| s == "grpc.health.v1.Health"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reflect_describe_text_shows_nested_fields_and_enum_values() {
-    let address = spawn_health_server().await;
-    let output = run_cli(&[
-        "reflect",
-        "--address",
-        &address,
-        "--plaintext",
-        "--describe",
-        "grpc.health.v1.Health/Check",
-    ]);
-    assert!(output.status.success(), "{:?}", output);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("service") && stdout.contains("string"),
-        "expected the request's `service: string` field: {stdout}"
-    );
-    assert!(
-        stdout.contains("status") && stdout.contains("ServingStatus"),
-        "expected the response's `status: ServingStatus` field: {stdout}"
-    );
-    assert!(
-        stdout.contains("SERVING") && stdout.contains("NOT_SERVING"),
-        "expected the enum's possible values listed: {stdout}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

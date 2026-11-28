@@ -32,3 +32,28 @@ pub use core::{
 };
 
 pub use apif_assert::{AssertionTiming, PluginContext, PluginResult};
+
+pub(crate) fn metadata_value<'a>(
+    values: Option<&'a std::collections::HashMap<String, String>>,
+    name: &str,
+) -> Option<&'a String> {
+    let name = name.to_lowercase();
+    values?
+        .iter()
+        .find(|(key, _)| key.to_lowercase() == name)
+        .map(|(_, value)| value)
+}
+
+pub(crate) fn metadata_name_arg<'a>(
+    args: &'a [serde_json::Value],
+    missing: &'static str,
+    extra: &'static str,
+    wrong_type: &'static str,
+) -> Result<&'a str, &'static str> {
+    match args {
+        [] => Err(missing),
+        [serde_json::Value::String(name)] => Ok(name),
+        [_] => Err(wrong_type),
+        _ => Err(extra),
+    }
+}

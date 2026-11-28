@@ -203,6 +203,24 @@ impl FrameDecoder {
     }
 }
 
+pub(crate) fn framed_application_payload_bytes(data: &[u8]) -> u64 {
+    let mut decoder = FrameDecoder::new();
+    decoder.extend(data);
+    let mut total = 0u64;
+    while let Some((flags, payload)) = decoder.next_frame() {
+        if flags & 0x80 != 0 || flags & 0x02 != 0 {
+            continue;
+        }
+        let len = if flags & 0x01 != 0 {
+            gzip_decompress(&payload).map_or(0, |decoded| decoded.len())
+        } else {
+            payload.len()
+        };
+        total += len as u64;
+    }
+    total
+}
+
 fn compression_header(
     content_type: &str,
     config: &GrpcClientConfig,
@@ -272,6 +290,8 @@ pub struct WebResponse {
     pub headers: HashMap<String, String>,
     pub trailers: HashMap<String, String>,
     pub error: Option<GrpcError>,
+    pub request_payload_bytes: u64,
+    pub response_payload_bytes: u64,
 }
 
 fn grpc_code_from_token(token: &str) -> u32 {
@@ -327,11 +347,19 @@ impl From<WebResponse> for TransportResult {
             headers: r.headers,
             trailers: r.trailers,
             error: r.error,
+            request_payload_bytes: r.request_payload_bytes,
+            response_payload_bytes: r.response_payload_bytes,
         }
     }
 }
 
 impl WebResponse {
+    fn with_payload_bytes(mut self, request: u64, response: u64) -> Self {
+        self.request_payload_bytes = request;
+        self.response_payload_bytes = response;
+        self
+    }
+
     fn http_error(status: reqwest::StatusCode, body: &[u8], headers: ResponseHeaders) -> Self {
         let message = if body.is_empty() {
             format!("HTTP {} from server", status)
@@ -357,7 +385,7 @@ async fn resolve_method(
     service_name: &str,
     method_name: &str,
 ) -> Result<ResolvedMethod> {
-    let pool = load_descriptor_pool(config)?;
+    let pool = load_descriptor_pool(config).await?;
     let svc = pool
         .get_service_by_name(service_name)
         .ok_or_else(|| anyhow!("Service '{}' not found", service_name))?;
@@ -377,17 +405,9 @@ async fn resolve_method(
     })
 }
 
-fn load_descriptor_pool(config: &GrpcClientConfig) -> Result<DescriptorPool> {
-    let desc_path = config
-        .proto_config
-        .as_ref()
-        .and_then(|p| p.descriptor.as_ref())
-        .ok_or_else(|| anyhow!("No proto descriptor configured"))?;
-    let desc_bytes = std::fs::read(desc_path)
-        .with_context(|| format!("Failed to read descriptor file: {}", desc_path))?;
-    let fds = prost_types::FileDescriptorSet::decode(&*desc_bytes)
-        .with_context(|| "Failed to decode FileDescriptorSet")?;
-    DescriptorPool::from_file_descriptor_set(fds).with_context(|| "Failed to build descriptor pool")
+async fn load_descriptor_pool(config: &GrpcClientConfig) -> Result<DescriptorPool> {
+    let pool = apif_grpc_transport::tonic::descriptor::load_descriptors(config).await?;
+    Ok((*pool).clone())
 }
 
 async fn connect_rpc(
@@ -453,6 +473,7 @@ async fn connect_rpc_unary_json(
 ) -> Result<WebResponse> {
     let body =
         serde_json::to_vec(&request_body).with_context(|| "Failed to serialize request body")?;
+    let request_payload_bytes = body.len() as u64;
     let body = maybe_gzip_request(body, config)?;
 
     let (status, response_bytes, headers) =
@@ -466,9 +487,11 @@ async fn connect_rpc_unary_json(
                 error: Some(connect_error_from_json(&err_body)),
                 headers: public_response_headers(headers),
                 ..Default::default()
-            });
+            }
+            .with_payload_bytes(request_payload_bytes, 0));
         }
-        return Ok(WebResponse::http_error(status, &response_bytes, headers));
+        return Ok(WebResponse::http_error(status, &response_bytes, headers)
+            .with_payload_bytes(request_payload_bytes, 0));
     }
 
     match serde_json::from_slice::<Value>(&response_bytes) {
@@ -485,6 +508,8 @@ async fn connect_rpc_unary_json(
                 headers: response_headers,
                 trailers,
                 error,
+                request_payload_bytes,
+                response_payload_bytes: response_bytes.len() as u64,
             });
         }
         Err(_) => {
@@ -496,6 +521,8 @@ async fn connect_rpc_unary_json(
                     headers: HashMap::new(),
                     trailers,
                     error,
+                    request_payload_bytes,
+                    response_payload_bytes: framed_application_payload_bytes(&response_bytes),
                 });
             }
         }
@@ -516,6 +543,7 @@ async fn connect_rpc_unary_proto(
     output_desc: &MessageDescriptor,
 ) -> Result<WebResponse> {
     let request_bytes = serialize_message(&request_body, input_desc)?;
+    let request_payload_bytes = request_bytes.len() as u64;
     let request_bytes = maybe_gzip_request(request_bytes, config)?;
 
     let (status, response_bytes, headers) = send_http_post(
@@ -535,9 +563,11 @@ async fn connect_rpc_unary_proto(
                 error: Some(connect_error_from_json(&err_body)),
                 headers: public_response_headers(headers),
                 ..Default::default()
-            });
+            }
+            .with_payload_bytes(request_payload_bytes, 0));
         }
-        return Ok(WebResponse::http_error(status, &response_bytes, headers));
+        return Ok(WebResponse::http_error(status, &response_bytes, headers)
+            .with_payload_bytes(request_payload_bytes, 0));
     }
 
     let msg = DynamicMessage::decode(output_desc.clone(), response_bytes.as_slice())
@@ -557,6 +587,8 @@ async fn connect_rpc_unary_proto(
         headers: response_headers,
         trailers,
         error,
+        request_payload_bytes,
+        response_payload_bytes: response_bytes.len() as u64,
     })
 }
 
@@ -568,6 +600,7 @@ async fn connect_rpc_stream_json(
 ) -> Result<WebResponse> {
     let body =
         serde_json::to_vec(&request_body).with_context(|| "Failed to serialize request body")?;
+    let request_payload_bytes = body.len() as u64;
     let compress = config.compression == CompressionMode::Gzip;
     let framed = encode_connect_envelope_compressed(&body, false, compress)?;
 
@@ -590,12 +623,14 @@ async fn connect_rpc_stream_json(
                 error: Some(connect_error_from_json(&err_body)),
                 headers: public_response_headers(headers),
                 ..Default::default()
-            });
+            }
+            .with_payload_bytes(request_payload_bytes, 0));
         }
-        return Ok(WebResponse::http_error(status, &response_bytes, headers));
+        return Ok(WebResponse::http_error(status, &response_bytes, headers)
+            .with_payload_bytes(request_payload_bytes, 0));
     }
 
-    let (messages, message_offsets_ms, trailers, error) =
+    let (messages, message_offsets_ms, trailers, error, response_payload_bytes) =
         parse_connect_stream(&mut body_stream, None, &headers).await?;
     Ok(WebResponse {
         messages,
@@ -603,6 +638,8 @@ async fn connect_rpc_stream_json(
         headers: public_response_headers(headers),
         trailers,
         error,
+        request_payload_bytes,
+        response_payload_bytes,
     })
 }
 
@@ -615,6 +652,7 @@ async fn connect_rpc_stream_proto(
     output_desc: &MessageDescriptor,
 ) -> Result<WebResponse> {
     let request_bytes = serialize_message(&request_body, input_desc)?;
+    let request_payload_bytes = request_bytes.len() as u64;
     let compress = config.compression == CompressionMode::Gzip;
     let framed = encode_connect_envelope_compressed(&request_bytes, false, compress)?;
 
@@ -637,12 +675,14 @@ async fn connect_rpc_stream_proto(
                 error: Some(connect_error_from_json(&err_body)),
                 headers: public_response_headers(headers),
                 ..Default::default()
-            });
+            }
+            .with_payload_bytes(request_payload_bytes, 0));
         }
-        return Ok(WebResponse::http_error(status, &response_bytes, headers));
+        return Ok(WebResponse::http_error(status, &response_bytes, headers)
+            .with_payload_bytes(request_payload_bytes, 0));
     }
 
-    let (messages, message_offsets_ms, trailers, error) =
+    let (messages, message_offsets_ms, trailers, error, response_payload_bytes) =
         parse_connect_stream(&mut body_stream, Some(output_desc), &headers).await?;
     Ok(WebResponse {
         messages,
@@ -650,6 +690,8 @@ async fn connect_rpc_stream_proto(
         headers: public_response_headers(headers),
         trailers,
         error,
+        request_payload_bytes,
+        response_payload_bytes,
     })
 }
 
@@ -720,6 +762,7 @@ async fn grpc_web_json(
 ) -> Result<WebResponse> {
     let json_bytes =
         serde_json::to_vec(&request_body).with_context(|| "Failed to serialize request body")?;
+    let request_payload_bytes = json_bytes.len() as u64;
 
     let (body, content_type) =
         frame_grpc_web_request(json_bytes, "application/grpc-web+json", config)?;
@@ -736,10 +779,11 @@ async fn grpc_web_json(
 
     if !status.is_success() {
         let response_bytes = collect_stream(&mut body_stream).await?;
-        return Ok(WebResponse::http_error(status, &response_bytes, headers));
+        return Ok(WebResponse::http_error(status, &response_bytes, headers)
+            .with_payload_bytes(request_payload_bytes, 0));
     }
 
-    let (mut messages, mut message_offsets_ms, mut trailers, mut error) =
+    let (mut messages, mut message_offsets_ms, mut trailers, mut error, response_payload_bytes) =
         parse_grpc_web_response(&mut body_stream, None, &headers).await?;
     apply_grpc_web_header_trailers(&headers, &mut trailers, &mut error);
     enrich_grpc_web_error(&mut messages, &mut error);
@@ -753,6 +797,8 @@ async fn grpc_web_json(
         headers: response_headers,
         trailers,
         error,
+        request_payload_bytes,
+        response_payload_bytes,
     })
 }
 
@@ -765,6 +811,7 @@ async fn parse_grpc_web_response<S>(
     Vec<u64>,
     HashMap<String, String>,
     Option<GrpcError>,
+    u64,
 )>
 where
     S: Stream<Item = Result<Vec<u8>>> + Unpin,
@@ -776,7 +823,13 @@ where
             Some(desc) => parse_grpc_web_framed_proto(&framed, desc),
             None => parse_grpc_web_framed_json(&framed),
         };
-        Ok((messages, vec![], trailers, error))
+        Ok((
+            messages,
+            vec![],
+            trailers,
+            error,
+            framed_application_payload_bytes(&framed),
+        ))
     } else {
         parse_grpc_web_stream(body_stream, output_desc).await
     }
@@ -791,6 +844,7 @@ async fn grpc_web_binary(
     output_desc: &MessageDescriptor,
 ) -> Result<WebResponse> {
     let request_bytes = serialize_message(&request_body, input_desc)?;
+    let request_payload_bytes = request_bytes.len() as u64;
 
     let (body, content_type) =
         frame_grpc_web_request(request_bytes, "application/grpc-web+proto", config)?;
@@ -818,7 +872,7 @@ async fn grpc_web_binary(
         };
     }
 
-    let (messages, message_offsets_ms, mut trailers, mut error) =
+    let (messages, message_offsets_ms, mut trailers, mut error, response_payload_bytes) =
         parse_grpc_web_response(&mut body_stream, Some(output_desc), &headers).await?;
     apply_grpc_web_header_trailers(&headers, &mut trailers, &mut error);
     Ok(WebResponse {
@@ -827,6 +881,8 @@ async fn grpc_web_binary(
         headers: public_response_headers(headers),
         trailers,
         error,
+        request_payload_bytes,
+        response_payload_bytes,
     })
 }
 
@@ -945,7 +1001,7 @@ fn effective_request_timeout_secs(configured: u64) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HttpClientCacheKey {
     timeout_seconds: u64,
-    tls_config: Option<TlsConfig>,
+    tls_config: Option<std::sync::Arc<TlsConfig>>,
     connection_id: u64,
 }
 
@@ -1091,7 +1147,7 @@ fn build_post_request(
     }
 
     if let Some(ref metadata) = config.metadata {
-        for (k, v) in metadata {
+        for (k, v) in metadata.iter() {
             if k.eq_ignore_ascii_case("user-agent") || k.eq_ignore_ascii_case(GRPC_WEB_TEXT_FLAG) {
                 continue;
             }
@@ -1383,6 +1439,7 @@ async fn parse_grpc_web_stream<S>(
     Vec<u64>,
     HashMap<String, String>,
     Option<GrpcError>,
+    u64,
 )>
 where
     S: Stream<Item = Result<Vec<u8>>> + Unpin,
@@ -1392,11 +1449,15 @@ where
     let mut offsets_ms = Vec::new();
     let mut trailers = HashMap::new();
     let mut error = None;
+    let mut payload_bytes = 0u64;
     let started = std::time::Instant::now();
 
     while let Some(chunk) = chunks.next().await {
         decoder.extend(&chunk?);
         while let Some((flags, payload)) = decoder.next_frame() {
+            if let Some(payload) = grpc_web_frame_data(flags, &payload) {
+                payload_bytes += payload.len() as u64;
+            }
             match output_desc {
                 Some(desc) => push_grpc_web_frame_proto(
                     flags,
@@ -1427,11 +1488,12 @@ where
         && !decoder.remaining().is_empty()
         && let Ok(msg) = DynamicMessage::decode(desc.clone(), decoder.remaining())
     {
+        payload_bytes += decoder.remaining().len() as u64;
         messages.push(dynamic_message_to_json(&msg));
         offsets_ms.push(started.elapsed().as_millis() as u64);
     }
 
-    Ok((messages, offsets_ms, trailers, error))
+    Ok((messages, offsets_ms, trailers, error, payload_bytes))
 }
 
 fn dynamic_message_to_json(msg: &DynamicMessage) -> Value {
@@ -1634,6 +1696,7 @@ async fn parse_connect_stream<S>(
     Vec<u64>,
     HashMap<String, String>,
     Option<GrpcError>,
+    u64,
 )>
 where
     S: Stream<Item = Result<Vec<u8>>> + Unpin,
@@ -1643,11 +1706,20 @@ where
     let mut offsets_ms = Vec::new();
     let mut trailers = HashMap::new();
     let mut error = None;
+    let mut payload_bytes = 0u64;
     let started = std::time::Instant::now();
 
     while let Some(chunk) = chunks.next().await {
         decoder.extend(&chunk?);
         while let Some((flags, payload)) = decoder.next_frame() {
+            if flags & 0x02 == 0 {
+                let len = if flags & 0x01 != 0 {
+                    gzip_decompress(&payload).map_or(0, |decoded| decoded.len())
+                } else {
+                    payload.len()
+                };
+                payload_bytes += len as u64;
+            }
             push_connect_frame(
                 flags,
                 &payload,
@@ -1672,13 +1744,42 @@ where
         }
     }
 
-    Ok((messages, offsets_ms, trailers, error))
+    Ok((messages, offsets_ms, trailers, error, payload_bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn web_transports_load_local_proto_files_through_the_shared_descriptor_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let proto = dir.path().join("service.proto");
+        std::fs::write(
+            &proto,
+            "edition = \"2023\";\npackage editions;\nmessage Request { int32 value = 1; }\nmessage Reply {}\nservice Service { rpc Call(Request) returns (Reply); }\n",
+        )
+        .expect("write schema");
+
+        for protocol in [WireProtocol::ConnectRpc, WireProtocol::GrpcWeb] {
+            let config = GrpcClientConfig {
+                protocol,
+                proto_config: Some(std::sync::Arc::new(crate::grpc::ProtoConfig {
+                    files: vec![proto.to_string_lossy().into_owned()],
+                    import_paths: vec![dir.path().to_string_lossy().into_owned()],
+                    descriptor: None,
+                    descriptor_set_bytes: None,
+                })),
+                ..Default::default()
+            };
+            let pool = load_descriptor_pool(&config)
+                .await
+                .expect("load local Editions schema");
+
+            assert!(pool.get_service_by_name("editions.Service").is_some());
+        }
+    }
 
     #[test]
     fn request_timeout_honors_explicit_small_values() {
@@ -1780,7 +1881,7 @@ a9iy8oFRmGwJBQb5oxLGtdLhWOyhRANCAAQTC9x4TBp/gTmAGuIHWKFvEBrXpgRG
     fn tls_test_config(tls: crate::grpc::client::TlsConfig) -> GrpcClientConfig {
         GrpcClientConfig {
             address: "localhost:8080".to_string(),
-            tls_config: Some(tls),
+            tls_config: Some(std::sync::Arc::new(tls)),
             ..Default::default()
         }
     }
@@ -1971,10 +2072,10 @@ a9iy8oFRmGwJBQb5oxLGtdLhWOyhRANCAAQTC9x4TBp/gTmAGuIHWKFvEBrXpgRG
         let config = GrpcClientConfig {
             address: "localhost:8080".to_string(),
             timeout_seconds: 4242,
-            tls_config: Some(crate::grpc::client::TlsConfig {
+            tls_config: Some(std::sync::Arc::new(crate::grpc::client::TlsConfig {
                 insecure_skip_verify: true,
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         };
         let key = http_client_cache_key(&config);
@@ -2077,6 +2178,20 @@ a9iy8oFRmGwJBQb5oxLGtdLhWOyhRANCAAQTC9x4TBp/gTmAGuIHWKFvEBrXpgRG
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["seq"], 1);
         assert_eq!(messages[1]["seq"], 2);
+    }
+
+    #[test]
+    fn payload_size_ignores_frames_and_trailers() {
+        let data = b"payload";
+        let mut framed = vec![0x00];
+        framed.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        framed.extend_from_slice(data);
+        let trailer = b"grpc-status: 0";
+        framed.push(0x80);
+        framed.extend_from_slice(&(trailer.len() as u32).to_be_bytes());
+        framed.extend_from_slice(trailer);
+
+        assert_eq!(framed_application_payload_bytes(&framed), data.len() as u64);
     }
 
     #[test]
@@ -2668,10 +2783,10 @@ a9iy8oFRmGwJBQb5oxLGtdLhWOyhRANCAAQTC9x4TBp/gTmAGuIHWKFvEBrXpgRG
     fn grpc_web_text_config() -> GrpcClientConfig {
         GrpcClientConfig {
             protocol: WireProtocol::GrpcWeb,
-            metadata: Some(HashMap::from([(
+            metadata: Some(std::sync::Arc::new(HashMap::from([(
                 GRPC_WEB_TEXT_FLAG.to_string(),
                 "true".to_string(),
-            )])),
+            )]))),
             ..Default::default()
         }
     }
@@ -2681,10 +2796,10 @@ a9iy8oFRmGwJBQb5oxLGtdLhWOyhRANCAAQTC9x4TBp/gTmAGuIHWKFvEBrXpgRG
         assert!(grpc_web_text_enabled(&grpc_web_text_config()));
         assert!(!grpc_web_text_enabled(&GrpcClientConfig::default()));
         let off = GrpcClientConfig {
-            metadata: Some(HashMap::from([(
+            metadata: Some(std::sync::Arc::new(HashMap::from([(
                 GRPC_WEB_TEXT_FLAG.to_string(),
                 "false".to_string(),
-            )])),
+            )]))),
             ..Default::default()
         };
         assert!(!grpc_web_text_enabled(&off));
@@ -2833,7 +2948,8 @@ a9iy8oFRmGwJBQb5oxLGtdLhWOyhRANCAAQTC9x4TBp/gTmAGuIHWKFvEBrXpgRG
                 let chunks = chunk_at(&data, &[cut]);
                 let stream =
                     futures::stream::iter(chunks.into_iter().map(Ok::<Vec<u8>, anyhow::Error>));
-                let (m, _o, t, e) = parse_grpc_web_stream(Box::pin(stream), None).await.unwrap();
+                let (m, _o, t, e, _payload_bytes) =
+                    parse_grpc_web_stream(Box::pin(stream), None).await.unwrap();
                 assert_eq!(m, want_m, "messages differ at cut {cut}");
                 assert_eq!(t, want_t, "trailers differ at cut {cut}");
                 assert_eq!(e.is_some(), want_e.is_some(), "error differs at cut {cut}");
@@ -2866,9 +2982,10 @@ a9iy8oFRmGwJBQb5oxLGtdLhWOyhRANCAAQTC9x4TBp/gTmAGuIHWKFvEBrXpgRG
                 let chunks = chunk_at(&data, &[cut]);
                 let stream =
                     futures::stream::iter(chunks.into_iter().map(Ok::<Vec<u8>, anyhow::Error>));
-                let (m, _o, t, _e) = parse_connect_stream(Box::pin(stream), None, &headers)
-                    .await
-                    .unwrap();
+                let (m, _o, t, _e, _payload_bytes) =
+                    parse_connect_stream(Box::pin(stream), None, &headers)
+                        .await
+                        .unwrap();
                 assert_eq!(m, want_m, "messages differ at cut {cut}");
                 assert_eq!(t, want_t, "trailers differ at cut {cut}");
             }
@@ -2886,7 +3003,8 @@ a9iy8oFRmGwJBQb5oxLGtdLhWOyhRANCAAQTC9x4TBp/gTmAGuIHWKFvEBrXpgRG
             let chunks: Vec<Vec<u8>> = data.iter().map(|b| vec![*b]).collect();
             let stream =
                 futures::stream::iter(chunks.into_iter().map(Ok::<Vec<u8>, anyhow::Error>));
-            let (m, _o, _t, _e) = parse_grpc_web_stream(Box::pin(stream), None).await.unwrap();
+            let (m, _o, _t, _e, _payload_bytes) =
+                parse_grpc_web_stream(Box::pin(stream), None).await.unwrap();
             assert_eq!(m.len(), 1);
             assert_eq!(m[0]["reply"], "hi");
         });
@@ -3026,7 +3144,7 @@ a9iy8oFRmGwJBQb5oxLGtdLhWOyhRANCAAQTC9x4TBp/gTmAGuIHWKFvEBrXpgRG
                 data.extend_from_slice(&body);
             }
             let stream = futures::stream::iter(vec![Ok::<Vec<u8>, anyhow::Error>(data)]);
-            let (messages, offsets, _t, _e) =
+            let (messages, offsets, _t, _e, _payload_bytes) =
                 parse_grpc_web_stream(Box::pin(stream), None).await.unwrap();
             assert_eq!(messages.len(), 2);
             assert_eq!(offsets.len(), messages.len(), "one offset per message");

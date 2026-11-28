@@ -14,67 +14,6 @@ use crate::parser;
 use crate::parser::ast::{SectionContent, SectionType};
 use crate::report::{AstOverview, InspectReport, SectionInfo};
 
-fn bench_resolved_options(
-    doc: &parser::GctfDocument,
-) -> Option<Vec<crate::report::BenchResolvedOption>> {
-    let bench_section = doc.bench_key_values()?;
-    let config = BenchConfigResolved::from_bench_section(Some(bench_section)).ok()?;
-
-    let mut out = Vec::new();
-    for (internal_key, output_key) in [
-        ("concurrency", "concurrency"),
-        ("load_schedule", "load_schedule"),
-        ("load_start", "load_start"),
-        ("load_step", "load_step"),
-        ("load_end", "load_end"),
-        ("load_step_duration", "load_step_duration"),
-        ("load_max_duration", "load_max_duration"),
-        ("progress_interval", "progress_interval"),
-    ] {
-        let source = config
-            .option_sources
-            .get(internal_key)
-            .copied()
-            .unwrap_or(crate::commands::bench::BenchOptionSource::Default)
-            .as_str()
-            .to_string();
-        let value = match internal_key {
-            "concurrency" => config.concurrency.to_string(),
-            "load_schedule" => config.load_schedule.clone(),
-            "load_start" => config
-                .load_start
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "<none>".to_string()),
-            "load_step" => config
-                .load_step
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "<none>".to_string()),
-            "load_end" => config
-                .load_end
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "<none>".to_string()),
-            "load_step_duration" => config
-                .load_step_duration
-                .map(|v| format!("{}ms", v.as_millis()))
-                .unwrap_or_else(|| "<none>".to_string()),
-            "load_max_duration" => config
-                .load_max_duration
-                .map(|v| format!("{}ms", v.as_millis()))
-                .unwrap_or_else(|| "<none>".to_string()),
-            "progress_interval" => format!("{}ms", config.progress_interval.as_millis()),
-            _ => "<n/a>".to_string(),
-        };
-
-        out.push(crate::report::BenchResolvedOption {
-            key: output_key.to_string(),
-            value,
-            source,
-        });
-    }
-
-    Some(out)
-}
-
 fn workflow_validation_errors(workflow: &Workflow) -> Vec<String> {
     for event in workflow.validation_results() {
         if let crate::execution::WorkflowEvent::ValidationResult { passed, errors } = event
@@ -108,13 +47,10 @@ fn sort_report_diagnostics(diags: &mut [crate::report::Diagnostic]) {
 }
 
 pub async fn handle_inspect(args: &InspectArgs) -> Result<()> {
-    apif_semantics::register_extra_plugin_names(crate::commands::check::rhai_plugin_names());
-    apif_optimizer::register_extra_boolean_plugins(
-        crate::commands::check::rhai_boolean_plugin_names(),
-    );
-    crate::parser::register_extra_inline_option_keys(
-        crate::plugins::rhai_plugin::load_all_inline_option_keys(),
-    );
+    let plugin_metadata = crate::plugins::rhai_plugin::configured_plugin_metadata();
+    apif_semantics::register_extra_plugin_names(plugin_metadata.plugin_names);
+    apif_optimizer::register_extra_boolean_plugins(plugin_metadata.optimizer_safe_boolean_names);
+    crate::parser::register_extra_inline_option_keys(plugin_metadata.inline_option_keys);
 
     let file_path = &args.file;
     if !file_path.exists() {
@@ -177,26 +113,6 @@ fn print_json_report(
     let mut semantic_diagnostics: Vec<crate::report::Diagnostic> = Vec::new();
     let mut optimization_hints: Vec<crate::report::Diagnostic> = Vec::new();
     let file_str = file_path.to_string_lossy().to_string();
-
-    if let Some(source) = doc.metadata.source.as_deref() {
-        for dep in parser::detect_deprecations(&parser::tokenize_gctf(source)) {
-            let line = dep.range.start.line + 1;
-            let (code, hint) = if dep.message.contains("HEADERS") {
-                (
-                    "DEPRECATED_SECTION",
-                    Some("Replace --- HEADERS --- with --- REQUEST_HEADERS ---"),
-                )
-            } else {
-                ("DEPRECATED_KEY_SPELLING", None)
-            };
-            let mut diag = crate::report::Diagnostic::warning(&file_str, code, &dep.message, line);
-            if let Some(h) = hint {
-                diag = diag.with_hint(h);
-            }
-            inspect_diagnostics.push(diag);
-        }
-    }
-
     for (doc_idx, d) in doc.iter_chain().enumerate() {
         let w = Workflow::from_document_with_analysis(&d.detached());
         for err in workflow_validation_errors(&w) {
@@ -336,7 +252,7 @@ fn print_json_report(
         optimization_hints,
         inferred_rpc_mode: Some(plan.summary.rpc_mode_name.clone()),
         effective_runtime: effective_runtime.map(|r| serde_json::to_value(&r).unwrap_or_default()),
-        bench_resolved: bench_resolved_options(doc),
+        bench_resolved: crate::commands::bench::resolved_options(doc),
     };
     match serde_json::to_string_pretty(&report) {
         Ok(json) => println!("{}", json),
@@ -985,7 +901,7 @@ fn print_source_info(doc: &parser::GctfDocument, file_path: &Path) {
         _ => return,
     };
 
-    let sources: Vec<SourceDefinition> = match serde_yaml_ng::from_str(raw) {
+    let sources: Vec<SourceDefinition> = match yaml_serde::from_str(raw) {
         Ok(s) => s,
         Err(_) => return,
     };

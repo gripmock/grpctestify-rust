@@ -19,9 +19,11 @@ pub mod index_cmd;
 pub mod inspect;
 pub mod list;
 pub mod lsp;
+pub mod mcp;
 pub mod plugins;
 pub mod query_cmd;
 pub mod reflect;
+pub mod replay;
 pub mod run;
 pub mod scaffold;
 pub mod serve;
@@ -40,11 +42,14 @@ pub use index_cmd::handle_index;
 pub use inspect::handle_inspect;
 pub use list::handle_list;
 pub use lsp::handle_lsp;
+pub use mcp::handle_mcp;
 pub use plugins::{
-    handle_plugins_install, handle_plugins_list, handle_plugins_remove, handle_plugins_update,
+    handle_plugins_info, handle_plugins_install, handle_plugins_list, handle_plugins_remove,
+    handle_plugins_search, handle_plugins_update, handle_plugins_upgrade,
 };
 pub use query_cmd::handle_query;
 pub use reflect::handle_reflect;
+pub use replay::run as replay_bundle;
 pub use run::run_tests;
 pub use scaffold::handle_scaffold;
 pub use serve::handle_play;

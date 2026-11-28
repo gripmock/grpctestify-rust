@@ -13,6 +13,7 @@ export type ImportedCommand = {
 const OPTION_KEYS: Record<string, string> = {
   'max-time': 'timeout',
   compression: 'compression',
+  authority: 'authority',
 };
 
 export type ImportPlan = {

@@ -10,8 +10,9 @@ fn resolve_tls_config(tls: bool, insecure: bool) -> Option<TlsConfig> {
 fn client_config(args: &HealthArgs) -> GrpcClientConfig {
     GrpcClientConfig {
         address: args.address.clone(),
+        authority: None,
         timeout_seconds: args.timeout,
-        tls_config: resolve_tls_config(args.tls, args.insecure),
+        tls_config: resolve_tls_config(args.tls, args.insecure).map(std::sync::Arc::new),
         proto_config: None,
         metadata: None,
         target_service: None,
@@ -22,6 +23,7 @@ fn client_config(args: &HealthArgs) -> GrpcClientConfig {
             .parse::<WireProtocol>()
             .unwrap_or(crate::grpc::WireProtocol::Grpc),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        resolved_addresses: None,
     }
 }
 

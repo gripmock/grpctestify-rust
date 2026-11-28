@@ -15,6 +15,7 @@ use prost::Message;
 use prost_reflect::{DescriptorPool, ReflectMessage};
 use prost_types::FileDescriptorProto;
 use std::collections::{HashMap, HashSet};
+use std::process::Command;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{Mutex as TokioMutex, RwLock};
 use tonic::Request;
@@ -28,6 +29,13 @@ static DESCRIPTOR_CACHE: LazyLock<RwLock<HashMap<String, Arc<DescriptorPool>>>> 
 static DESCRIPTOR_LOAD_MUTEX: LazyLock<TokioMutex<()>> = LazyLock::new(|| TokioMutex::new(()));
 
 pub async fn load_descriptors(config: &GrpcClientConfig) -> Result<Arc<DescriptorPool>> {
+    if let Some(bytes) = config
+        .proto_config
+        .as_deref()
+        .and_then(|cfg| cfg.descriptor_set_bytes.as_deref())
+    {
+        return Ok(Arc::new(load_descriptor_set(bytes)?));
+    }
     let cache_key = build_cache_key(config);
     {
         let cache = DESCRIPTOR_CACHE.read().await;
@@ -108,7 +116,7 @@ fn build_cache_key(config: &GrpcClientConfig) -> String {
 fn load_from_descriptor_file(path: &str) -> Result<DescriptorPool> {
     let bytes =
         std::fs::read(path).with_context(|| format!("Failed to read descriptor file: {}", path))?;
-    let set = prost_types::FileDescriptorSet::decode(bytes.as_slice())
+    let set = super::editions::normalize_descriptor_set(&bytes)
         .with_context(|| format!("Failed to decode descriptor set: {}", path))?;
     if set.file.is_empty() {
         return Err(anyhow!("Descriptor file contains no descriptors: {}", path));
@@ -116,6 +124,18 @@ fn load_from_descriptor_file(path: &str) -> Result<DescriptorPool> {
     let mut pool = new_pool_with_wkt();
     pool.add_file_descriptor_set(set)
         .map_err(|_| anyhow!("Failed to create pool from descriptor file: {}", path))?;
+    Ok(pool)
+}
+
+pub fn load_descriptor_set(bytes: &[u8]) -> Result<DescriptorPool> {
+    let set = super::editions::normalize_descriptor_set(bytes)
+        .context("Failed to decode inline descriptor set")?;
+    if set.file.is_empty() {
+        return Err(anyhow!("Inline descriptor set contains no descriptors"));
+    }
+    let mut pool = new_pool_with_wkt();
+    pool.add_file_descriptor_set(set)
+        .map_err(|e| anyhow!("Failed to create pool from inline descriptor set: {e}"))?;
     Ok(pool)
 }
 
@@ -145,21 +165,51 @@ pub(crate) fn load_from_proto_files(
         import_paths
     };
 
-    let fds = protox::compile(files, roots).map_err(|e| {
+    let bytes = compile_proto_files(files, roots).map_err(|error| {
         if import_paths.is_empty() {
             anyhow!(
-                "Failed to compile proto files: {} (looked in {}; name the root with `import_paths:` in the PROTO section)",
-                e,
+                "Failed to compile proto files: {error} (looked in {}; name the root with `import_paths:` in the PROTO section)",
                 roots.join(", ")
             )
         } else {
-            anyhow!("Failed to compile proto files: {}", e)
+            anyhow!("Failed to compile proto files: {error}")
         }
     })?;
+    let fds = super::editions::normalize_descriptor_set(&bytes)?;
     let mut pool = new_pool_with_wkt();
     pool.add_file_descriptor_set(fds)
         .map_err(|e| anyhow!("Failed to build pool from proto files: {}", e))?;
     Ok(pool)
+}
+
+fn compile_proto_files(files: &[String], roots: &[String]) -> Result<Vec<u8>> {
+    let output_file = tempfile::Builder::new()
+        .suffix(".descriptor_set")
+        .tempfile()
+        .context("Failed to create temporary descriptor set")?;
+    let mut command = Command::new(
+        protoc_bin_vendored::protoc_bin_path().context("Failed to locate bundled protoc")?,
+    );
+    command.arg(format!(
+        "--descriptor_set_out={}",
+        output_file.path().display()
+    ));
+    command.arg("--include_imports");
+    command.arg(format!(
+        "--proto_path={}",
+        protoc_bin_vendored::include_path()
+            .context("Failed to locate bundled protobuf includes")?
+            .display()
+    ));
+    for root in roots {
+        command.arg(format!("--proto_path={root}"));
+    }
+    command.args(files);
+    let output = command.output().context("Failed to run bundled protoc")?;
+    if !output.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    std::fs::read(output_file.path()).context("Failed to read descriptor set")
 }
 
 fn reflection_failure(address: &str, status: &tonic::Status) -> anyhow::Error {
@@ -221,7 +271,7 @@ async fn fetch_descriptors(
     client: &mut ServerReflectionClient<tonic::transport::Channel>,
     host: &str,
     seed: Vec<String>,
-) -> HashMap<String, FileDescriptorProto> {
+) -> HashMap<String, Vec<u8>> {
     let mut files_to_process = seed;
     let mut fd_bytes = HashMap::new();
     let mut processed = HashSet::new();
@@ -254,7 +304,7 @@ async fn fetch_descriptors(
                         if let Some(name) = &fd.name {
                             if processed.insert(name.clone()) {
                                 let deps = fd.dependency.clone();
-                                fd_bytes.insert(name.clone(), fd);
+                                fd_bytes.insert(name.clone(), b);
                                 for dep in &deps { if !processed.contains(dep) { files_to_process.push(dep.clone()); } }
                             }
                         }
@@ -295,36 +345,29 @@ async fn load_via_reflection(config: &GrpcClientConfig) -> Result<DescriptorPool
         }
     }
 
-    let mut files: Vec<_> = fd_bytes.into_values().collect();
-    files.sort_by(|a, b| a.name.cmp(&b.name));
-    for f in &mut files {
-        f.source_code_info = None;
-        if let Some(syn) = &f.syntax {
-            if syn == "editions" {
-                f.syntax = Some("proto3".to_string());
-            }
-        }
-    }
+    let mut files: Vec<_> = fd_bytes.into_iter().collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
 
     tracing::debug!("reflection: fetched {} file descriptor(s)", files.len());
-    let set = prost_types::FileDescriptorSet { file: files };
-    if set.file.is_empty() {
+    if files.is_empty() {
         return Err(anyhow!(
             "The server at {} answered reflection with no files. Name `PROTO descriptor:` (or \
              `PROTO files:`) in the file to work without reflection",
             config.address
         ));
     }
-    match std::panic::catch_unwind(|| {
-        let mut pool = new_pool_with_wkt();
-        pool.add_file_descriptor_set(set)?;
-        Ok::<DescriptorPool, prost_reflect::DescriptorError>(pool)
-    }) {
-        Ok(Ok(pool)) => Ok(pool),
-        _ => Err(anyhow!(
-            "Failed to build descriptor pool from reflected descriptors"
-        )),
+    let mut bytes = Vec::new();
+    for (_, file) in files {
+        prost::encoding::encode_key(1, prost::encoding::WireType::LengthDelimited, &mut bytes);
+        prost::encoding::encode_varint(file.len() as u64, &mut bytes);
+        bytes.extend_from_slice(&file);
     }
+    let set = super::editions::normalize_descriptor_set(&bytes)
+        .context("Failed to normalize reflected descriptors")?;
+    let mut pool = new_pool_with_wkt();
+    pool.add_file_descriptor_set(set)
+        .map_err(|e| anyhow!("Failed to build pool from reflected descriptors: {e}"))?;
+    Ok(pool)
 }
 
 #[cfg(test)]
@@ -381,7 +424,7 @@ mod proto_source_tests {
     fn config_with(proto: Option<ProtoConfig>) -> GrpcClientConfig {
         GrpcClientConfig {
             address: "127.0.0.1:1".to_string(),
-            proto_config: proto,
+            proto_config: proto.map(std::sync::Arc::new),
             ..Default::default()
         }
     }
@@ -392,6 +435,7 @@ mod proto_source_tests {
             files: Vec::new(),
             import_paths: vec!["proto".to_string()],
             descriptor: None,
+            descriptor_set_bytes: None,
         }));
         let err = super::load_descriptors(&config)
             .await
@@ -436,6 +480,32 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn imported_proto_descriptors_are_included_in_the_pool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let common = dir.path().join("common.proto");
+        let root = dir.path().join("root.proto");
+        std::fs::write(
+            &common,
+            "edition = \"2023\";\npackage imported;\nmessage Shared { string name = 1; }\n",
+        )
+        .expect("write imported schema");
+        std::fs::write(
+            &root,
+            "edition = \"2024\";\npackage root;\nimport \"common.proto\";\nmessage Request { imported.Shared shared = 1; }\n",
+        )
+        .expect("write root schema");
+
+        let pool = load_from_proto_files(
+            &[root.to_string_lossy().into_owned()],
+            &[dir.path().to_string_lossy().into_owned()],
+        )
+        .expect("compile root schema and import");
+
+        assert!(pool.get_message_by_name("imported.Shared").is_some());
+        assert!(pool.get_message_by_name("root.Request").is_some());
     }
 
     #[tokio::test]
@@ -491,5 +561,250 @@ mod tests {
             "Any with @type should deserialize: {:?}",
             msg.err()
         );
+    }
+}
+
+#[cfg(test)]
+mod editions_tests {
+    use super::{compile_proto_files, load_from_descriptor_file, load_from_proto_files};
+    use crate::config::GrpcClientConfig;
+
+    fn pool_from_source(source: &str) -> anyhow::Result<prost_reflect::DescriptorPool> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("editions.proto");
+        std::fs::write(&path, source)?;
+        load_from_proto_files(
+            &[path.to_string_lossy().into_owned()],
+            &[dir.path().to_string_lossy().into_owned()],
+        )
+    }
+
+    #[test]
+    fn editions_2023_and_2024_default_to_explicit_scalar_presence() {
+        for edition in ["2023", "2024"] {
+            let source = format!(
+                "edition = \"{edition}\";\npackage editions;\nmessage Example {{ int32 value = 1; }}\n"
+            );
+            let pool = pool_from_source(&source).expect("compile Editions schema");
+            let field = pool
+                .get_message_by_name("editions.Example")
+                .expect("message")
+                .get_field_by_name("value")
+                .expect("field");
+
+            assert!(field.supports_presence(), "edition {edition}");
+        }
+    }
+
+    #[test]
+    fn compile_time_editions_features_do_not_reject_wire_compatible_schemas() {
+        let pool = pool_from_source(
+            "edition = \"2024\";\npackage editions;\noption features.enforce_naming_style = STYLE2024;\noption features.default_symbol_visibility = EXPORT_TOP_LEVEL;\nmessage Example { int32 value = 1; }\n",
+        )
+        .expect("compile-time features do not change protobuf wire semantics");
+
+        assert!(
+            pool.get_message_by_name("editions.Example")
+                .expect("message")
+                .get_field_by_name("value")
+                .expect("field")
+                .supports_presence()
+        );
+    }
+
+    #[test]
+    fn edition_field_presence_override_is_applied() {
+        let pool = pool_from_source(
+            "edition = \"2023\";\npackage editions;\nmessage Example {\n  int32 implicit = 1 [features.field_presence = IMPLICIT];\n  int32 explicit = 2 [features.field_presence = EXPLICIT];\n}\n",
+        )
+        .expect("compile Editions schema");
+        let message = pool
+            .get_message_by_name("editions.Example")
+            .expect("message");
+
+        assert!(
+            !message
+                .get_field_by_name("implicit")
+                .expect("implicit field")
+                .supports_presence()
+        );
+        assert!(
+            message
+                .get_field_by_name("explicit")
+                .expect("explicit field")
+                .supports_presence()
+        );
+    }
+
+    #[test]
+    fn descriptor_set_preserves_edition_presence_semantics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("editions.proto");
+        std::fs::write(
+            &source,
+            "edition = \"2024\";\npackage editions;\nmessage Example { int32 value = 1 [features.field_presence = IMPLICIT]; int32 explicit = 2; }\n",
+        )
+        .expect("write schema");
+        let descriptor_set = compile_proto_files(
+            &[source.to_string_lossy().into_owned()],
+            &[dir.path().to_string_lossy().into_owned()],
+        )
+        .expect("compile Editions schema");
+        let path = dir.path().join("editions.pb");
+        std::fs::write(&path, descriptor_set).expect("write descriptor set");
+
+        let pool = load_from_descriptor_file(&path.to_string_lossy()).expect("load descriptor set");
+        let message = pool
+            .get_message_by_name("editions.Example")
+            .expect("message");
+        assert!(
+            !message
+                .get_field_by_name("value")
+                .expect("implicit field")
+                .supports_presence()
+        );
+        assert!(
+            message
+                .get_field_by_name("explicit")
+                .expect("explicit field")
+                .supports_presence()
+        );
+    }
+
+    #[test]
+    fn inline_descriptor_set_preserves_edition_feature_overrides() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("editions.proto");
+        std::fs::write(
+            &source,
+            "edition = \"2023\";\npackage editions;\nmessage Example { int32 value = 1 [features.field_presence = IMPLICIT]; }\n",
+        )
+        .expect("write schema");
+        let descriptor_set = compile_proto_files(
+            &[source.to_string_lossy().into_owned()],
+            &[dir.path().to_string_lossy().into_owned()],
+        )
+        .expect("compile Editions schema");
+
+        let pool = super::load_descriptor_set(&descriptor_set).expect("load inline descriptor set");
+        assert!(
+            !pool
+                .get_message_by_name("editions.Example")
+                .expect("message")
+                .get_field_by_name("value")
+                .expect("implicit field")
+                .supports_presence()
+        );
+    }
+
+    #[tokio::test]
+    async fn reflection_retains_editions_presence_semantics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("editions.proto");
+        std::fs::write(
+            &source,
+            "edition = \"2024\";\npackage editions;\nmessage Example { int32 value = 1; }\nservice Service { rpc Call(Example) returns (Example); }\n",
+        )
+        .expect("write schema");
+        let descriptor_set = compile_proto_files(
+            &[source.to_string_lossy().into_owned()],
+            &[dir.path().to_string_lossy().into_owned()],
+        )
+        .expect("compile Editions schema");
+        let reflection = tonic_reflection::server::Builder::configure()
+            .register_encoded_file_descriptor_set(&descriptor_set)
+            .build_v1()
+            .expect("build reflection service");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind reflection server");
+        let address = listener.local_addr().expect("reflection server address");
+        drop(listener);
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(reflection)
+                .serve(address)
+                .await
+                .expect("serve reflection");
+        });
+        let config = GrpcClientConfig {
+            address: address.to_string(),
+            target_service: Some("editions.Service".to_string()),
+            timeout_seconds: 5,
+            ..Default::default()
+        };
+
+        let pool = super::load_descriptors(&config)
+            .await
+            .expect("load reflected Editions descriptors");
+
+        assert!(
+            pool.get_message_by_name("editions.Example")
+                .expect("message")
+                .get_field_by_name("value")
+                .expect("field")
+                .supports_presence()
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn unsupported_edition_feature_is_rejected_with_its_name() {
+        let error = pool_from_source(
+            "edition = \"2023\";\npackage editions;\nmessage Child {}\nmessage Example {\n  Child child = 1 [features.message_encoding = DELIMITED];\n}\n",
+        )
+        .expect_err("unsupported feature semantics must be rejected");
+
+        assert!(error.to_string().contains("message_encoding"), "{error:#}");
+    }
+
+    #[test]
+    fn closed_enum_feature_is_rejected() {
+        let error = pool_from_source(
+            "edition = \"2023\";\npackage editions;\nenum State { option features.enum_type = CLOSED; UNKNOWN = 0; }\nmessage Example { State state = 1; }\n",
+        )
+        .expect_err("closed enum semantics must be rejected");
+
+        assert!(error.to_string().contains("enum_type"), "{error:#}");
+    }
+
+    #[test]
+    fn expanded_repeated_encoding_is_applied_to_the_compatibility_descriptor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("editions.proto");
+        std::fs::write(
+            &source,
+            "edition = \"2023\";\npackage editions;\nmessage Example { repeated int32 values = 1 [features.repeated_field_encoding = EXPANDED]; }\n",
+        )
+        .expect("write schema");
+        let bytes = compile_proto_files(
+            &[source.to_string_lossy().into_owned()],
+            &[dir.path().to_string_lossy().into_owned()],
+        )
+        .expect("compile Editions schema");
+
+        let set = super::super::editions::normalize_descriptor_set(&bytes)
+            .expect("normalize Editions descriptor set");
+        let file = set
+            .file
+            .iter()
+            .find(|file| file.package.as_deref() == Some("editions"))
+            .expect("schema file");
+        let field = &file.message_type[0].field[0];
+
+        assert_eq!(
+            field.options.as_ref().and_then(|options| options.packed),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn utf8_validation_none_is_rejected() {
+        let error = pool_from_source(
+            "edition = \"2023\";\npackage editions;\nmessage Example { string value = 1 [features.utf8_validation = NONE]; }\n",
+        )
+        .expect_err("unvalidated UTF-8 strings are unsupported");
+
+        assert!(error.to_string().contains("utf8_validation"), "{error:#}");
     }
 }

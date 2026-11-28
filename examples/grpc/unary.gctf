@@ -1,0 +1,19 @@
+--- ADDRESS ---
+127.0.0.1:50051
+
+--- ENDPOINT ---
+echo.EchoService/SayHello
+
+--- PROTO ---
+files: echo.proto
+import_paths: .
+
+--- REQUEST ---
+{
+  "message": "Ada"
+}
+
+--- RESPONSE ---
+{
+  "message": "Hello, Ada!"
+}

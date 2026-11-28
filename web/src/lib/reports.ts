@@ -17,10 +17,6 @@ export function reportsDirOf(projectRoot: string | null): string {
 
 export const KEEP_RUNS = 20;
 
-export function reportsPathOf(projectRoot: string | null, jobId: string): string {
-  return `${reportsDirOf(projectRoot)}/${jobId}`;
-}
-
 export function reportRefusal(file: string, status: number): string {
   if (status === 404) {
     return `${file} is not on the server any more — the last ${KEEP_RUNS} runs are kept`;

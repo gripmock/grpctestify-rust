@@ -12,6 +12,16 @@ describe('planImport', () => {
     expect(plan.ignored).toEqual([]);
   });
 
+  it('keeps authority in the shared options map, separate from TLS server name', () => {
+    const plan = planImport({
+      ...base,
+      options: { authority: 'api.example.test' },
+      tls: { server_name: 'tls.example.test' },
+    });
+
+    expect(plan.options).toEqual({ authority: 'api.example.test' });
+  });
+
   it('names what it cannot honour', () => {
     const plan = planImport({ ...base, options: { 'emit-defaults': 'true', format: 'text' } });
     expect(plan.options).toEqual({});
