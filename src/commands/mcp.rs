@@ -413,13 +413,9 @@ fn workspace_path(workspace: &Path, path: &str, directory: bool) -> Result<PathB
     {
         anyhow::bail!("input path must be workspace-relative and contain no traversal components");
     }
-    let root = workspace
-        .canonicalize()
-        .context("failed to resolve workspace root")?;
-    let resolved = root
-        .join(relative)
-        .canonicalize()
-        .context("failed to resolve workspace input")?;
+    let root = dunce::canonicalize(workspace).context("failed to resolve workspace root")?;
+    let resolved =
+        dunce::canonicalize(root.join(relative)).context("failed to resolve workspace input")?;
     if !resolved.starts_with(&root)
         || (directory && !resolved.is_dir())
         || (!directory && !resolved.is_file())

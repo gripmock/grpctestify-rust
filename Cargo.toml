@@ -203,6 +203,7 @@ rmcp = { version = "3.11", default-features = false, features = [
 # Error handling
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+dunce = "1"
 
 # Async runtime
 tokio = { workspace = true }
