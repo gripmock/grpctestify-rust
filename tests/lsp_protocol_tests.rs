@@ -812,6 +812,7 @@ async fn execute_command_uses_client_integer_token_for_progress() {
         .await;
 
     assert!(response.get("error").is_none(), "{response}");
+    client.wait_for_progress_end(json!(42)).await;
     let progress_tokens: Vec<_> = client
         .notifications
         .iter()
