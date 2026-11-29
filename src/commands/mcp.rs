@@ -525,6 +525,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "serializing a 1 MiB response fixture is prohibitively slow under Miri"
+    )]
     fn oversized_results_have_an_explicit_truncation_marker() {
         let Json(value) = response(Ok(json!({
             "payload": "x".repeat(MAX_SERIALIZED_RESULT_BYTES)

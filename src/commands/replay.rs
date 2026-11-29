@@ -409,6 +409,14 @@ mod tests {
         assert_eq!(shell_quote("--address"), "--address");
         assert_eq!(shell_quote("token value"), "'token value'");
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "regex-based secret redaction is prohibitively slow under Miri"
+    )]
+    fn replay_redacts_recorded_secret() {
         let sanitized = crate::failure_bundle::redact_text(
             "authorization: Bearer replay-secret",
             "replay_argv",

@@ -889,6 +889,10 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "regex-based secret redaction is prohibitively slow under Miri"
+    )]
     fn redaction_preserves_json_shape_and_recurses_through_values() {
         let input = r#"{"api_token":"scenario-secret","keep":"value"}"#;
         let (sanitized, redactions) = redact_text(input, "scenario/test.gctf");
@@ -905,6 +909,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "descriptor redaction checks are prohibitively slow under Miri"
+    )]
     fn nested_secret_blocks_are_omitted_and_descriptor_markers_are_rejected() {
         assert!(has_multiline_sensitive_value(
             "credentials:\n  token:\n    value: x"

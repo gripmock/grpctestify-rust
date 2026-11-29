@@ -29,4 +29,4 @@ jobs:
       - name: Run
         env:
           MIRIFLAGS: -Zmiri-tree-borrows -Zmiri-env-set=PATH=/miri-test
-        run: cargo miri nextest run --lib --all-features -j 4
+        run: cargo miri nextest run --lib --all-features
