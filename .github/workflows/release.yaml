@@ -68,6 +68,11 @@ jobs:
           rm -rf release-package
           mkdir -p release-package
           cp "target/${{ matrix.target }}/release/grpctestify${{ matrix.exe_suffix }}" "release-package/grpctestify${{ matrix.exe_suffix }}"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            strip --strip-all "release-package/grpctestify"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            strip -S -x "release-package/grpctestify"
+          fi
           for extra_name in README.md LICENSE LICENSE-MIT LICENSE-APACHE; do
             if [ -f "${extra_name}" ]; then
               cp "${extra_name}" "release-package/${extra_name}"
