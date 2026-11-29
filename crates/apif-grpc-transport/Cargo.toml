@@ -13,7 +13,7 @@ description = "gRPC transport abstraction layer — contracts for gRPC calls"
 serde_json = { workspace = true }
 anyhow = { workspace = true }
 futures = "0.3"
-tokio = { workspace = true }
+tokio = { workspace = true, optional = true }
 async-trait = "0.1"
 
 tonic = { workspace = true, features = [
@@ -44,6 +44,7 @@ tonic-transport = [
   "dep:protoc-bin-vendored",
   "dep:tempfile",
   "dep:tracing",
+  "dep:tokio",
   "dep:rustls",
   "dep:tower",
   "dep:hyper-util",
