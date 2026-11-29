@@ -134,7 +134,7 @@ fake = "5.1"
 
 # HTTP/1.1 client for gRPC-Web / ConnectRPC
 reqwest = { version = "0.13", default-features = false, features = [
-  "rustls-no-provider",
+  "rustls",
   "http2",
   "cookies",
   "stream",
@@ -220,7 +220,7 @@ notify = "9"
 gix = { version = "0.91", default-features = false, features = [
   "basic",
   "worktree-mutation",
-  "blocking-http-transport-reqwest",
+  "blocking-http-transport-reqwest-rust-tls",
   "sha1",
 ] }
 
