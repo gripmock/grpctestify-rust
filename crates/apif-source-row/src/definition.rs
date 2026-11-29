@@ -93,7 +93,7 @@ mod tests {
 
     #[test]
     fn deserialize_minimal() {
-        let def: SourceDefinition = serde_yaml_ng::from_str("file: data/users.csv").unwrap();
+        let def: SourceDefinition = yaml_serde::from_str("file: data/users.csv").unwrap();
         assert_eq!(def.file, "data/users.csv");
         assert!(def.name.is_none());
         assert!(def.format.is_none());
@@ -109,7 +109,7 @@ format: csv
 indexed_by: [pvz_id]
 memory_budget: 256mb
 ";
-        let def: SourceDefinition = serde_yaml_ng::from_str(yaml).unwrap();
+        let def: SourceDefinition = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(def.file, "data/pvz.csv");
         assert_eq!(def.name.as_deref(), Some("pvz"));
         assert_eq!(def.format, Some(SourceFormat::Csv));
@@ -125,7 +125,7 @@ indexed_by:
   - pvz_id
   - region_id
 ";
-        let def: SourceDefinition = serde_yaml_ng::from_str(yaml).unwrap();
+        let def: SourceDefinition = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(def.indexed_columns(), vec!["pvz_id", "region_id"]);
     }
 
@@ -133,7 +133,7 @@ indexed_by:
     fn deserialize_format_aliases() {
         for fmt in &["csv", "tsv", "ndjson", "json", "jsonl"] {
             let yaml = format!("file: x\nformat: {fmt}");
-            let def: SourceDefinition = serde_yaml_ng::from_str(&yaml).unwrap();
+            let def: SourceDefinition = yaml_serde::from_str(&yaml).unwrap();
             assert!(def.format.is_some());
         }
     }
@@ -141,7 +141,7 @@ indexed_by:
     #[test]
     fn deserialize_invalid_format_errors() {
         let yaml = "file: x\nformat: excel";
-        let result: Result<SourceDefinition, _> = serde_yaml_ng::from_str(yaml);
+        let result: Result<SourceDefinition, _> = yaml_serde::from_str(yaml);
         assert!(result.is_err());
     }
 
@@ -155,7 +155,7 @@ filter:
   - field: created_at
     gte: \"2024-01-01\"
 ";
-        let def: SourceDefinition = serde_yaml_ng::from_str(yaml).unwrap();
+        let def: SourceDefinition = yaml_serde::from_str(yaml).unwrap();
         let filter = def.filter.expect("filter should exist");
         assert_eq!(filter.len(), 2);
         assert_eq!(filter[0].field, "status");
@@ -172,7 +172,7 @@ mod indexed_by_tests {
     #[test]
     fn indexed_by_accepts_a_scalar() {
         let def: SourceDefinition =
-            serde_yaml_ng::from_str("file: data/users.csv\nindexed_by: user_id\n").unwrap();
+            yaml_serde::from_str("file: data/users.csv\nindexed_by: user_id\n").unwrap();
         assert_eq!(
             def.indexed_by.as_deref(),
             Some(&["user_id".to_string()][..])
@@ -182,7 +182,7 @@ mod indexed_by_tests {
     #[test]
     fn indexed_by_accepts_a_list() {
         let def: SourceDefinition =
-            serde_yaml_ng::from_str("file: data/users.csv\nindexed_by: [a, b]\n").unwrap();
+            yaml_serde::from_str("file: data/users.csv\nindexed_by: [a, b]\n").unwrap();
         assert_eq!(
             def.indexed_by.as_deref(),
             Some(&["a".to_string(), "b".to_string()][..])
@@ -191,7 +191,7 @@ mod indexed_by_tests {
 
     #[test]
     fn indexed_by_is_optional() {
-        let def: SourceDefinition = serde_yaml_ng::from_str("file: data/users.csv\n").unwrap();
+        let def: SourceDefinition = yaml_serde::from_str("file: data/users.csv\n").unwrap();
         assert!(def.indexed_by.is_none());
     }
 }

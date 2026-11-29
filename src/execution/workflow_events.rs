@@ -226,107 +226,7 @@ impl Workflow {
             file_path: plan.file_path.clone(),
         });
 
-        events.push(WorkflowEvent::Connect {
-            backend: backend.clone(),
-            address: plan.connection.address.clone(),
-        });
-        events.push(WorkflowEvent::Connected {
-            backend: backend.clone(),
-            address: plan.connection.address.clone(),
-        });
-
-        events.push(WorkflowEvent::LoadDescriptors {
-            backend: backend.clone(),
-            service: plan.target.endpoint.clone(),
-        });
-        events.push(WorkflowEvent::DescriptorsLoaded {
-            backend: backend.clone(),
-            service: plan.target.endpoint.clone(),
-            method_count: 1,
-        });
-
-        for request in &plan.requests {
-            let messages = if request.content_type == "json-lines" {
-                request.content.as_array().map_or(1, |v| v.len().max(1))
-            } else {
-                1
-            };
-            for _ in 0..messages {
-                events.push(WorkflowEvent::SendRequest {
-                    backend: backend.clone(),
-                    request_index: request.index,
-                    content_type: request.content_type.clone(),
-                    line_range: (request.line_start, request.line_end),
-                });
-                events.push(WorkflowEvent::RequestSent {
-                    backend: backend.clone(),
-                    request_index: request.index,
-                });
-            }
-        }
-
-        for expectation in &plan.expectations {
-            let messages = expectation.message_count.unwrap_or(1).max(1);
-            for _ in 0..messages {
-                events.push(WorkflowEvent::ReceiveResponse {
-                    backend: backend.clone(),
-                    response_index: expectation.index,
-                    expectation_type: expectation.expectation_type.clone(),
-                });
-            }
-
-            if expectation.expectation_type == "error"
-                && let Some(content) = &expectation.content
-            {
-                let code = content.get("code").and_then(|c| c.as_i64()).unwrap_or(0) as i32;
-                let message = content
-                    .get("message")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("Unknown error")
-                    .to_string();
-                events.push(WorkflowEvent::Error { code, message });
-            }
-
-            for _ in 0..messages {
-                events.push(WorkflowEvent::ResponseReceived {
-                    backend: backend.clone(),
-                    response_index: expectation.index,
-                    has_content: expectation.content.is_some(),
-                    options: ResponseOptions::from(&expectation.comparison_options),
-                });
-            }
-        }
-
-        for extraction in &plan.extractions {
-            events.push(WorkflowEvent::Extract {
-                variables: extraction.variables.keys().cloned().collect(),
-                source_response_index: extraction.response_index,
-                line_range: (extraction.line_start, extraction.line_end),
-            });
-            events.push(WorkflowEvent::Extracted {
-                variables: extraction.variables.keys().cloned().collect(),
-            });
-        }
-
-        for assertion in &plan.assertions {
-            events.push(WorkflowEvent::Assert {
-                count: assertion.assertions.len(),
-                target_response_index: assertion.response_index,
-                line_range: (assertion.line_start, assertion.line_end),
-            });
-            events.push(WorkflowEvent::Asserted {
-                passed: assertion.assertions.len(),
-                failed: 0,
-            });
-        }
-
-        events.push(WorkflowEvent::Complete {
-            total_requests: plan.requests.len(),
-            total_responses: plan.expectations.len(),
-            total_extractions: plan.extractions.len(),
-            total_assertions: plan.assertions.iter().map(|a| a.assertions.len()).sum(),
-            backends_used: vec![backend.clone()],
-        });
+        Self::add_execution_events_from_plan(&mut events, plan, &backend);
 
         let (total_requests, total_responses) = Self::message_counts(plan);
         let has_streaming = total_requests > 1 || total_responses > 1;
@@ -576,7 +476,7 @@ impl Workflow {
         events.push(WorkflowEvent::ValidationResult { passed, errors });
 
         let plan = crate::execution::ExecutionPlan::from_document(doc);
-        Self::add_execution_events_from_plan(&mut events, &plan);
+        Self::add_execution_events_from_plan(&mut events, &plan, "default");
 
         let (total_requests, total_responses) = Self::message_counts(&plan);
         let has_streaming = total_requests > 1 || total_responses > 1;
@@ -601,9 +501,9 @@ impl Workflow {
     fn add_execution_events_from_plan(
         events: &mut Vec<WorkflowEvent>,
         plan: &crate::execution::ExecutionPlan,
+        backend: &str,
     ) {
-        let backend = "default".to_string();
-
+        let backend = backend.to_string();
         events.push(WorkflowEvent::Connect {
             backend: backend.clone(),
             address: plan.connection.address.clone(),
@@ -665,7 +565,7 @@ impl Workflow {
                 events.push(WorkflowEvent::Error { code, message });
             }
 
-            for _ in 0..expectation.message_count.unwrap_or(1).max(1) {
+            for _ in 0..messages {
                 events.push(WorkflowEvent::ResponseReceived {
                     backend: backend.clone(),
                     response_index: expectation.index,

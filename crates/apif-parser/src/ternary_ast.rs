@@ -33,36 +33,13 @@ fn is_ternary(value: &str) -> bool {
 }
 
 fn find_top_level_char(expr: &str, target: char) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut paren_depth = 0;
-    let mut bracket_depth = 0;
-
-    for (i, c) in expr.char_indices() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        match c {
-            '\'' | '"' => quote = Some(c),
-            '(' | '{' => paren_depth += 1,
-            ')' | '}' => paren_depth -= 1,
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth -= 1,
-            _ if c == target && paren_depth == 0 && bracket_depth == 0 => {
-                return Some(i);
-            }
-            _ => {}
-        }
-    }
-
-    None
+    apif_ast::text_scanner::TextScanner::new(expr, apif_ast::text_scanner::CommentRules::default())
+        .find(|item| {
+            item.state == apif_ast::text_scanner::TextState::InCode
+                && item.ch == target
+                && item.bracket_depth == 0
+        })
+        .map(|item| item.position)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -180,6 +180,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn allure_is_a_directory_of_results_and_holds_the_tests() {

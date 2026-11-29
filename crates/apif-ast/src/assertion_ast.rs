@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-use crate::tokenizer::{TokenKind, tokenize_assertion};
+use crate::tokenizer::{ByteSpan, TokenKind, tokenize_assertion};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AssertionExpr {
     Binary {
         op: BinaryOp,
+        #[serde(default)]
+        operator_byte_range: Option<ByteSpan>,
         left: Box<AssertionExpr>,
         right: Box<AssertionExpr>,
     },
@@ -39,6 +41,8 @@ pub enum Expr {
     PluginCall {
         name: String,
         args: Vec<AssertionExpr>,
+        #[serde(default = "plugin_call_closed_by_default")]
+        closed: bool,
     },
     Literal(Literal),
     Variable(String),
@@ -48,6 +52,7 @@ pub enum Expr {
     },
     Json(String),
     Yaml(String),
+    TemplateVar(String),
     As(Box<Expr>, String),
 }
 
@@ -71,6 +76,10 @@ pub enum BinaryOp {
     Matches,
     StartsWith,
     EndsWith,
+}
+
+fn plugin_call_closed_by_default() -> bool {
+    true
 }
 
 impl BinaryOp {
@@ -109,7 +118,7 @@ impl std::fmt::Display for Expr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::JqPath(p) => write!(f, "{}", p),
-            Self::PluginCall { name, args } => {
+            Self::PluginCall { name, args, closed } => {
                 write!(f, "@{}(", name)?;
                 for (i, a) in args.iter().enumerate() {
                     if i > 0 {
@@ -117,7 +126,7 @@ impl std::fmt::Display for Expr {
                     }
                     write!(f, "{}", a)?;
                 }
-                write!(f, ")")
+                f.write_str(if *closed { ")" } else { "" })
             }
             Self::Literal(Literal::Bool(b)) => write!(f, "{}", b),
             Self::Literal(Literal::Number(n)) => write!(f, "{}", n),
@@ -136,6 +145,7 @@ impl std::fmt::Display for Expr {
             }
             Self::Json(s) => write!(f, "{}", s),
             Self::Yaml(s) => write!(f, "{}", s),
+            Self::TemplateVar(n) => write!(f, "{{{{{n}}}}}"),
             Self::Variable(n) => write!(f, "${}", n),
             Self::As(inner, type_name) => write!(f, "{}:{}", inner, type_name),
         }
@@ -186,7 +196,9 @@ fn fmt_assertion(e: &AssertionExpr, f: &mut std::fmt::Formatter<'_>, prec: u8) -
             }
             Ok(())
         }
-        AssertionExpr::Binary { op, left, right } => {
+        AssertionExpr::Binary {
+            op, left, right, ..
+        } => {
             if prec > 3 {
                 write!(f, "(")?;
             }
@@ -250,7 +262,11 @@ pub fn reads_nothing(raw: &str) -> bool {
         return false;
     }
     !tokens.iter().any(|t| match &t.kind {
-        TokenKind::Dot | TokenKind::At | TokenKind::VarDelim | TokenKind::LBracket => true,
+        TokenKind::Dot
+        | TokenKind::At
+        | TokenKind::VarDelim
+        | TokenKind::TemplateVar(_)
+        | TokenKind::LBracket => true,
         TokenKind::Ident(name) => !matches!(
             name.as_str(),
             "true" | "false" | "null" | "and" | "or" | "not" | "xor"
@@ -265,7 +281,7 @@ pub fn parse_assertion(raw: &str) -> AssertionExpr {
         return AssertionExpr::Raw(raw.to_string());
     }
     let mut pos = 0;
-    let expr = parse_pipe(&tokens, &mut pos, 0);
+    let expr = parse_pipe(raw, &tokens, &mut pos, 0);
     if pos >= tokens.len() {
         expr
     } else {
@@ -273,11 +289,16 @@ pub fn parse_assertion(raw: &str) -> AssertionExpr {
     }
 }
 
-fn parse_pipe(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> AssertionExpr {
+fn parse_pipe(
+    source: &str,
+    ts: &[crate::tokenizer::Token],
+    p: &mut usize,
+    d: usize,
+) -> AssertionExpr {
     if d > MAX_PARSE_DEPTH {
         return AssertionExpr::Raw(String::new());
     }
-    let mut expr = parse_or(ts, p, d);
+    let mut expr = parse_or(source, ts, p, d);
     while *p < ts.len() {
         if !matches!(ts[*p].kind, TokenKind::Pipe) {
             break;
@@ -297,11 +318,16 @@ fn parse_pipe(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Assert
     expr
 }
 
-fn parse_or(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> AssertionExpr {
-    let mut left = parse_xor(ts, p, d);
+fn parse_or(
+    source: &str,
+    ts: &[crate::tokenizer::Token],
+    p: &mut usize,
+    d: usize,
+) -> AssertionExpr {
+    let mut left = parse_xor(source, ts, p, d);
     while *p < ts.len() && is_keyword(ts, *p, "or") {
         *p += 1;
-        let right = parse_xor(ts, p, d);
+        let right = parse_xor(source, ts, p, d);
         left = AssertionExpr::Or {
             left: Box::new(left),
             right: Box::new(right),
@@ -310,11 +336,16 @@ fn parse_or(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Assertio
     left
 }
 
-fn parse_xor(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> AssertionExpr {
-    let mut left = parse_and(ts, p, d);
+fn parse_xor(
+    source: &str,
+    ts: &[crate::tokenizer::Token],
+    p: &mut usize,
+    d: usize,
+) -> AssertionExpr {
+    let mut left = parse_and(source, ts, p, d);
     while *p < ts.len() && is_keyword(ts, *p, "xor") {
         *p += 1;
-        let right = parse_and(ts, p, d);
+        let right = parse_and(source, ts, p, d);
         left = AssertionExpr::Xor {
             left: Box::new(left),
             right: Box::new(right),
@@ -323,11 +354,16 @@ fn parse_xor(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Asserti
     left
 }
 
-fn parse_and(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> AssertionExpr {
-    let mut left = parse_bin(ts, p, d);
+fn parse_and(
+    source: &str,
+    ts: &[crate::tokenizer::Token],
+    p: &mut usize,
+    d: usize,
+) -> AssertionExpr {
+    let mut left = parse_bin(source, ts, p, d);
     while *p < ts.len() && is_keyword(ts, *p, "and") {
         *p += 1;
-        let right = parse_bin(ts, p, d);
+        let right = parse_bin(source, ts, p, d);
         left = AssertionExpr::And {
             left: Box::new(left),
             right: Box::new(right),
@@ -336,8 +372,13 @@ fn parse_and(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Asserti
     left
 }
 
-fn parse_bin(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> AssertionExpr {
-    let mut left = parse_unary(ts, p, d);
+fn parse_bin(
+    source: &str,
+    ts: &[crate::tokenizer::Token],
+    p: &mut usize,
+    d: usize,
+) -> AssertionExpr {
+    let mut left = parse_unary(source, ts, p, d);
     loop {
         let op = match ts.get(*p).map(|t| &t.kind) {
             Some(TokenKind::Op(s)) => match BinaryOp::try_parse(s) {
@@ -355,10 +396,12 @@ fn parse_bin(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Asserti
         if *p + 1 >= ts.len() {
             break;
         }
+        let operator_byte_range = ts[*p].byte_span;
         *p += 1;
-        let right = parse_unary(ts, p, d);
+        let right = parse_unary(source, ts, p, d);
         left = AssertionExpr::Binary {
             op,
+            operator_byte_range: Some(operator_byte_range),
             left: Box::new(left),
             right: Box::new(right),
         };
@@ -366,7 +409,12 @@ fn parse_bin(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Asserti
     left
 }
 
-fn parse_unary(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> AssertionExpr {
+fn parse_unary(
+    source: &str,
+    ts: &[crate::tokenizer::Token],
+    p: &mut usize,
+    d: usize,
+) -> AssertionExpr {
     if d > MAX_PARSE_DEPTH {
         return AssertionExpr::Raw(String::new());
     }
@@ -378,10 +426,10 @@ fn parse_unary(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Asser
             *p += 1;
             if *p < ts.len() && matches!(ts[*p].kind, TokenKind::Bang) {
                 *p += 1;
-                let inner = parse_unary(ts, p, d + 1);
+                let inner = parse_unary(source, ts, p, d + 1);
                 AssertionExpr::NotNot(Box::new(inner))
             } else {
-                let inner = parse_unary(ts, p, d + 1);
+                let inner = parse_unary(source, ts, p, d + 1);
                 AssertionExpr::Not(Box::new(inner))
             }
         }
@@ -389,42 +437,149 @@ fn parse_unary(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Asser
             *p += 1;
             if *p < ts.len() && matches!(ts[*p].kind, TokenKind::Ident(ref s2) if s2 == "not") {
                 *p += 1;
-                let inner = parse_unary(ts, p, d + 1);
+                let inner = parse_unary(source, ts, p, d + 1);
                 AssertionExpr::NotNot(Box::new(inner))
             } else {
-                let inner = parse_unary(ts, p, d + 1);
+                let inner = parse_unary(source, ts, p, d + 1);
                 AssertionExpr::Not(Box::new(inner))
             }
         }
-        TokenKind::Ident(s) if s == "if" => parse_if(ts, p, d),
+        TokenKind::Ident(s) if s == "if" => parse_if(source, ts, p, d),
         TokenKind::LParen => {
-            *p += 1;
-            let inner = parse_pipe(ts, p, d + 1);
-            if *p < ts.len() && matches!(ts[*p].kind, TokenKind::RParen) {
-                *p += 1;
+            let open = *p;
+            let mut stack = vec![b')'];
+            let mut close = None;
+            for (i, token) in ts.iter().enumerate().skip(open + 1) {
+                match &token.kind {
+                    TokenKind::LParen => stack.push(b')'),
+                    TokenKind::LBracket => stack.push(b']'),
+                    TokenKind::LBrace => stack.push(b'}'),
+                    TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                        let found = match &token.kind {
+                            TokenKind::RParen => b')',
+                            TokenKind::RBracket => b']',
+                            TokenKind::RBrace => b'}',
+                            _ => unreachable!(),
+                        };
+                        if stack.last() == Some(&found) {
+                            stack.pop();
+                            if stack.is_empty() {
+                                close = Some(i);
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
+
+            let Some(close) = close else {
+                *p += 1;
+                let inner = parse_pipe(source, ts, p, d + 1);
+                return AssertionExpr::Paren(Box::new(inner));
+            };
+
+            let inner_tokens = &ts[open + 1..close];
+            let mut inner_pos = 0;
+            let parsed = parse_pipe(source, inner_tokens, &mut inner_pos, d + 1);
+            let inner =
+                if inner_pos == inner_tokens.len() && !matches!(parsed, AssertionExpr::Raw(_)) {
+                    parsed
+                } else {
+                    let start = ts[open].byte_span.end;
+                    let end = ts[close].byte_span.start;
+                    AssertionExpr::Raw(source[start..end].to_string())
+                };
+            *p = close + 1;
             AssertionExpr::Paren(Box::new(inner))
         }
-        _ => parse_atom(ts, p, d),
+        _ => parse_atom(source, ts, p, d),
     }
 }
 
-fn parse_if(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> AssertionExpr {
+fn plugin_argument_ranges(
+    ts: &[crate::tokenizer::Token],
+    open: usize,
+) -> (Vec<std::ops::Range<usize>>, bool, usize) {
+    let mut ranges = Vec::new();
+    let mut stack = Vec::new();
+    let mut start = open + 1;
+
+    for (i, token) in ts.iter().enumerate().skip(start) {
+        match &token.kind {
+            TokenKind::LParen => stack.push(b')'),
+            TokenKind::LBracket => stack.push(b']'),
+            TokenKind::LBrace => stack.push(b'}'),
+            TokenKind::RParen if stack.is_empty() => {
+                if start < i {
+                    ranges.push(start..i);
+                }
+                return (ranges, true, i + 1);
+            }
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                let found = match &token.kind {
+                    TokenKind::RParen => b')',
+                    TokenKind::RBracket => b']',
+                    TokenKind::RBrace => b'}',
+                    _ => unreachable!(),
+                };
+                if stack.last() == Some(&found) {
+                    stack.pop();
+                }
+            }
+            TokenKind::Comma if stack.is_empty() => {
+                if start < i {
+                    ranges.push(start..i);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if start < ts.len() {
+        ranges.push(start..ts.len());
+    }
+    (ranges, false, ts.len())
+}
+
+fn parse_plugin_argument(
+    source: &str,
+    tokens: &[crate::tokenizer::Token],
+    depth: usize,
+) -> AssertionExpr {
+    let mut pos = 0;
+    let expr = parse_pipe(source, tokens, &mut pos, depth);
+    if pos == tokens.len() && !matches!(expr, AssertionExpr::Raw(_)) {
+        return expr;
+    }
+
+    let start = tokens.first().map_or(0, |token| token.byte_span.start);
+    let end = tokens.last().map_or(start, |token| token.byte_span.end);
+    AssertionExpr::Raw(source[start..end].to_string())
+}
+
+fn parse_if(
+    source: &str,
+    ts: &[crate::tokenizer::Token],
+    p: &mut usize,
+    d: usize,
+) -> AssertionExpr {
     let start = *p;
     *p += 1;
-    let cond = parse_pipe(ts, p, d + 1);
+    let cond = parse_pipe(source, ts, p, d + 1);
     if *p >= ts.len() || !is_keyword(ts, *p, "then") {
         *p = start;
         return AssertionExpr::Raw(String::new());
     }
     *p += 1;
-    let then_b = parse_pipe(ts, p, d + 1);
+    let then_b = parse_pipe(source, ts, p, d + 1);
     if *p >= ts.len() || !is_keyword(ts, *p, "else") {
         *p = start;
         return AssertionExpr::Raw(String::new());
     }
     *p += 1;
-    let else_b = parse_pipe(ts, p, d + 1);
+    let else_b = parse_pipe(source, ts, p, d + 1);
     if *p < ts.len() && is_keyword(ts, *p, "end") {
         *p += 1;
     }
@@ -435,7 +590,12 @@ fn parse_if(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Assertio
     }
 }
 
-fn parse_atom(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> AssertionExpr {
+fn parse_atom(
+    source: &str,
+    ts: &[crate::tokenizer::Token],
+    p: &mut usize,
+    d: usize,
+) -> AssertionExpr {
     if *p >= ts.len() {
         return AssertionExpr::Atom(Expr::JqPath(String::new()));
     }
@@ -460,14 +620,12 @@ fn parse_atom(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Assert
             *p += 1;
             Expr::Literal(Literal::Null)
         }
+        TokenKind::TemplateVar(name) => {
+            *p += 1;
+            Expr::TemplateVar(name.clone())
+        }
         TokenKind::VarDelim => {
             *p += 1;
-            while *p < ts.len() && !matches!(ts[*p].kind, TokenKind::VarDelim) {
-                *p += 1;
-            }
-            if *p < ts.len() {
-                *p += 1;
-            }
             Expr::JqPath(String::new())
         }
         TokenKind::At => {
@@ -494,24 +652,18 @@ fn parse_atom(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Assert
             } else {
                 String::new()
             };
-            let args = if *p < ts.len() && matches!(ts[*p].kind, TokenKind::LParen) {
-                *p += 1;
-                let mut args = Vec::with_capacity(4);
-                while *p < ts.len() && !matches!(ts[*p].kind, TokenKind::RParen) {
-                    let arg = parse_pipe(ts, p, d + 1);
-                    args.push(arg);
-                    if *p < ts.len() && matches!(ts[*p].kind, TokenKind::Comma) {
-                        *p += 1;
-                    }
-                }
-                if *p < ts.len() {
-                    *p += 1;
-                }
-                merge_hyphenated_args(args)
+            let (args, closed) = if *p < ts.len() && matches!(ts[*p].kind, TokenKind::LParen) {
+                let (ranges, closed, after_call) = plugin_argument_ranges(ts, *p);
+                *p = after_call;
+                let args = ranges
+                    .into_iter()
+                    .map(|range| parse_plugin_argument(source, &ts[range], d + 1))
+                    .collect();
+                (merge_hyphenated_args(args), closed)
             } else {
-                Vec::new()
+                (Vec::new(), true)
             };
-            Expr::PluginCall { name, args }
+            Expr::PluginCall { name, args, closed }
         }
         TokenKind::Op(op) if op == "-" => {
             *p += 1;
@@ -616,6 +768,12 @@ fn parse_atom(ts: &[crate::tokenizer::Token], p: &mut usize, d: usize) -> Assert
                         } else {
                             json.push_str(" }}");
                         }
+                    }
+                    TokenKind::TemplateVar(name) => {
+                        json.push_str("{{");
+                        json.push_str(name);
+                        json.push_str("}}");
+                        *p += 1;
                     }
                     _ => {
                         *p += 1;
@@ -827,7 +985,7 @@ pub fn assertion_to_string_with(expr: &AssertionExpr, style: NegationStyle) -> S
 fn push_expr(expr: &Expr, out: &mut String, style: NegationStyle) {
     match expr {
         Expr::JqPath(p) => out.push_str(p),
-        Expr::PluginCall { name, args } => {
+        Expr::PluginCall { name, args, closed } => {
             out.push('@');
             out.push_str(name);
             out.push('(');
@@ -837,7 +995,7 @@ fn push_expr(expr: &Expr, out: &mut String, style: NegationStyle) {
                 }
                 push_assertion(a, out, 0, style);
             }
-            out.push(')');
+            out.push_str(if *closed { ")" } else { "" });
         }
         Expr::Literal(Literal::Bool(b)) => out.push_str(if *b { "true" } else { "false" }),
         Expr::Literal(Literal::Number(n)) => out.push_str(n),
@@ -854,6 +1012,11 @@ fn push_expr(expr: &Expr, out: &mut String, style: NegationStyle) {
             out.push_str(flags);
         }
         Expr::Json(s) | Expr::Yaml(s) => out.push_str(s),
+        Expr::TemplateVar(name) => {
+            out.push_str("{{");
+            out.push_str(name);
+            out.push_str("}}");
+        }
         Expr::As(inner, type_name) => {
             push_expr(inner, out, style);
             out.push(':');
@@ -897,7 +1060,9 @@ fn push_assertion(expr: &AssertionExpr, out: &mut String, prec: u8, style: Negat
                 out.push(')');
             }
         }
-        AssertionExpr::Binary { op, left, right } => {
+        AssertionExpr::Binary {
+            op, left, right, ..
+        } => {
             if prec > 3 {
                 out.push('(');
             }
@@ -944,8 +1109,14 @@ fn push_assertion(expr: &AssertionExpr, out: &mut String, prec: u8, style: Negat
 pub fn remove_redundant_parens(expr: &AssertionExpr) -> AssertionExpr {
     match expr {
         AssertionExpr::Paren(inner) => remove_redundant_parens(inner),
-        AssertionExpr::Binary { op, left, right } => AssertionExpr::Binary {
+        AssertionExpr::Binary {
+            op,
+            operator_byte_range,
+            left,
+            right,
+        } => AssertionExpr::Binary {
             op: *op,
+            operator_byte_range: *operator_byte_range,
             left: Box::new(remove_redundant_parens(left)),
             right: Box::new(remove_redundant_parens(right)),
         },
@@ -979,6 +1150,18 @@ pub fn remove_redundant_parens(expr: &AssertionExpr) -> AssertionExpr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_variables_remain_distinct_in_the_ast() {
+        assert_ne!(
+            parse_assertion("{{ first }}"),
+            parse_assertion("{{ second }}")
+        );
+        assert_eq!(
+            assertion_to_string(&parse_assertion("{{ first }}")),
+            "{{first}}"
+        );
+    }
     #[cfg(not(miri))]
     use std::hint::black_box;
     #[cfg(not(miri))]
@@ -1011,7 +1194,7 @@ mod tests {
         bench_phase("ast_phase_simple_parse_from_tokens", 200_000, || {
             let tokens = tokenize_assertion(black_box(expr));
             let mut pos = 0;
-            let ast = parse_pipe(&tokens, &mut pos, 0);
+            let ast = parse_pipe(expr, &tokens, &mut pos, 0);
             black_box(matches!(ast, AssertionExpr::Raw(_)));
             black_box(pos);
         });
@@ -1036,7 +1219,7 @@ mod tests {
         bench_phase("ast_phase_complex_parse_from_tokens", 100_000, || {
             let tokens = tokenize_assertion(black_box(expr));
             let mut pos = 0;
-            let ast = parse_pipe(&tokens, &mut pos, 0);
+            let ast = parse_pipe(expr, &tokens, &mut pos, 0);
             black_box(matches!(ast, AssertionExpr::Raw(_)));
             black_box(pos);
         });
@@ -1051,7 +1234,10 @@ mod tests {
     #[test]
     fn parse_simple_equality() {
         let expr = parse_assertion(".id == 123");
-        if let AssertionExpr::Binary { op, left, right } = expr {
+        if let AssertionExpr::Binary {
+            op, left, right, ..
+        } = expr
+        {
             assert_eq!(op, BinaryOp::Eq);
             assert!(matches!(*left, AssertionExpr::Atom(Expr::JqPath(_))));
             assert!(matches!(
@@ -1068,7 +1254,7 @@ mod tests {
         let expr = parse_assertion("@uuid(.user_id) == true");
         if let AssertionExpr::Binary { op, left, .. } = expr {
             assert_eq!(op, BinaryOp::Eq);
-            if let AssertionExpr::Atom(Expr::PluginCall { name, args }) = &*left {
+            if let AssertionExpr::Atom(Expr::PluginCall { name, args, .. }) = &*left {
                 assert_eq!(name, "uuid");
                 assert_eq!(args.len(), 1);
             } else {
@@ -1421,7 +1607,7 @@ mod tests {
         let expr = parse_assertion("@regex(.name, /^hello/i) == true");
         if let AssertionExpr::Binary { op, left, .. } = expr {
             assert_eq!(op, BinaryOp::Eq);
-            if let AssertionExpr::Atom(Expr::PluginCall { name, args }) = &*left {
+            if let AssertionExpr::Atom(Expr::PluginCall { name, args, .. }) = &*left {
                 assert_eq!(name, "regex");
                 assert_eq!(args.len(), 2);
                 if let AssertionExpr::Atom(a) = &args[1] {
@@ -1527,7 +1713,10 @@ mod tests {
     #[test]
     fn parse_type_cast_number() {
         let expr = parse_assertion(".price:number >= 0");
-        if let AssertionExpr::Binary { op, left, right } = expr {
+        if let AssertionExpr::Binary {
+            op, left, right, ..
+        } = expr
+        {
             assert_eq!(op, BinaryOp::Ge);
             assert!(matches!(&*left, AssertionExpr::Atom(Expr::As(_, tn)) if tn == "number"));
             if let AssertionExpr::Atom(Expr::As(inner, tn)) = &*left {
@@ -1568,7 +1757,10 @@ mod tests {
     #[test]
     fn parse_type_cast_bool() {
         let expr = parse_assertion(".active:bool == true");
-        if let AssertionExpr::Binary { op, left, right } = expr {
+        if let AssertionExpr::Binary {
+            op, left, right, ..
+        } = expr
+        {
             assert_eq!(op, BinaryOp::Eq);
             assert!(matches!(&*left, AssertionExpr::Atom(Expr::As(_, tn)) if tn == "bool"));
             assert!(matches!(
@@ -1615,7 +1807,10 @@ mod tests {
         );
 
         let expr = parse_assertion(".items:json == {\"key\": \"value\"}");
-        if let AssertionExpr::Binary { op, left, right } = expr {
+        if let AssertionExpr::Binary {
+            op, left, right, ..
+        } = expr
+        {
             assert_eq!(op, BinaryOp::Eq);
             assert!(matches!(&*left, AssertionExpr::Atom(Expr::As(_, tn)) if tn == "json"));
             assert!(matches!(&*right, AssertionExpr::Atom(Expr::Json(_))));
@@ -1690,7 +1885,7 @@ mod tests {
     fn type_method_syntax() {
         let expr = parse_assertion(r#"@url.scheme(.webhook) == "https""#);
         if let AssertionExpr::Binary { left, .. } = &expr {
-            if let AssertionExpr::Atom(Expr::PluginCall { name, args }) = &**left {
+            if let AssertionExpr::Atom(Expr::PluginCall { name, args, .. }) = &**left {
                 assert_eq!(name, "url.scheme");
                 assert_eq!(args.len(), 1);
             } else {

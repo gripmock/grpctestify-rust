@@ -15,7 +15,7 @@ mod support;
 /// added so a long chain has a table-of-contents rather than requiring a
 /// full scroll to see the shape of the scenario.
 #[test]
-fn explain_multi_document_flow_summary() {
+fn explain_multi_document_flow_summary_and_mermaid_block() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("chain.gctf");
     std::fs::write(
@@ -40,27 +40,6 @@ fn explain_multi_document_flow_summary() {
     );
     assert!(stdout.contains("1. grpc.health.v1.Health/Check [response]"));
     assert!(stdout.contains("2. grpc.health.v1.Health/Watch [error]"));
-}
-
-/// A multi-document chain's text output also includes a fenced ```mermaid
-/// sequenceDiagram``` block — plain text, renders natively when the output
-/// is pasted into a markdown file (GitHub/VitePress).
-#[test]
-fn explain_multi_document_mermaid_block() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("chain.gctf");
-    std::fs::write(
-        &file,
-        "--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- REQUEST ---\n{}\n\n--- RESPONSE ---\n{}\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Watch\n\n--- REQUEST ---\n{}\n\n--- ERROR ---\n{\"code\": 5}\n",
-    )
-    .unwrap();
-
-    let output = support::cli_command()
-        .args(["explain", &file.to_string_lossy()])
-        .output()
-        .expect("failed to run explain");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
     assert!(stdout.contains("```mermaid"));
     assert!(stdout.contains("sequenceDiagram"));
     assert!(stdout.contains("Client->>Server: 1. grpc.health.v1.Health/Check"));

@@ -1,0 +1,22 @@
+--- REQUEST ---
+{
+  // before properties
+  "café": "single quoted",
+  "hex": 0x2a,
+  "exponent": 1.25e+3,
+  "infinity": Infinity,
+  "notANumber": NaN,
+  "leading": .5,
+  "trailing": 5.,
+  "nested": {
+    "unquoted": true
+  },
+  "list": [
+    1,
+    2
+  ], // after array
+  /* before final property */ "final": "ok"
+}
+
+--- RESPONSE ---
+{}

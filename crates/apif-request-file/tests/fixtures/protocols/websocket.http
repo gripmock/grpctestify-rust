@@ -1,0 +1,8 @@
+WEBSOCKET ws://example.test/events
+Content-Type: application/json
+
+{"message":"first"}
+===
+{"message":"second"}
+=== wait-for-server
+{"message":"third"}

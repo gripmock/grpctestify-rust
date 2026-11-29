@@ -3,6 +3,32 @@ use grpctestify::commands::fmt::{format_gctf_content, format_gctf_content_with_l
 use grpctestify::optimizer::OptimizeLevel;
 use grpctestify::parser::{parse_gctf_from_str, validate_document_chain};
 
+#[path = "support/mod.rs"]
+mod support;
+
+#[test]
+fn fmt_json5_grammar_and_comment_placement_are_characterized() {
+    let source = r#"--- REQUEST ---
+{
+  // before properties
+  café: 'single quoted',
+  hex: 0x2a,
+  exponent: 1.25e+3,
+  infinity: Infinity,
+  notANumber: NaN,
+  leading: .5,
+  trailing: 5.,
+  nested: { unquoted: true, },
+  list: [1, 2,], // after array
+  /* before final property */ final: 'ok',
+}
+--- RESPONSE ---
+{}
+"#;
+    let formatted = format_gctf_content(source, "json5-characterization.gctf").unwrap();
+    support::assert_golden("fmt_json5_characterization.golden", &formatted);
+}
+
 fn corpus_files() -> Vec<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {

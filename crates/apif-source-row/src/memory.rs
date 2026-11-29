@@ -101,14 +101,14 @@ impl InMemorySource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CsvReader;
+    use crate::DelimitedReader;
     use std::io::{BufReader, Cursor};
 
     struct CsvFixtures;
 
     impl CsvFixtures {
-        fn make_reader(data: &'static str) -> CsvReader<Cursor<&'static str>> {
-            CsvReader::new(BufReader::new(Cursor::new(data)), b',').unwrap()
+        fn make_reader(data: &'static str) -> DelimitedReader<Cursor<&'static str>> {
+            DelimitedReader::csv(BufReader::new(Cursor::new(data)), b',').unwrap()
         }
     }
 
@@ -146,7 +146,7 @@ mod tests {
 
     #[cfg(not(miri))]
     fn rss_bytes() -> usize {
-        let mut system = sysinfo::System::new();
+        let mut system = sysinfo::System::new().unwrap();
         let pid = sysinfo::get_current_pid().unwrap();
         system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&[pid]),

@@ -13,6 +13,7 @@ use jaq_core::{
 use jaq_json::{Map as JaqMap, Num as JaqNum, Rc as JaqRc, Val as JaqVal};
 
 use super::operators;
+pub use crate::result::AssertionResult;
 
 fn load_error_message(errors: &[(load::File<&str, ()>, load::Error<&str>)]) -> String {
     let Some((_, first)) = errors.first() else {
@@ -65,50 +66,6 @@ fn expecting(expected: &str, rest: &str) -> String {
 pub enum EvalLayer {
     Ast,
     Jq,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AssertionResult {
-    Pass,
-    Fail {
-        message: String,
-        expected: Option<String>,
-        actual: Option<String>,
-        hint: Option<String>,
-    },
-    Error(String),
-}
-
-impl AssertionResult {
-    pub fn fail(message: impl Into<String>) -> Self {
-        Self::Fail {
-            message: message.into(),
-            expected: None,
-            actual: None,
-            hint: None,
-        }
-    }
-
-    pub fn fail_with_diff(
-        message: impl Into<String>,
-        expected: impl Into<String>,
-        actual: impl Into<String>,
-    ) -> Self {
-        Self::Fail {
-            message: message.into(),
-            expected: Some(expected.into()),
-            actual: Some(actual.into()),
-            hint: None,
-        }
-    }
-
-    pub fn negate(self) -> Self {
-        match self {
-            Self::Pass => Self::fail("Negated assertion passed (expected false)"),
-            Self::Fail { .. } => Self::Pass,
-            Self::Error(e) => Self::Error(e),
-        }
-    }
 }
 
 pub struct AssertionEngine {
@@ -277,7 +234,7 @@ fn rewrite_plugin_calls(expr: &str) -> Result<String> {
                             name
                         ));
                     }
-                    let close = find_matching_paren(bytes, j).ok_or_else(|| {
+                    let close = find_matching_paren(expr, j).ok_or_else(|| {
                         anyhow::anyhow!("unbalanced parentheses in plugin call @{}", name)
                     })?;
                     let inner = rewrite_plugin_calls(&expr[j + 1..close])?;
@@ -316,37 +273,17 @@ fn utf8_char_len(b: u8) -> usize {
     }
 }
 
-fn find_matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = open;
-    let mut in_string: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match in_string {
-            Some(q) => {
-                if b == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    in_string = None;
-                }
-            }
-            None => match b {
-                b'"' | b'\'' => in_string = Some(b),
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-    None
+fn find_matching_paren(expr: &str, open: usize) -> Option<usize> {
+    apif_ast::text_scanner::TextScanner::new(
+        &expr[open..],
+        apif_ast::text_scanner::CommentRules::default(),
+    )
+    .find(|item| {
+        item.ch == ')'
+            && item.state == apif_ast::text_scanner::TextState::InCode
+            && item.bracket_depth == 0
+    })
+    .map(|item| open + item.position)
 }
 
 impl AssertionEngine {
@@ -706,28 +643,23 @@ impl AssertionEngine {
 
 fn strip_numeric_underscores(expr: &str) -> String {
     let mut out = String::with_capacity(expr.len());
-    let mut chars = expr.chars().peekable();
+    let mut chars = apif_ast::text_scanner::TextScanner::new(
+        expr,
+        apif_ast::text_scanner::CommentRules::default(),
+    )
+    .peekable();
 
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            out.push(c);
-            while let Some(next) = chars.next() {
-                out.push(next);
-                if next == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        out.push(escaped);
-                    }
-                } else if next == '"' {
-                    break;
-                }
-            }
-        } else {
-            let is_digit_separator = c == '_'
-                && out.chars().next_back().is_some_and(|p| p.is_ascii_digit())
-                && chars.peek().is_some_and(|n| n.is_ascii_digit());
-            if !is_digit_separator {
-                out.push(c);
-            }
+    while let Some(item) = chars.next() {
+        if item.state == apif_ast::text_scanner::TextState::InString {
+            out.push(item.ch);
+            continue;
+        }
+
+        let is_digit_separator = item.ch == '_'
+            && out.chars().next_back().is_some_and(|p| p.is_ascii_digit())
+            && chars.peek().is_some_and(|next| next.ch.is_ascii_digit());
+        if !is_digit_separator {
+            out.push(item.ch);
         }
     }
 
@@ -822,37 +754,17 @@ impl Default for AssertionEngine {
 
 fn find_lone_equals(expr: &str) -> Option<usize> {
     let bytes = expr.as_bytes();
-    let mut in_string: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match in_string {
-            Some(q) => {
-                if b == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if b == q {
-                    in_string = None;
-                }
+    apif_ast::text_scanner::TextScanner::new(expr, apif_ast::text_scanner::CommentRules::default())
+        .find(|item| {
+            if item.ch != '=' || item.state != apif_ast::text_scanner::TextState::InCode {
+                return false;
             }
-            None => match b {
-                b'"' | b'\'' => in_string = Some(b),
-                b'=' => {
-                    let prev = if i > 0 { bytes[i - 1] } else { 0 };
-                    let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
-                    let is_double = next == b'=' || prev == b'=';
-                    let is_compound = matches!(prev, b'!' | b'<' | b'>');
-                    if !is_double && !is_compound {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-    None
+            let i = item.position;
+            let prev = if i > 0 { bytes[i - 1] } else { 0 };
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            !(next == b'=' || prev == b'=' || matches!(prev, b'!' | b'<' | b'>'))
+        })
+        .map(|item| item.position)
 }
 
 fn jaq_outputs_to_result(expr: &str, out: &[JaqVal]) -> AssertionResult {
@@ -1787,6 +1699,47 @@ mod tests {
             .unwrap();
         assert!(matches!(result, AssertionResult::Pass), "{result:?}");
         assert_eq!(layer, EvalLayer::Jq);
+    }
+
+    #[test]
+    fn nested_plugin_argument_keeps_its_current_jq_fallback_result() {
+        let engine = AssertionEngine::new();
+        let (result, layer) = engine
+            .evaluate_with_timing_layered(
+                "@len(f(.x, g(.y)))",
+                &serde_json::json!({"x": 1, "y": 2}),
+                None,
+                None,
+                None,
+                &HashMap::new(),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(layer, EvalLayer::Jq);
+        assert!(matches!(result, AssertionResult::Error(_)), "{result:?}");
+    }
+
+    #[test]
+    fn unclosed_plugin_call_keeps_its_current_jq_fallback_result() {
+        let engine = AssertionEngine::new();
+        let (result, layer) = engine
+            .evaluate_with_timing_layered(
+                "!@uuid(",
+                &serde_json::json!({}),
+                None,
+                None,
+                None,
+                &HashMap::new(),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(layer, EvalLayer::Ast);
+        assert!(
+            matches!(&result, AssertionResult::Error(message) if message == "Unknown plugin: uuid"),
+            "{result:?}"
+        );
     }
 
     #[test]

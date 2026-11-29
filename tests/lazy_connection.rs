@@ -16,19 +16,22 @@ async fn local_proto_files_descriptors_loaded() {
 
     let config = GrpcClientConfig {
         address: address.to_string(),
+        authority: None,
         timeout_seconds: 5,
         tls_config: None,
-        proto_config: Some(ProtoConfig {
+        proto_config: Some(std::sync::Arc::new(ProtoConfig {
             files: vec![proto_path.to_string_lossy().to_string()],
             import_paths: vec![import_path.to_string_lossy().to_string()],
             descriptor: None,
-        }),
+            descriptor_set_bytes: None,
+        })),
         metadata: None,
         target_service: None,
         compression: CompressionMode::None,
         connection_id: 0,
         protocol: Default::default(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        resolved_addresses: None,
     };
 
     // Proto files should NOT be rejected — protox compiles them successfully.

@@ -686,6 +686,14 @@ fn recovered_to_diagnostic(diagnostic: &apif_diagnostics::Diagnostic, content: &
     if let Some(replacement) = parse_meta_list_hint(&out.message) {
         out.code = Some(NumberOrString::String("META_LIST_EXPECTED".to_string()));
         out.data = Some(json!({ "replacement": replacement }));
+    } else if let Some((unknown_key, suggested_key)) = parse_deprecated_key_hint(&out.message) {
+        out.code = Some(NumberOrString::String(
+            "DEPRECATED_KEY_SPELLING".to_string(),
+        ));
+        out.data = Some(json!({
+            "unknown_key": unknown_key,
+            "suggested_key": suggested_key,
+        }));
     }
     out
 }
@@ -828,6 +836,16 @@ fn parse_unknown_bench_key_hint(message: &str) -> Option<(String, String)> {
 }
 
 fn parse_deprecated_key_hint(message: &str) -> Option<(String, String)> {
+    if let Some(rest) = message.strip_prefix("Deprecated OPTIONS key '")
+        && let Some((key, _)) = rest.split_once("' is not accepted")
+    {
+        let suggested = crate::parser::ast::canonical_key_spelling(key);
+        if suggested != key {
+            return Some((key.to_string(), suggested.to_string()));
+        }
+        return None;
+    }
+
     let (lhs, rhs) = message.split_once(" is deprecated; prefer ")?;
     let strip = |s: &str| {
         s.trim_start_matches("OPTIONS.")
@@ -1066,16 +1084,6 @@ fn collect_assertion_style_diagnostics(
     };
 
     let mut out = Vec::new();
-    for found in semantics::collect_deprecated_plugin_calls(doc) {
-        out.push(warn(
-            at(found.line, &found.expression),
-            &found.rule_id,
-            format!(
-                "{} — `fmt --write` rewrites it to `{}`",
-                found.message, found.replacement
-            ),
-        ));
-    }
     for found in semantics::collect_constant_assertions(doc) {
         out.push(warn(
             at(found.line, &found.expression),
@@ -1419,8 +1427,7 @@ pub fn collect_sources_diagnostics(
             continue;
         }
 
-        match serde_yaml_ng::from_str::<Vec<crate::bench::sources::SourceDefinition>>(sources_yaml)
-        {
+        match yaml_serde::from_str::<Vec<crate::bench::sources::SourceDefinition>>(sources_yaml) {
             Ok(defs) => {
                 for def in &defs {
                     if def.file.is_empty()
@@ -1554,16 +1561,6 @@ pub fn collect_all_diagnostics_in(content: &str, file_name: &str, voice: Voice) 
             }
         }
 
-        let r001_lines: std::collections::HashSet<u32> = opt_diags
-            .iter()
-            .filter(|diag| diag.code == Some(NumberOrString::String("OPT_R001".into())))
-            .map(|diag| diag.range.start.line)
-            .collect();
-        semantic_diags.retain(|diag| {
-            !(diag.code == Some(NumberOrString::String("SEM_D001".into()))
-                && r001_lines.contains(&diag.range.start.line))
-        });
-
         diags.extend(semantic_diags);
         diags.extend(opt_diags);
 
@@ -1588,8 +1585,6 @@ pub fn collect_all_diagnostics_in(content: &str, file_name: &str, voice: Voice) 
     diags.extend(collect_group_race_diagnostics(&document));
     diags.extend(collect_insecure_tls_diagnostics(&document, content));
     diags.extend(collect_half_identity_diagnostics(&document, content));
-
-    diags.extend(collect_deprecated_diagnostics(content));
 
     diags.extend(collect_wrong_family_plugin_diagnostics(content, file_name));
     diags.extend(collect_unhonoured_attribute_diagnostics(content, file_name));
@@ -1683,46 +1678,6 @@ pub fn collect_wrong_family_plugin_diagnostics(content: &str, file_name: &str) -
         }
     }
     out
-}
-
-fn collect_deprecated_diagnostics(content: &str) -> Vec<Diagnostic> {
-    let lines: Vec<&str> = content.lines().collect();
-    parser::detect_deprecations(&parser::tokenize_gctf(content))
-        .into_iter()
-        .map(|dep| {
-            let line = dep.range.start.line as u32;
-            let line_text = lines.get(line as usize).copied().unwrap_or("");
-
-            let kebab = parse_deprecated_key_hint(&dep.message);
-            let highlight = kebab
-                .as_ref()
-                .map(|(unknown, _)| unknown.as_str())
-                .unwrap_or("HEADERS");
-            let range = token_range_on_line(line_text, line, highlight);
-
-            let mut diag = Diagnostic::new(
-                range,
-                Some(DiagnosticSeverity::WARNING),
-                None,
-                Some("grpctestify".to_string()),
-                dep.message.clone(),
-                None,
-                None,
-            );
-            if let Some((unknown_key, suggested_key)) = kebab {
-                diag.code = Some(NumberOrString::String(
-                    "DEPRECATED_KEY_SPELLING".to_string(),
-                ));
-                diag.data = Some(json!({
-                    "unknown_key": unknown_key,
-                    "suggested_key": suggested_key,
-                }));
-            } else {
-                diag.code = Some(NumberOrString::String("DEPRECATED_SECTION".to_string()));
-            }
-            diag
-        })
-        .collect()
 }
 
 fn find_line_with_key(key: &str, lines: &[&str], start_line: usize) -> Option<usize> {
@@ -2100,23 +2055,6 @@ mod tests {
     }
 
     #[test]
-    fn deprecated_diagnostic_underlines_just_the_offending_token() {
-        let content =
-            "--- OPTIONS ---\nretry-delay: 0.5\n\n--- ENDPOINT ---\nsvc/M\n\n--- REQUEST ---\n{}\n";
-        let diags = collect_deprecated_diagnostics(content);
-        let d = diags
-            .iter()
-            .find(|d| d.message.contains("retry-delay is deprecated"))
-            .expect("kebab deprecation diagnostic");
-        assert_eq!(d.range.start.line, 1);
-        assert_eq!(d.range.start.character, 0);
-        assert_eq!(
-            d.range.end.character, 11,
-            "range must span exactly `retry-delay` (11 chars), not the whole line"
-        );
-    }
-
-    #[test]
     fn unknown_options_key_diagnostic_underlines_just_the_key() {
         let content =
             "--- OPTIONS ---\ndry_run: true\n\n--- ENDPOINT ---\nsvc/M\n\n--- REQUEST ---\n{}\n";
@@ -2131,19 +2069,6 @@ mod tests {
             d.range.end.character, 7,
             "range must span exactly `dry_run` (7 chars)"
         );
-    }
-
-    #[test]
-    fn deprecated_headers_diagnostic_underlines_the_name() {
-        let content = "--- HEADERS ---\nx: 1\n\n--- ENDPOINT ---\nsvc/M\n\n--- REQUEST ---\n{}\n";
-        let diags = collect_deprecated_diagnostics(content);
-        let d = diags
-            .iter()
-            .find(|d| d.message.contains("HEADERS is deprecated"))
-            .expect("HEADERS deprecation diagnostic");
-        assert_eq!(d.range.start.line, 0);
-        assert_eq!(d.range.start.character, 4);
-        assert_eq!(d.range.end.character, 11);
     }
 
     #[test]
@@ -2209,8 +2134,8 @@ mod tests {
         let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
         assert!(labels.contains(&"=="));
         assert!(labels.contains(&"!="));
-        assert!(labels.contains(&"@uuid(...)"));
-        assert!(labels.contains(&"@email(...)"));
+        assert!(labels.contains(&"@is_uuid(...)"));
+        assert!(labels.contains(&"@is_email(...)"));
         assert!(labels.contains(&"@has_trailer(...)"));
     }
 
@@ -2380,52 +2305,6 @@ test.Service/Method
     }
 
     #[test]
-    fn collect_optimizer_diagnostics_safe_level_rename() {
-        let content = r#"--- ENDPOINT ---
-test.Service/Method
-
---- ASSERTS ---
-@uuid(.id)
-"#;
-
-        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
-        let diagnostics = collect_optimizer_diagnostics(&doc, content);
-        assert!(!diagnostics.is_empty(), "R001 should fire at Safe level");
-        assert_eq!(
-            diagnostics[0].code,
-            Some(NumberOrString::String(rule_ids::R001.to_string()))
-        );
-    }
-
-    #[test]
-    fn snapshot_optimizer_diagnostic_hint() {
-        let content = r#"--- ENDPOINT ---
-test.Service/Method
-
---- ASSERTS ---
-@uuid(.id)
-"#;
-
-        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
-        let diagnostics = collect_optimizer_diagnostics(&doc, content);
-        assert_eq!(diagnostics.len(), 1);
-
-        let actual = serde_json::to_value(&diagnostics[0]).unwrap();
-        let expected = json!({
-            "range": {
-                "start": {"line": 4, "character": 0},
-                "end": {"line": 4, "character": 10}
-            },
-            "severity": 4,
-            "code": rule_ids::R001.as_str(),
-            "source": "grpctestify-optimizer",
-            "message": "Optimizer hint: @uuid(.id) -> @is_uuid(.id)",
-            "data": {"replacement": "@is_uuid(.id)"}
-        });
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
     fn test_create_optimizer_rewrite_action() {
         let uri = Url::parse("file:///test.gctf").unwrap();
         let range = Range::new(Position::new(2, 0), Position::new(2, 10));
@@ -2438,21 +2317,6 @@ test.Service/Method
         );
         assert!(action.title.contains(rule_ids::B001.as_str()));
         assert_eq!(action.kind, Some(CodeActionKind::QUICKFIX));
-    }
-
-    #[test]
-    fn test_collect_optimizer_rewrite_edits() {
-        let content = r#"--- ENDPOINT ---
-test.Service/Method
-
---- ASSERTS ---
-@uuid(.id)
-"#;
-
-        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
-        let edits = collect_optimizer_rewrite_edits(&doc, content);
-        assert!(!edits.is_empty(), "R001 should produce edits at Safe level");
-        assert!(edits[0].new_text.contains("@is_uuid"));
     }
 
     #[test]
@@ -3036,7 +2900,7 @@ test.Service/Method
     }
 
     #[test]
-    fn collect_optimizer_diagnostics_deprecated_plugin_rename() {
+    fn collect_optimizer_diagnostics_does_not_rename_deprecated_plugin_alias() {
         let content = r#"--- ENDPOINT ---
 test.Service/Method
 
@@ -3046,15 +2910,11 @@ test.Service/Method
 
         let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
         let diagnostics = collect_optimizer_diagnostics(&doc, content);
-        assert_eq!(diagnostics.len(), 1);
-        assert_eq!(
-            diagnostics[0].code,
-            Some(NumberOrString::String(rule_ids::R001.to_string()))
-        );
+        assert!(diagnostics.is_empty());
     }
 
     #[test]
-    fn collect_optimizer_diagnostics_empty_to_is_empty() {
+    fn collect_optimizer_diagnostics_does_not_rename_deprecated_empty_alias() {
         let content = r#"--- ENDPOINT ---
 test.Service/Method
 
@@ -3064,8 +2924,7 @@ test.Service/Method
 
         let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
         let diagnostics = collect_optimizer_diagnostics(&doc, content);
-        assert_eq!(diagnostics.len(), 1, "should rewrite @empty to @is_empty");
-        assert!(diagnostics[0].message.contains("@is_empty"));
+        assert!(diagnostics.is_empty());
     }
 
     #[test]

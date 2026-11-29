@@ -29,9 +29,14 @@ fn worker_threads_for(args: &[String], env: Option<&str>, parallelism: usize) ->
 
     if let Some(n) = args
         .iter()
-        .position(|a| a == "--cpus")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<usize>().ok())
+        .find_map(|arg| arg.strip_prefix("--cpus="))
+        .or_else(|| {
+            args.iter()
+                .position(|arg| arg == "--cpus")
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str)
+        })
+        .and_then(|value| value.parse::<usize>().ok())
         .filter(|n| *n > 0)
     {
         return n;
@@ -68,6 +73,13 @@ async fn run() -> Result<std::process::ExitCode> {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == "--internal-calibration-target")
+    {
+        grpctestify::bench::calibrate::run_child().await?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("v{}", env!("CARGO_PKG_VERSION"));
         return Ok(std::process::ExitCode::SUCCESS);
@@ -124,6 +136,12 @@ async fn run() -> Result<std::process::ExitCode> {
         Some(Commands::Reflect(args)) => commands::handle_reflect(args).await,
         Some(Commands::Fmt(args)) => commands::handle_fmt(args, &cli).await,
         Some(Commands::Check(args)) => commands::handle_check(args, &cli).await,
+        Some(Commands::Replay(args)) => tokio::task::spawn_blocking({
+            let args = args.clone();
+            move || commands::replay_bundle(&args)
+        })
+        .await
+        .map_err(anyhow::Error::from)?,
         Some(Commands::Explain(args)) => commands::handle_explain(args).await,
         Some(Commands::Grpcurl(args)) => commands::handle_grpcurl(args).await,
         Some(Commands::Inspect(args)) => commands::handle_inspect(args).await,
@@ -135,6 +153,7 @@ async fn run() -> Result<std::process::ExitCode> {
         Some(Commands::Call(_)) => Ok(()),
         Some(Commands::Gen(args)) => commands::handle_gen(args).await,
         Some(Commands::Lsp(args)) => commands::handle_lsp(args).await,
+        Some(Commands::Mcp(args)) => commands::handle_mcp(args).await,
         Some(Commands::Bench(args)) => commands::handle_bench(args).await,
         Some(Commands::BenchCompare(args)) => commands::bench_compare::run(args),
         Some(Commands::BenchAggregate(args)) => commands::bench_aggregate::run(args),
@@ -148,8 +167,11 @@ async fn run() -> Result<std::process::ExitCode> {
             tokio::task::spawn_blocking(move || match action {
                 PluginsAction::Install(a) => commands::handle_plugins_install(&a),
                 PluginsAction::List(a) => commands::handle_plugins_list(&a),
+                PluginsAction::Search(a) => commands::handle_plugins_search(&a),
+                PluginsAction::Info(a) => commands::handle_plugins_info(&a),
                 PluginsAction::Remove(a) => commands::handle_plugins_remove(&a),
-                PluginsAction::Update(a) => commands::handle_plugins_update(&a),
+                PluginsAction::Update => commands::handle_plugins_update(),
+                PluginsAction::Upgrade(a) => commands::handle_plugins_upgrade(&a),
             })
             .await?
         }
@@ -202,6 +224,7 @@ fn print_welcome() {
 #[cfg(test)]
 mod tests {
     use super::worker_threads_for;
+    use clap::Parser;
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| (*s).to_string()).collect()
@@ -234,6 +257,12 @@ mod tests {
     }
 
     #[test]
+    fn cpus_equals_form_wins_over_env_and_defaults() {
+        let args = argv(&["grpctestify", "bench", "x.gctf", "--cpus=7"]);
+        assert_eq!(worker_threads_for(&args, Some("2"), 64), 7);
+    }
+
+    #[test]
     fn env_wins_over_the_default_but_not_the_flag() {
         let args = argv(&["grpctestify", "bench", "x.gctf"]);
         assert_eq!(worker_threads_for(&args, Some("2"), 64), 2);
@@ -246,5 +275,39 @@ mod tests {
         let trailing = argv(&["grpctestify", "bench", "x.gctf", "--cpus"]);
         assert_eq!(worker_threads_for(&trailing, None, 8), 4);
         assert!(worker_threads_for(&argv(&["grpctestify", "run"]), None, 0) >= 1);
+    }
+
+    #[test]
+    fn plugin_search_and_update_are_catalogue_commands() {
+        use crate::cli::args::{Commands, PluginsAction};
+
+        let search =
+            crate::cli::Cli::try_parse_from(["grpctestify", "plugins", "search", "json"]).unwrap();
+        assert!(matches!(
+            &search.command,
+            Some(Commands::Plugins(args))
+                if matches!(&args.action, PluginsAction::Search(search) if search.query == "json")
+        ));
+
+        let update = crate::cli::Cli::try_parse_from(["grpctestify", "plugins", "update"]).unwrap();
+        assert!(matches!(
+            &update.command,
+            Some(Commands::Plugins(args)) if matches!(&args.action, PluginsAction::Update)
+        ));
+
+        let upgrade = crate::cli::Cli::try_parse_from([
+            "grpctestify",
+            "plugins",
+            "upgrade",
+            "--global",
+            "github.com/owner/repo",
+        ])
+        .unwrap();
+        assert!(matches!(
+            &upgrade.command,
+            Some(Commands::Plugins(args))
+                if matches!(&args.action, PluginsAction::Upgrade(upgrade)
+                    if upgrade.global && upgrade.name.as_deref() == Some("github.com/owner/repo"))
+        ));
     }
 }

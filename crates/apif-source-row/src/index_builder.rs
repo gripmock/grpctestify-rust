@@ -118,7 +118,7 @@ where
         .with_context(|| format!("failed to open source for indexing: {}", definition.file))?;
 
     let mut index = SourceIndex::with_key_type(key_column, key_type);
-    let header_line = read_first_line(&source_path)?;
+    let header_line = crate::read_first_line(&source_path)?;
     let mut byte_offset = header_line.len() as u64;
 
     let mut row_count = 0u64;
@@ -294,15 +294,6 @@ fn is_index_fresh(idx_path: &Path, source_path: &Path) -> bool {
     true
 }
 
-fn read_first_line(path: &Path) -> Result<String> {
-    use std::io::{BufRead, BufReader};
-    let file = std::fs::File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    Ok(line)
-}
-
 fn estimate_row_size(row: &SourceRow) -> u32 {
     let mut size = 0u32;
     for val in row.values() {
@@ -340,8 +331,7 @@ mod tests {
         create_temp_csv(dir, "data.csv", "id,name\n1,Alice\n2,Bob\n3,Charlie\n");
 
         let defs: Vec<SourceDefinition> =
-            serde_yaml_ng::from_str("- file: data.csv\n  name: data\n  indexed_by: [id]\n")
-                .unwrap();
+            yaml_serde::from_str("- file: data.csv\n  name: data\n  indexed_by: [id]\n").unwrap();
 
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
@@ -368,7 +358,7 @@ mod tests {
             "region_id,region_name\nR01,Moscow\nR02,Saint Petersburg\n",
         );
 
-        let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(
+        let defs: Vec<SourceDefinition> = yaml_serde::from_str(
             "- file: regions.csv\n  name: regions\n  indexed_by: [region_id]\n",
         )
         .unwrap();
@@ -412,10 +402,9 @@ mod tests {
                 data.push_str(&format!("{i},user-{i}\n"));
             }
             create_temp_csv(dir, name, &data);
-            let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(&format!(
-                "- file: {name}\n  name: s\n  indexed_by: [id]\n"
-            ))
-            .unwrap();
+            let defs: Vec<SourceDefinition> =
+                yaml_serde::from_str(&format!("- file: {name}\n  name: s\n  indexed_by: [id]\n"))
+                    .unwrap();
             let doc_path = dir.join("test.gctf");
             std::fs::write(&doc_path, "").unwrap();
             let start = std::time::Instant::now();
@@ -460,8 +449,7 @@ mod tests {
         std::fs::write(&src, content).unwrap();
 
         let defs: Vec<SourceDefinition> =
-            serde_yaml_ng::from_str("- file: nasty.csv\n  name: nasty\n  indexed_by: [id]\n")
-                .unwrap();
+            yaml_serde::from_str("- file: nasty.csv\n  name: nasty\n  indexed_by: [id]\n").unwrap();
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
 
@@ -491,7 +479,7 @@ mod tests {
         create_temp_csv(dir, "items.csv", "code,label\nA,Alpha\nB,Bravo\n");
 
         let defs: Vec<SourceDefinition> =
-            serde_yaml_ng::from_str("- file: items.csv\n  name: items\n  indexed_by: [code]\n")
+            yaml_serde::from_str("- file: items.csv\n  name: items\n  indexed_by: [code]\n")
                 .unwrap();
 
         let doc_path = dir.join("test.gctf");
@@ -517,7 +505,7 @@ mod tests {
         create_temp_csv(dir, "data.csv", "id,val\n1,hello\n");
 
         let defs: Vec<SourceDefinition> =
-            serde_yaml_ng::from_str("- file: data.csv\n  name: d\n  indexed_by: [id]\n").unwrap();
+            yaml_serde::from_str("- file: data.csv\n  name: d\n  indexed_by: [id]\n").unwrap();
 
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
@@ -534,7 +522,7 @@ mod tests {
         create_temp_csv(dir, "data.csv", "id,val\n1,hello\n");
 
         let defs: Vec<SourceDefinition> =
-            serde_yaml_ng::from_str("- file: data.csv\n  name: d\n").unwrap();
+            yaml_serde::from_str("- file: data.csv\n  name: d\n").unwrap();
 
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();

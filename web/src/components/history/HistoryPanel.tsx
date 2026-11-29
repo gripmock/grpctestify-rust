@@ -162,6 +162,7 @@ export function HistoryPanel() {
         url,
         headers: entry.headers ?? {},
         body: entry.bodies.find(b => b.trim()) ?? '',
+        options: entry.options ?? {},
       });
       await copyToClipboard(line);
       toast.success(line.includes('{{')

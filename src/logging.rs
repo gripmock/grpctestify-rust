@@ -1,4 +1,4 @@
-use chrono::Local;
+use time::OffsetDateTime;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
@@ -19,7 +19,8 @@ where
     ) -> std::fmt::Result {
         let metadata = event.metadata();
         let level = metadata.level();
-        let timestamp = Local::now().format("%H:%M:%S");
+        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+        let timestamp = format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second());
 
         let (emoji, level_str) = match *level {
             tracing::Level::TRACE => ("🔬", "TRACE"),

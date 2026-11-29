@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Seg } from 'luvo/ui/Seg';
-import { callAddress, formsAheadOfFile, runAddressDecision, structuredSave, useStore, type SavePayloadSource } from '../../lib/store';
+import { callAddress, formsAheadOfFile, runAddressDecision, savePayloadSource, structuredSave, useStore } from '../../lib/store';
 import { chainAddressSource } from '../../lib/address';
 import { draftFileName, httpUrl, isHttpRequest, splitEndpoint } from '../../lib/http-endpoint';
 import { useShallow } from 'zustand/react/shallow';
@@ -72,14 +72,7 @@ export function PlanView() {
 
   useEffect(() => { loadRawContent(); }, [loadRawContent, workspacePath]);
 
-  const saveFrom = useStore(useShallow((s): SavePayloadSource => ({
-    collectionParsed: s.collectionParsed,
-    protocol: s.protocol,
-    request: s.request,
-    address: s.address,
-    addressTouched: s.addressTouched,
-    protocolTouched: s.protocolTouched,
-  })));
+  const saveFrom = useStore(useShallow(savePayloadSource));
   const hasFile = useStore(s => s.workspacePath !== null);
   const isHttp = useStore(s => isHttpRequest(s.workspacePath, s.request.endpoint));
   const ahead = useStore(formsAheadOfFile);

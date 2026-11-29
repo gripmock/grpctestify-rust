@@ -2,7 +2,7 @@
 
 use crate::content_parser::{self, parse_attribute};
 use anyhow::{Context, Result};
-use apif_ast::gctf_tokenizer::{GctfTokenKind, tokenize_gctf};
+use apif_ast::gctf_tokenizer::GctfTokenKind;
 use apif_ast::*;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -10,10 +10,10 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-type CurrentSection = Option<(
+type CurrentSection<'a> = Option<(
     SectionType,
     usize,
-    Vec<String>,
+    Vec<&'a str>,
     InlineOptions,
     Vec<GctfAttribute>,
 )>;
@@ -152,13 +152,14 @@ fn parse_sections_from_str_for(
     family: crate::ast::Family,
     source: &str,
 ) -> Result<(Vec<Section>, usize)> {
-    let tokens = tokenize_gctf(source);
     let line_offsets = line_start_byte_offsets(source);
     let mut sections = Vec::new();
     let mut section_headers = 0;
-    let mut current_section: CurrentSection = None;
+    let mut current_section: CurrentSection<'_> = None;
     let mut pending_attributes: Vec<GctfAttribute> = Vec::new();
 
+    let source_lines: Vec<&str> = source.lines().collect();
+    let tokens = apif_ast::gctf_tokenizer::tokenize_gctf_without_content(source);
     for token in tokens {
         match token.kind {
             GctfTokenKind::SectionHeader { name, raw_options } => {
@@ -166,7 +167,7 @@ fn parse_sections_from_str_for(
                     current_section.take()
                 {
                     let end_line = start_line + content.len() + 1;
-                    let mut section = content_parser::build_section_for(
+                    let mut section = content_parser::build_section_for_lines(
                         family,
                         section_type,
                         start_line,
@@ -221,14 +222,17 @@ fn parse_sections_from_str_for(
                     ));
                 }
             },
-            GctfTokenKind::Comment(text) | GctfTokenKind::Content(text) => {
-                if let Some((_, _, ref mut content, _, _)) = current_section {
-                    content.push(text);
+            GctfTokenKind::Comment(_) | GctfTokenKind::Content(_) => unreachable!(),
+            GctfTokenKind::CommentSpan | GctfTokenKind::ContentSpan => {
+                if let (Some((_, _, content, _, _)), Some(line)) =
+                    (&mut current_section, source_lines.get(token.line))
+                {
+                    content.push(line);
                 }
             }
             GctfTokenKind::Blank => {
                 if let Some((_, _, ref mut content, _, _)) = current_section {
-                    content.push(String::new());
+                    content.push("");
                 }
             }
         }
@@ -236,7 +240,7 @@ fn parse_sections_from_str_for(
 
     if let Some((section_type, start_line, content, options, raw_attrs)) = current_section {
         let end_line = source.lines().count();
-        let mut section = content_parser::build_section_for(
+        let mut section = content_parser::build_section_for_lines(
             family,
             section_type,
             start_line,
@@ -346,12 +350,12 @@ fn serialize_one(doc: &GctfDocument, as_written: bool) -> String {
                 }
             }
             SectionContent::Meta(meta) => {
-                if let Ok(yaml) = serde_yaml_ng::to_string(meta) {
+                if let Ok(yaml) = yaml_serde::to_string(meta) {
                     let _ = writeln!(output, "{}", yaml.trim_end());
                 }
             }
             SectionContent::Rows(rows) => {
-                if let Ok(yaml) = serde_yaml_ng::to_string(rows) {
+                if let Ok(yaml) = yaml_serde::to_string(rows) {
                     let _ = writeln!(output, "{}", yaml.trim_end());
                 }
             }

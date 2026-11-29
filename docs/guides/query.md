@@ -161,16 +161,17 @@ query> .quit
 
 ## Supported Formats
 
-| Format | Extensions | Auto-detect |
-| ----- | --------- | ----------- |
-| CSV | `.csv` | By content (comma-separated, no tabs) |
-| TSV | `.tsv` | By content (tab-separated) |
-| NDJSON | `.ndjson`, `.jsonl` | By content (lines starting with `{`) |
-| JSON | `.json` | By extension only |
+| Format | Extensions | Detection |
+| ----- | --------- | --------- |
+| CSV | `.csv` | By extension; content fallback defaults to CSV |
+| TSV | `.tsv` | By extension or tab-separated content |
+| NDJSON | `.ndjson`, `.jsonl` | By extension or content starting with `{` |
 
 ### Format Detection
 
-When reading from stdin (`-`), format is auto-detected:
+When reading from stdin (`-`), format is auto-detected. A `.json` input path is
+also detected by content and must contain rows in one of the formats above; it
+does not add support for arbitrary JSON documents or arrays.
 
 - Lines contain tabs but no commas → TSV
 - Lines start with `{` → NDJSON

@@ -1,54 +1,76 @@
 # Your First Test
 
-Create a test, validate it, run it, and inspect output.
+Run one request against a gRPC service, check its response, then use the same
+command in CI. This example uses the repository's Echo test server; for your
+own service, change the address, method, request, and schema to match its API.
 
-## 1) Create a file
+## Start the example service
 
-Create `hello_test.gctf`:
+From a checkout of this repository, start the test server in one terminal:
+
+```bash
+cargo run --features test-servers --bin test-server -- --port 50051
+```
+
+It listens on `127.0.0.1:50051` and exposes the `echo.EchoService` test service.
+Leave it running while you follow the next steps. The test server is a
+repository fixture, not part of the installed `grpctestify` binary.
+
+## Validate and run the test
+
+From the repository root, inspect `examples/grpc/unary.gctf`:
 
 ```gctf
 --- ADDRESS ---
-localhost:4770
+127.0.0.1:50051
 
 --- ENDPOINT ---
-hello.HelloService/SayHello
+echo.EchoService/SayHello
+
+--- PROTO ---
+files: echo.proto
+import_paths: .
 
 --- REQUEST ---
 {
-  "name": "World"
+  "message": "Ada"
 }
 
---- ASSERTS ---
-.message == "Hello, World!"
+--- RESPONSE ---
+{
+  "message": "Hello, Ada!"
+}
 ```
 
-## 2) Validate before run
+The `PROTO` paths resolve beside the test file to `examples/grpc/echo.proto`.
+Validate it, then run it:
 
 ```bash
-grpctestify check hello_test.gctf
+grpctestify check examples/grpc/unary.gctf
+grpctestify run examples/grpc/unary.gctf
 ```
 
-## 3) Run it
+The test should pass with the response `Hello, Ada!`. A connection error means
+the example server is not running at the address in the file. A schema error
+usually means the `.proto` paths do not resolve from the test file.
+
+## Run the check in CI
+
+Once CI has started the service under test (or its mock dependency), run the
+same test command and write a JUnit report:
 
 ```bash
-grpctestify hello_test.gctf
+grpctestify run tests/ --log-format junit --log-output test-results.xml
 ```
 
-Expected result: the test finishes with a pass status.
+The test runner does not start the service. Configure your CI job to bring up
+the endpoint before this step, and install a `grpctestify` version compatible
+with the test files in the repository. For report options, see
+[Output Forms](../reference/api/output-forms).
 
-## 4) Debug commands
+## Next steps
 
-```bash
-grpctestify inspect hello_test.gctf --format json
-grpctestify explain hello_test.gctf
-grpctestify hello_test.gctf --verbose
-```
-
-## 5) Common next upgrades
-
-- Add request metadata with `REQUEST_HEADERS`
-- Add payload matching with `RESPONSE`
-- Add TLS/mTLS settings in `TLS`
-- Add per-test execution overrides in `OPTIONS`
-
-Next: [Basic Concepts](basic-concepts).
+- [Choose a test scenario](../scenarios/)
+- [Connect an MCP client](../features/mcp)
+- Learn the [basic test-file concepts](basic-concepts)
+- Look up [sections and syntax](../reference/sections/)

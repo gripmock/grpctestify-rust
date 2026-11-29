@@ -1,17 +1,14 @@
 use anyhow::Result;
-use futures::stream::StreamExt;
 use serde_json::Value;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::cli::args::CallArgs;
 use crate::execution::runner_helpers;
-use crate::grpc::{GrpcClient, GrpcClientConfig, client::StreamItem, proxy::ProxyEnv};
+use crate::grpc::proxy::ProxyEnv;
 use crate::parser;
 
 fn resolve_call_timeout_seconds(_connect_timeout: u64, max_time: u64) -> u64 {
@@ -105,7 +102,7 @@ fn error_notice(args: &CallArgs, status: u16) -> Option<String> {
     None
 }
 
-fn dumped_headers(answer: &apif_http_transport::HttpAnswer) -> String {
+fn dumped_headers(answer: &crate::application::call::HttpCallResult) -> String {
     let mut out = format!("HTTP {}\n", answer.status);
     let mut names: Vec<&String> = answer
         .headers
@@ -156,20 +153,32 @@ async fn call_http(method: &str, path: &str, args: &CallArgs) -> Result<ExitCode
         None => None,
     };
 
-    let url = apif_http_transport::url_for(args.address.as_deref(), path);
-    let answer = apif_http_transport::send(apif_http_transport::HttpCall {
-        method: method.to_string(),
-        url,
+    let answer = match crate::application::call::execute_call(crate::application::call::CallInput {
+        endpoint: path.to_string(),
+        address: args.address.clone(),
+        protocol: crate::application::call::CallProtocol::Http {
+            method: method.to_string(),
+        },
         headers: header_pairs(&args.header),
-        body: args.data.clone().filter(|b| !b.trim().is_empty()),
+        body: None,
+        http_raw_body: args.data.clone().filter(|b| !b.trim().is_empty()),
+        http_raw_body_bytes: None,
+        follow_redirects: args.location,
+        grpc_options: None,
+        network_policy: None,
         timeout: std::time::Duration::from_secs(resolve_call_timeout_seconds(
             args.connect_timeout,
             args.max_time,
         )),
-        follow_redirects: args.location,
     })
     .await
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    {
+        crate::application::call::CallOutcome::Http(answer) => answer,
+        crate::application::call::CallOutcome::Failure(failure) => {
+            anyhow::bail!("{}", failure.message)
+        }
+        crate::application::call::CallOutcome::Grpc(_) => unreachable!("HTTP call outcome"),
+    };
 
     if args.include {
         vinfo(args.silent, &format!("HTTP {}", answer.status));
@@ -211,6 +220,7 @@ pub async fn handle_call(args: &CallArgs) -> Result<ExitCode> {
         let bench_args = crate::cli::args::BenchArgs {
             address: args.address.clone(),
             calibrate: false,
+            collect_details: false,
             protocol: args.protocol.clone(),
             test_paths: if args.endpoint.is_some() {
                 vec![]
@@ -219,6 +229,9 @@ pub async fn handle_call(args: &CallArgs) -> Result<ExitCode> {
             },
             call: args.endpoint.clone(),
             data: args.data.clone(),
+            diagnose_request_path: false,
+            force_json_request_path: false,
+            capture_descriptor_sets: false,
             profile: None,
             mode: None,
             concurrency: args.concurrency,
@@ -526,22 +539,7 @@ async fn handle_call_document(
 
     let timeout_seconds = resolve_call_timeout_seconds(opts.connect_timeout, opts.max_time);
 
-    let config = GrpcClientConfig {
-        address: address.clone(),
-        timeout_seconds,
-        tls_config,
-        proto_config: runner_helpers::build_proto_config(doc, gctf_file),
-        metadata: doc.get_request_headers().map(|m| m.into_iter().collect()),
-        target_service: Some(full_service.clone()),
-        compression: Default::default(),
-        connection_id: 0,
-        protocol: opts.protocol,
-        version: env!("CARGO_PKG_VERSION").to_string(),
-    };
-
     let start = Instant::now();
-    let mut client = GrpcClient::new(config).await?;
-
     let requests: Vec<Value> = doc.get_requests();
     if requests.is_empty() {
         return Err(anyhow::anyhow!("No REQUEST section found"));
@@ -559,20 +557,37 @@ async fn handle_call_document(
         );
     }
 
-    let (tx, rx) = mpsc::channel::<Value>(100);
-    let mut tx = Some(tx);
-    let request_stream = ReceiverStream::new(rx);
-
-    if let Some(tx_ref) = tx.as_mut() {
-        for req in requests {
-            tx_ref.send(req).await?;
+    let result = crate::application::call::execute_call(crate::application::call::CallInput {
+        endpoint: format!("{full_service}/{method}"),
+        address: Some(address),
+        protocol: crate::application::call::CallProtocol::Grpc,
+        headers: doc
+            .get_request_headers()
+            .map(|headers| headers.into_iter().collect())
+            .unwrap_or_default(),
+        body: None,
+        http_raw_body: None,
+        http_raw_body_bytes: None,
+        follow_redirects: false,
+        grpc_options: Some(crate::application::call::GrpcCallOptions {
+            protocol: opts.protocol,
+            tls_config,
+            proto_config: runner_helpers::build_proto_config(doc, gctf_file),
+            messages: requests,
+            ..Default::default()
+        }),
+        network_policy: None,
+        timeout: std::time::Duration::from_secs(timeout_seconds),
+    })
+    .await;
+    let result = match result {
+        crate::application::call::CallOutcome::Grpc(result) => result,
+        crate::application::call::CallOutcome::Failure(failure) => {
+            return Err(anyhow::anyhow!(failure.message));
         }
-    }
-    drop(tx.take());
-
-    let (headers, mut response_stream) = client
-        .call_stream(&full_service, &method, request_stream, None)
-        .await?;
+        crate::application::call::CallOutcome::Http(_) => unreachable!("gRPC call outcome"),
+    };
+    let headers = result.headers;
 
     if opts.verbose && !headers.is_empty() {
         print_recv_metadata(opts.silent, &headers);
@@ -596,85 +611,81 @@ async fn handle_call_document(
         }
     }
 
-    let mut msg_count = 0usize;
-    while let Some(item_res) = response_stream.next().await {
-        match item_res {
-            Ok(StreamItem::Message(msg)) => {
-                msg_count += 1;
-                if opts.very_verbose {
-                    let size = serde_json::to_vec(&msg).map(|v| v.len()).unwrap_or(0);
-                    vinfo(
-                        opts.silent,
-                        &format!("Estimated response size: {} bytes", size),
-                    );
-                }
-                let output = serde_json::to_string_pretty(&msg)?;
-                if let Some(f) = opts.output_file.as_mut() {
-                    writeln!(f, "{}", output)?;
-                } else if !opts.silent {
-                    println!("{}", output);
-                }
-            }
-            Ok(StreamItem::Trailers(trailers)) => {
-                if opts.verbose && !trailers.is_empty() {
-                    print_recv_metadata(opts.silent, &trailers);
-                }
-
-                if opts.include_headers && !opts.silent && !trailers.is_empty() {
-                    let mut pairs: Vec<_> = trailers.iter().collect();
-                    pairs.sort_by_key(|(k, _)| k.as_str());
-                    for (k, v) in &pairs {
-                        println!("< {}: {}", k, v);
-                    }
-                }
-
-                if let Some(f) = opts.header_file.as_mut() {
-                    let mut pairs: Vec<_> = trailers.iter().collect();
-                    pairs.sort_by_key(|(k, _)| k.as_str());
-                    for (k, v) in &pairs {
-                        writeln!(f, "{}: {}", k, v)?;
-                    }
-                }
-
-                let rpc_status = trailers
-                    .get("grpc-status")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(0);
-
-                if opts.verbose {
-                    if rpc_status == 0 {
-                        vinfo(opts.silent, "Connection #0 left intact");
-                    } else {
-                        let call_msg = trailers
-                            .get("grpc-message")
-                            .map(|s| s.as_str())
-                            .unwrap_or("");
-                        vinfo(
-                            opts.silent,
-                            &format!("gRPC error: code={} message={}", rpc_status, call_msg),
-                        );
-                    }
-                }
-
-                if opts.very_verbose {
-                    let elapsed = start.elapsed();
-                    vinfo(
-                        opts.silent,
-                        &format!(
-                            "Elapsed: {}, messages received: {}",
-                            crate::report::style::format_duration_ms(elapsed.as_millis() as u64),
-                            msg_count
-                        ),
-                    );
-                }
-            }
-            Err(err) => {
-                if opts.show_error && !opts.silent {
-                    eprintln!("* gRPC error: {}", err);
-                }
-                return Err(anyhow::anyhow!(err));
-            }
+    for msg in &result.messages {
+        if opts.very_verbose {
+            let size = serde_json::to_vec(msg).map(|v| v.len()).unwrap_or(0);
+            vinfo(
+                opts.silent,
+                &format!("Estimated response size: {} bytes", size),
+            );
         }
+        let output = serde_json::to_string_pretty(msg)?;
+        if let Some(f) = opts.output_file.as_mut() {
+            writeln!(f, "{}", output)?;
+        } else if !opts.silent {
+            println!("{}", output);
+        }
+    }
+
+    if opts.verbose && !result.trailers.is_empty() {
+        print_recv_metadata(opts.silent, &result.trailers);
+    }
+    if opts.include_headers && !opts.silent && !result.trailers.is_empty() {
+        let mut pairs: Vec<_> = result.trailers.iter().collect();
+        pairs.sort_by_key(|(k, _)| k.as_str());
+        for (k, v) in &pairs {
+            println!("< {}: {}", k, v);
+        }
+    }
+    if let Some(f) = opts.header_file.as_mut() {
+        let mut pairs: Vec<_> = result.trailers.iter().collect();
+        pairs.sort_by_key(|(k, _)| k.as_str());
+        for (k, v) in &pairs {
+            writeln!(f, "{}: {}", k, v)?;
+        }
+    }
+
+    let rpc_status = result
+        .trailers
+        .get("grpc-status")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or_else(|| result.status.as_ref().and_then(|s| s.code).unwrap_or(0) as u32);
+    if opts.verbose {
+        if rpc_status == 0 {
+            vinfo(opts.silent, "Connection #0 left intact");
+        } else {
+            let call_msg = result
+                .status
+                .as_ref()
+                .map(|s| s.message.as_str())
+                .or_else(|| result.trailers.get("grpc-message").map(String::as_str))
+                .unwrap_or("");
+            vinfo(
+                opts.silent,
+                &format!("gRPC error: code={} message={}", rpc_status, call_msg),
+            );
+        }
+    }
+    if opts.very_verbose {
+        vinfo(
+            opts.silent,
+            &format!(
+                "Elapsed: {}, messages received: {}",
+                crate::report::style::format_duration_ms(start.elapsed().as_millis() as u64),
+                result.messages.len()
+            ),
+        );
+    }
+    if let Some(error) = result.status {
+        let message = format!(
+            "gRPC error code={} message={}",
+            error.code.unwrap_or_default(),
+            error.message
+        );
+        if opts.show_error && !opts.silent {
+            eprintln!("* gRPC error: {}", message);
+        }
+        return Err(anyhow::anyhow!(message));
     }
 
     Ok(())

@@ -1,4 +1,5 @@
 import { count } from 'luvo/data/plural';
+import { splitHeader } from './command-header';
 export interface ImportedCurl {
   method: string;
   url: string;
@@ -7,6 +8,7 @@ export interface ImportedCurl {
   headers: Record<string, string>;
   body: string;
   insecure: boolean;
+  options: Record<string, string>;
   ignored: string[];
 }
 
@@ -26,15 +28,9 @@ const CARRIES_SECRET = new Set([
 ]);
 
 const IGNORED_FLAGS = new Set([
-  '--compressed', '-s', '--silent', '-S', '--show-error', '-L', '--location', '-i',
+  '--compressed', '-s', '--silent', '-S', '--show-error', '-i',
   '--include', '-v', '--verbose', '-g', '--globoff', '--no-buffer',
 ]);
-
-function splitHeader(raw: string): [string, string] | null {
-  const at = raw.indexOf(':');
-  if (at <= 0) return null;
-  return [raw.slice(0, at).trim(), raw.slice(at + 1).trim()];
-}
 
 export function isCurl(command: string): boolean {
   const first = command.trim().replace(/^\$\s+/, '').split(/\s+/)[0] ?? '';
@@ -49,6 +45,7 @@ export function parseCurl(args: string[]): ImportedCurl {
   let url = '';
   let body = '';
   let insecure = false;
+  const options: Record<string, string> = {};
   let form = false;
   let asQuery = false;
 
@@ -60,6 +57,11 @@ export function parseCurl(args: string[]): ImportedCurl {
     if (arg === '-k' || arg === '--insecure') { insecure = true; continue; }
     if (arg === '-G' || arg === '--get') { asQuery = true; continue; }
     if (arg === '-I' || arg === '--head') { if (!method) method = 'HEAD'; continue; }
+    if (arg === '-L' || arg === '--location') { options.follow_redirects = 'true'; continue; }
+    if (arg === '--resolve') {
+      ignored.push(`${arg} ${take()} (mapping is not applied)`);
+      continue;
+    }
     if (IGNORED_FLAGS.has(arg)) continue;
 
     if (arg === '-X' || arg === '--request') { method = take().toUpperCase(); continue; }
@@ -115,7 +117,7 @@ export function parseCurl(args: string[]): ImportedCurl {
   if (!method) method = body ? 'POST' : 'GET';
 
   const { address, path } = splitUrl(url);
-  return { method, url, address, path, headers, body, insecure, ignored: ignored.sort() };
+  return { method, url, address, path, headers, body, insecure, options, ignored: ignored.sort() };
 }
 
 function urlEncoded(raw: string): string {
@@ -152,10 +154,11 @@ export interface CurlOut {
   url: string;
   headers: Record<string, string>;
   body: string;
+  options?: Record<string, string>;
 }
 
-export function toCurl({ method, url, headers, body }: CurlOut): string {
-  const parts = ['curl', '-L'];
+export function toCurl({ method, url, headers, body, options = {} }: CurlOut): string {
+  const parts = options.follow_redirects === 'true' ? ['curl', '-L'] : ['curl'];
   if (method && method !== 'GET') parts.push('-X', method);
   parts.push(shellQuote(url));
   for (const [name, value] of Object.entries(headers)) {

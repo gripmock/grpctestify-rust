@@ -1,12 +1,20 @@
-# Installing Plugins From a Git Host
+# Installing and Managing Plugins
 
-`grpctestify plugins install` fetches a `.rhai` plugin straight from GitHub, GitLab, Bitbucket, or any git
-host — no shell-out to `git`, no central registry.
+Install a reviewed official plugin by its short catalogue name, or install a third-party `.rhai` plugin from
+an explicit Git source. Git fetching is built in; no external `git` executable is used.
 
 ```bash
-grpctestify plugins install github.com/owner/repo          # project-local: ./.grpctestify/plugins
-grpctestify plugins install -g github.com/owner/repo       # user-global: ~/.grpctestify/plugins
+grpctestify plugins update                                 # refresh official catalogue
+grpctestify plugins search json
+grpctestify plugins info json-key
+grpctestify plugins install json-key                       # official, project-local
+grpctestify plugins install -g json-key                    # official, user-global
+grpctestify plugins install github.com/owner/repo          # explicit third-party source
 ```
+
+The first official install downloads the catalogue if no local copy exists. `search` and `info` use the local
+copy; run `plugins update` to refresh it. The cache is stored under the user grpctestify state directory
+(`~/.grpctestify/plugins/catalog.yaml`, or the directory selected by `GRPCTESTIFY_HOME`).
 
 ## Source syntax
 
@@ -43,19 +51,18 @@ directly under `<plugins-dir>`. A hand-authored plugin always wins over an insta
 in the same tier.
 
 A lockfile (`plugins.lock.yaml`, next to `plugins/`) records the requested spec, the resolved tag (if any),
-the resolved commit, and a sha256 per file. The checksum detects local drift or a corrupted re-fetch — it
-is **not** third-party-attested authenticity the way `sum.golang.org` is for Go modules; there's no registry
-to attest against. Trust here comes from reading the source before installing, the same as any other git
-dependency.
+the resolved commit, origin, and a SHA-256 per file. A checksum detects local drift or content that differs
+from the catalogue; it is **not** a signature and does not authenticate the publisher. Official status means
+the entry was included in the reviewed catalogue, not that cryptographic publisher verification occurred.
+For third-party sources, the explicit install command is the client's choice to fetch that source.
 
-Every install/update prints the source, resolved commit, resolved version (if any), and the full file
-list — full provenance, no silent background changes. The fetch itself is grpctestify's own network
-activity; once installed, the script runs inside the same Rhai sandbox every plugin does (no `eval`, no
-`import`, no network/filesystem access, operation and size limits) — installing from an arbitrary host
-grants no capability a hand-authored script doesn't already have.
+Every install and changed upgrade prints the source, resolved commit, version (if any), and full file list.
+Once installed, a script runs inside the same Rhai sandbox as a hand-authored plugin (no `eval`, `import`,
+network, or filesystem access; operation and size limits). The ordinary one-time script trust confirmation
+still applies before execution — see [Trusting a script](custom-scripts#trusting-a-script).
 
-An installed script is still a script, so it goes through the same one-time confirmation as a hand-authored
-one before it executes — see [Trusting a script](custom-scripts#trusting-a-script).
+Catalogue search/info work from the cache; listing and removing installed plugins do not require network
+access. Installing or upgrading still fetches the plugin source.
 
 ## Optional repo-side manifest
 
@@ -86,14 +93,41 @@ in someone else's optional manifest shouldn't block your install.
 ## Managing installed plugins
 
 ```bash
-grpctestify plugins list [--all]        # --all shows both tiers
-grpctestify plugins update [name]       # omit name to update everything in the tier
-grpctestify plugins remove <name>       # name is host/owner/repo, as shown by `list`
+grpctestify plugins list [--all]            # --all shows both tiers
+grpctestify plugins upgrade [name] [-g]     # omit name to upgrade every plugin in the selected tier
+grpctestify plugins remove <name> [-g]      # official short name or source key from `list`
 ```
 
-`update` re-resolves each entry's original spec against the remote. An exact-ref pin is naturally a no-op
-unless the branch it points to moved; a range re-picks the current highest matching tag. Only entries whose
-resolved commit actually changed are re-fetched and reported — everything else reports "already up to date".
+`plugins update` refreshes only the catalogue. The previous behavior of `plugins update [name] [-g]` moved
+to `plugins upgrade [name] [-g]`; update scripts and shell aliases accordingly. Official upgrades use the
+current cached catalogue entry and verify its pinned commit and file hashes. Third-party upgrades follow the
+requested source/ref recorded in the lockfile. An unchanged commit is left untouched. If the catalogue is
+unavailable, `plugins update` keeps the last valid cache; official upgrades require a cache, while removal
+and listing remain local operations.
+
+## Official catalogue format
+
+The reviewed catalogue lives in `github.com/gripmock/grpctestify-plugins/catalog.yaml`. Each entry pins a
+GitHub repository in the `gripmock` organization, a tag/ref, the full commit, and the SHA-256 of every Rhai
+file:
+
+```yaml
+schema_version: 1
+plugins:
+  - name: json-key
+    description: Extract a value from a JSON object
+    repository: github.com/gripmock/json-key
+    subpath: plugins
+    version: v1.2.3
+    commit: 0123456789abcdef0123456789abcdef01234567
+    files:
+      - path: json_key.rhai
+        sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+```
+
+`subpath` is optional; `files` must be non-empty and paths must be relative `.rhai` files. SHA-256 detects
+content that differs from this catalogue entry; without signatures, it does not cryptographically
+authenticate the catalogue or publisher.
 
 ## Related
 

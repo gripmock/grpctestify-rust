@@ -97,3 +97,49 @@ fn render() -> String {
 fn optimizer_document_path_rewrites_are_unchanged() {
     support::assert_golden("optimizer_document_path.golden", &render());
 }
+
+#[test]
+fn document_optimizer_rewrites_nested_len_argument() {
+    for level in [OptimizeLevel::Advisory, OptimizeLevel::Aggressive] {
+        assert_eq!(
+            optimized_assert("@len(f(.x, g(.y))) == 0", level),
+            "@is_empty(f(.x, g(.y)))"
+        );
+    }
+}
+
+#[test]
+fn document_optimizer_canonicalizes_operator_after_unicode() {
+    for level in [
+        OptimizeLevel::Safe,
+        OptimizeLevel::Advisory,
+        OptimizeLevel::Aggressive,
+    ] {
+        assert_eq!(
+            optimized_assert(".é startswith \"x\"", level),
+            ".é startsWith \"x\""
+        );
+    }
+}
+
+#[test]
+fn document_optimizer_keeps_parenthesized_opaque_assertion() {
+    for level in [
+        OptimizeLevel::Safe,
+        OptimizeLevel::Advisory,
+        OptimizeLevel::Aggressive,
+    ] {
+        assert_eq!(optimized_assert("(.x = 5)", level), ".x = 5");
+    }
+}
+
+#[test]
+fn document_optimizer_does_not_rewrite_unclosed_plugin_call() {
+    for level in [
+        OptimizeLevel::Safe,
+        OptimizeLevel::Advisory,
+        OptimizeLevel::Aggressive,
+    ] {
+        assert_eq!(optimized_assert("!@uuid(", level), "!@uuid(");
+    }
+}

@@ -144,7 +144,7 @@ fn load_gctf_file(path: &Path, sources: &mut SourceCollection) -> Result<()> {
         if section.section_type == crate::parser::ast::SectionType::Bench
             && let crate::parser::ast::SectionContent::KeyValues(kv) = &section.content
             && let Some(sources_yaml) = kv.get("sources")
-            && let Ok(defs) = serde_yaml_ng::from_str::<Vec<SourceDefinition>>(sources_yaml)
+            && let Ok(defs) = yaml_serde::from_str::<Vec<SourceDefinition>>(sources_yaml)
         {
             for def in defs {
                 sources.add_from_definition(path, def)?;
@@ -881,7 +881,7 @@ impl StdinSource {
         let reader = BufReader::new(self.content.as_bytes());
         match self.format {
             crate::bench::sources::SourceFormat::Csv => {
-                let mut csv_reader = crate::bench::sources::CsvReader::new(reader, b',')?;
+                let mut csv_reader = crate::bench::sources::DelimitedReader::csv(reader, b',')?;
                 let headers = csv_reader.headers().to_vec();
                 let mut rows = Vec::new();
                 while let Some(row) = csv_reader.next_row()? {
@@ -890,7 +890,7 @@ impl StdinSource {
                 Ok((headers, rows))
             }
             crate::bench::sources::SourceFormat::Tsv => {
-                let mut tsv_reader = crate::bench::sources::TsvReader::new(reader)?;
+                let mut tsv_reader = crate::bench::sources::DelimitedReader::tsv(reader)?;
                 let headers = tsv_reader.headers().to_vec();
                 let mut rows = Vec::new();
                 while let Some(row) = tsv_reader.next_row()? {
@@ -939,11 +939,11 @@ fn open_source_reader_from_path(path: &Path) -> Result<Box<dyn SourceReader>> {
     let format = detect_format(path)?;
     match format {
         crate::bench::sources::SourceFormat::Csv => Ok(Box::new(
-            crate::bench::sources::CsvReader::new(reader, b',')?,
+            crate::bench::sources::DelimitedReader::csv_seekable(reader, b',')?,
         )),
-        crate::bench::sources::SourceFormat::Tsv => {
-            Ok(Box::new(crate::bench::sources::TsvReader::new(reader)?))
-        }
+        crate::bench::sources::SourceFormat::Tsv => Ok(Box::new(
+            crate::bench::sources::DelimitedReader::tsv_seekable(reader)?,
+        )),
         crate::bench::sources::SourceFormat::Ndjson => {
             Ok(Box::new(crate::bench::sources::NdjsonReader::new(reader)))
         }

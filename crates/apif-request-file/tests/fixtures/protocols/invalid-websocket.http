@@ -1,0 +1,5 @@
+WEBSOCKET ws://example.test/events
+
+{"message":"first"}
+=== wait-for-client
+{"message":"second"}

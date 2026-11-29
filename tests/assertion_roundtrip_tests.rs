@@ -13,7 +13,9 @@
 //! - re-rendering is stable (`render(parse(render(parse(x)))) == render(parse(x))`)
 //! - the render never invents or drops a string literal's contents
 
-use grpctestify::parser::assertion_ast::{AssertionExpr, assertion_to_string, parse_assertion};
+use grpctestify::parser::assertion_ast::{
+    AssertionExpr, Expr, assertion_to_string, parse_assertion,
+};
 
 /// Every ASSERTS line in the fixture corpus, plus literals known to be lossy.
 fn assertions() -> Vec<String> {
@@ -137,6 +139,106 @@ fn rendering_never_changes_a_string_literal() {
         lossy.len(),
         lossy.join("\n")
     );
+}
+
+#[test]
+fn nested_plugin_argument_remains_one_opaque_argument() {
+    let AssertionExpr::Atom(Expr::PluginCall { name, args, .. }) =
+        parse_assertion("@len(f(.x, g(.y)))")
+    else {
+        panic!("expected plugin call");
+    };
+
+    assert_eq!(name, "len");
+    assert_eq!(args.len(), 1);
+    assert_eq!(assertion_to_string(&args[0]), "f(.x, g(.y))");
+}
+
+#[test]
+fn quoted_delimiters_do_not_split_plugin_arguments() {
+    let AssertionExpr::Atom(Expr::PluginCall { args, .. }) = parse_assertion(r#"@len(f("x,y)"))"#)
+    else {
+        panic!("expected plugin call");
+    };
+
+    assert_eq!(args.len(), 1);
+    assert_eq!(assertion_to_string(&args[0]), r#"f("x,y)")"#);
+}
+
+#[test]
+fn array_and_object_delimiters_do_not_split_plugin_arguments() {
+    let AssertionExpr::Atom(Expr::PluginCall { args, .. }) =
+        parse_assertion(r#"@len([.x, {"k": "v,)" }])"#)
+    else {
+        panic!("expected plugin call");
+    };
+
+    assert_eq!(args.len(), 1);
+    assert_eq!(assertion_to_string(&args[0]), r#"[.x, {"k": "v,)" }]"#);
+}
+
+#[test]
+fn unclosed_plugin_call_is_recorded_as_unclosed() {
+    let AssertionExpr::Not(inner) = parse_assertion("!@uuid(") else {
+        panic!("expected negated plugin call");
+    };
+    let AssertionExpr::Atom(Expr::PluginCall { closed, .. }) = *inner else {
+        panic!("expected plugin call");
+    };
+
+    assert!(!closed);
+    assert_eq!(assertion_to_string(&parse_assertion("!@uuid(")), "!@uuid(");
+}
+
+#[test]
+fn parenthesized_unsupported_expression_retains_grouping() {
+    let expr = parse_assertion("(.x = 5)");
+
+    assert_eq!(
+        expr,
+        AssertionExpr::Paren(Box::new(AssertionExpr::Raw(".x = 5".into())))
+    );
+    assert_eq!(assertion_to_string(&expr), "(.x = 5)");
+}
+
+#[test]
+fn operator_byte_range_selects_alias_after_unicode() {
+    let ast = parse_assertion(".é startswith \"x\"");
+    let serialized = serde_json::to_value(ast).unwrap();
+    let operator_range = &serialized["Binary"]["operator_byte_range"];
+    let start = operator_range["start"].as_u64().unwrap() as usize;
+    let end = operator_range["end"].as_u64().unwrap() as usize;
+
+    assert_eq!(&".é startswith \"x\""[start..end], "startswith");
+}
+
+#[test]
+fn legacy_ast_json_defaults_new_source_metadata() {
+    let mut binary = serde_json::to_value(parse_assertion(".x == 1")).unwrap();
+    binary["Binary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("operator_byte_range");
+    let binary: AssertionExpr = serde_json::from_value(binary).unwrap();
+    let AssertionExpr::Binary {
+        operator_byte_range,
+        ..
+    } = binary
+    else {
+        panic!("expected binary expression");
+    };
+    assert_eq!(operator_byte_range, None);
+
+    let mut plugin = serde_json::to_value(parse_assertion("@uuid(")).unwrap();
+    plugin["Atom"]["PluginCall"]
+        .as_object_mut()
+        .unwrap()
+        .remove("closed");
+    let plugin: AssertionExpr = serde_json::from_value(plugin).unwrap();
+    let AssertionExpr::Atom(Expr::PluginCall { closed, .. }) = plugin else {
+        panic!("expected plugin call");
+    };
+    assert!(closed);
 }
 
 /// Raw string-literal payloads, in order, without interpreting escapes.

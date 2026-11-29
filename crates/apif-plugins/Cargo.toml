@@ -1,6 +1,6 @@
 [package]
 name = "apif-plugins"
-version = "0.2.3"
+version = "0.2.5"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -10,6 +10,7 @@ rust-version.workspace = true
 description = "Assertion plugins for .apif/.gctf test files"
 
 [dependencies]
+apif-ast = { path = "../apif-ast", version = "0.4.0" }
 apif-assert = { path = "../apif-assert", version = "0.2.0" }
 apif-cfg-runtime = { path = "../apif-cfg-runtime", version = "0.1.0" }
 anyhow = { workspace = true }
@@ -19,11 +20,11 @@ regex = { workspace = true }
 uuid = { workspace = true }
 email_address = { workspace = true }
 url = { workspace = true }
-chrono = { workspace = true }
+time = { workspace = true }
 jsonschema = { workspace = true }
 rhai = { version = "1", features = ["sync", "serde", "metadata"] }
 tracing = { workspace = true }
-serde_yaml_ng = { workspace = true }
+yaml_serde = { workspace = true }
 sha2 = { workspace = true }
 semver = { workspace = true }
 

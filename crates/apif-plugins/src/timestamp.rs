@@ -12,7 +12,13 @@ crate::define_validation_plugin! {
         description: "Validates if the provided value is a valid RFC3339 timestamp",
         invalid_label: "RFC3339 timestamp",
         type_label: "timestamp",
-        validator: |s: &str| chrono::DateTime::parse_from_rfc3339(s).is_ok(),
+        validator: |s: &str| {
+            time::OffsetDateTime::parse(
+                s,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .is_ok()
+        },
     }
 }
 

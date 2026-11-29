@@ -89,9 +89,10 @@ sources:
 2. **Dimension sources** — looked up by `indexed_by` column value from primary row
 3. **All columns** — available as `{{source.column}}` variables
 
-## Building Indexes
+## Indexes
 
-Index files (`.gcti`) speed up FK lookups. Build them before running bench:
+Dimension indexes (`.gcti`) are built or reused during `bench`. Run `index`
+ahead of time to build them explicitly or rebuild them with `--force`:
 
 ```bash
 # Index all sources in a test file
@@ -104,7 +105,7 @@ grpctestify index test.gctf --force
 grpctestify index ./benchmarks/
 ```
 
-Indexes are rebuilt automatically when source files change.
+For index behavior and statistics, see the [Index System guide](features/indexes).
 
 ## Row Filters
 
@@ -134,8 +135,9 @@ Filters apply the same way whether the source is loaded into memory or read thro
 A dimension is loaded into memory when it fits the budget, and read through its on-disk index when
 it does not. The budget is compared against the *loaded* size, not the file size: measured, a CSV
 occupies about **12x its file size** once parsed into rows, so an 8 MB file needs roughly 100 MB.
-`memory_budget` on the source overrides the run-wide default; a file whose size cannot be read is
-treated as too large.
+`memory_budget` on a source overrides the run-wide default when loading a single dimension. When
+multiple dimensions load concurrently, the current implementation uses the run-wide default for
+that choice. A file whose size cannot be read is treated as too large.
 
 ## Relationships Between Sources
 

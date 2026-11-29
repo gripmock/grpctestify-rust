@@ -32,6 +32,126 @@ pub struct InstallSource {
     pub version: VersionSpec,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PluginCatalog {
+    pub schema_version: u32,
+    pub plugins: Vec<CatalogPlugin>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CatalogPlugin {
+    pub name: String,
+    pub description: String,
+    pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
+    pub version: String,
+    pub commit: String,
+    pub files: Vec<CatalogFile>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CatalogFile {
+    pub path: String,
+    pub sha256: String,
+}
+
+pub fn parse_catalog(yaml: &str) -> Result<PluginCatalog, String> {
+    let catalog: PluginCatalog =
+        yaml_serde::from_str(yaml).map_err(|e| format!("invalid plugin catalog: {e}"))?;
+    if catalog.schema_version != 1 {
+        return Err(format!(
+            "unsupported plugin catalog schema version {}",
+            catalog.schema_version
+        ));
+    }
+
+    let mut names = std::collections::HashSet::new();
+    let mut sources = std::collections::HashSet::new();
+    for plugin in &catalog.plugins {
+        if plugin.name.is_empty()
+            || !plugin
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || plugin.name.starts_with('-')
+            || plugin.name.ends_with('-')
+        {
+            return Err(format!("invalid plugin name {:?}", plugin.name));
+        }
+        if !names.insert(&plugin.name) {
+            return Err(format!("duplicate plugin name {:?}", plugin.name));
+        }
+        if plugin.description.trim().is_empty() || plugin.version.trim().is_empty() {
+            return Err(format!(
+                "{}: description and version must be non-empty",
+                plugin.name
+            ));
+        }
+        if plugin.commit.len() != 40 || !plugin.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "{}: commit must be a full 40-character Git SHA-1",
+                plugin.name
+            ));
+        }
+
+        let source = parse_source(&plugin.repository)?;
+        if source.host != "github.com" || source.owner != "gripmock" || source.subpath.is_some() {
+            return Err(format!(
+                "{}: official sources must be github.com/gripmock/<repo> with subpath in its own field",
+                plugin.name
+            ));
+        }
+        if let Some(subpath) = &plugin.subpath {
+            let path = Path::new(subpath);
+            if subpath.contains('\\')
+                || path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(format!("{}: invalid subpath {subpath:?}", plugin.name));
+            }
+        }
+        if !sources.insert((source.key(), plugin.subpath.clone().unwrap_or_default())) {
+            return Err(format!("duplicate plugin source {:?}", plugin.repository));
+        }
+
+        if plugin.files.is_empty() {
+            return Err(format!("{}: files must not be empty", plugin.name));
+        }
+        let mut paths = std::collections::HashSet::new();
+        for file in &plugin.files {
+            let path = Path::new(&file.path);
+            if !file.path.ends_with(".rhai")
+                || file.path.contains('\\')
+                || path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(format!(
+                    "{}: invalid file path {:?}",
+                    plugin.name, file.path
+                ));
+            }
+            if !paths.insert(&file.path) {
+                return Err(format!(
+                    "{}: duplicate file path {:?}",
+                    plugin.name, file.path
+                ));
+            }
+            if file.sha256.len() != 64 || !file.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "{}: {} must have a 64-character SHA-256 checksum",
+                    plugin.name, file.path
+                ));
+            }
+        }
+    }
+    Ok(catalog)
+}
+
 impl InstallSource {
     pub fn clone_url(&self) -> String {
         format!("https://{}/{}/{}.git", self.host, self.owner, self.repo)
@@ -132,12 +252,23 @@ pub struct LockedFile {
     pub sha256: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginOrigin {
+    Official,
+    ThirdParty,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LockedPlugin {
     pub key: String,
     pub host: String,
     pub owner: String,
     pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PluginOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subpath: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,7 +297,7 @@ pub fn read_manifest(source_dir: &Path) -> Result<Option<PluginManifest>, String
     let Ok(content) = std::fs::read_to_string(&path) else {
         return Ok(None);
     };
-    serde_yaml_ng::from_str(&content)
+    yaml_serde::from_str(&content)
         .map(Some)
         .map_err(|e| format!("{MANIFEST_FILE_NAME} is present but malformed, ignoring it: {e}"))
 }
@@ -194,7 +325,7 @@ impl Lockfile {
     pub fn read(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|s| serde_yaml_ng::from_str(&s).ok())
+            .and_then(|s| yaml_serde::from_str(&s).ok())
             .unwrap_or_default()
     }
 
@@ -202,7 +333,7 @@ impl Lockfile {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let yaml = serde_yaml_ng::to_string(self).map_err(std::io::Error::other)?;
+        let yaml = yaml_serde::to_string(self).map_err(std::io::Error::other)?;
         std::fs::write(path, yaml)
     }
 
@@ -214,18 +345,105 @@ impl Lockfile {
 
     pub fn remove(&mut self, key: &str) -> bool {
         let before = self.plugins.len();
-        self.plugins.retain(|p| p.key != key);
+        self.plugins
+            .retain(|p| p.key != key && p.catalog_name.as_deref() != Some(key));
         self.plugins.len() != before
     }
 
     pub fn get(&self, key: &str) -> Option<&LockedPlugin> {
-        self.plugins.iter().find(|p| p.key == key)
+        self.plugins
+            .iter()
+            .find(|p| p.key == key || p.catalog_name.as_deref() == Some(key))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VALID_CATALOG: &str = r#"
+schema_version: 1
+plugins:
+  - name: json-key
+    description: Extract a JSON key
+    repository: github.com/gripmock/json-key
+    subpath: plugins
+    version: v1.2.3
+    commit: 0123456789abcdef0123456789abcdef01234567
+    files:
+      - path: json_key.rhai
+        sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+"#;
+
+    #[test]
+    fn catalog_parses_a_valid_official_entry() {
+        let catalog = parse_catalog(VALID_CATALOG).unwrap();
+        assert_eq!(catalog.plugins.len(), 1);
+        assert_eq!(catalog.plugins[0].name, "json-key");
+        assert_eq!(
+            catalog.plugins[0].repository,
+            "github.com/gripmock/json-key"
+        );
+        assert_eq!(catalog.plugins[0].files[0].path, "json_key.rhai");
+    }
+
+    #[test]
+    fn catalog_fixture_matches_the_supported_schema() {
+        let catalog = parse_catalog(include_str!("../tests/fixtures/catalog.yaml")).unwrap();
+        assert_eq!(catalog.plugins[0].version, "v1.2.3");
+    }
+
+    #[test]
+    fn catalog_rejects_duplicate_names() {
+        let duplicate = VALID_CATALOG.replace(
+            "  - name: json-key",
+            "  - name: json-key\n    description: Duplicate\n    repository: github.com/gripmock/other\n    version: v1.0.0\n    commit: 1123456789abcdef0123456789abcdef01234567\n    files:\n      - path: other.rhai\n        sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n  - name: json-key",
+        );
+        assert!(
+            parse_catalog(&duplicate)
+                .unwrap_err()
+                .contains("duplicate plugin name")
+        );
+    }
+
+    #[test]
+    fn catalog_rejects_duplicate_sources_and_non_official_sources() {
+        let duplicate = format!(
+            "{}{}",
+            VALID_CATALOG.replace("  - name: json-key", "  - name: other-plugin"),
+            VALID_CATALOG.lines().skip(2).collect::<Vec<_>>().join("\n")
+        );
+        assert!(parse_catalog(&duplicate).is_err());
+
+        let non_official = VALID_CATALOG.replace(
+            "github.com/gripmock/json-key",
+            "github.com/someone/json-key",
+        );
+        assert!(parse_catalog(&non_official).is_err());
+    }
+
+    #[test]
+    fn catalog_rejects_unsafe_file_paths() {
+        let unsafe_path = VALID_CATALOG.replace("json_key.rhai", "../json_key.rhai");
+        assert!(
+            parse_catalog(&unsafe_path)
+                .unwrap_err()
+                .contains("invalid file path")
+        );
+    }
+
+    #[test]
+    fn catalog_rejects_malformed_sha256() {
+        let invalid_hash = VALID_CATALOG.replace(
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "deadbeef",
+        );
+        assert!(
+            parse_catalog(&invalid_hash)
+                .unwrap_err()
+                .contains("SHA-256")
+        );
+    }
 
     #[test]
     fn parses_bare_host_owner_repo() {
@@ -355,6 +573,8 @@ mod tests {
             host: "github.com".to_string(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
+            catalog_name: None,
+            origin: None,
             subpath: None,
             requested: Some("main".to_string()),
             resolved_version: None,
@@ -373,6 +593,39 @@ mod tests {
     }
 
     #[test]
+    fn lockfile_origin_metadata_roundtrips_and_legacy_entries_remain_readable() {
+        let yaml = "\
+plugins:
+  - key: github.com/gripmock/json-key
+    host: github.com
+    owner: gripmock
+    repo: json-key
+    catalog_name: json-key
+    origin: official
+    resolved_commit: 0123456789abcdef0123456789abcdef01234567
+    installed_at: 2026-01-01T00:00:00Z
+    files: []
+";
+        let lock: Lockfile = yaml_serde::from_str(yaml).unwrap();
+        assert_eq!(lock.plugins[0].catalog_name.as_deref(), Some("json-key"));
+        assert_eq!(lock.plugins[0].origin, Some(PluginOrigin::Official));
+
+        let legacy = "\
+plugins:
+  - key: github.com/owner/repo
+    host: github.com
+    owner: owner
+    repo: repo
+    resolved_commit: abc123
+    installed_at: 2026-01-01T00:00:00Z
+    files: []
+";
+        let lock: Lockfile = yaml_serde::from_str(legacy).unwrap();
+        assert_eq!(lock.plugins[0].catalog_name, None);
+        assert_eq!(lock.plugins[0].origin, None);
+    }
+
+    #[test]
     fn lockfile_read_on_missing_file_is_empty() {
         let lock = Lockfile::read(Path::new("/nonexistent/plugins.lock.yaml"));
         assert!(lock.plugins.is_empty());
@@ -386,6 +639,8 @@ mod tests {
             host: "github.com".to_string(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
+            catalog_name: None,
+            origin: None,
             subpath: None,
             requested: None,
             resolved_version: None,
@@ -407,6 +662,8 @@ mod tests {
             host: "github.com".to_string(),
             owner: "owner".to_string(),
             repo: "repo".to_string(),
+            catalog_name: None,
+            origin: None,
             subpath: None,
             requested: None,
             resolved_version: None,
@@ -416,6 +673,26 @@ mod tests {
         });
         assert!(lock.remove("github.com/owner/repo"));
         assert!(!lock.remove("github.com/owner/repo"));
+    }
+
+    #[test]
+    fn lockfile_lookup_and_remove_accept_the_official_catalogue_name() {
+        let yaml = "\
+plugins:
+  - key: github.com/gripmock/json-key
+    host: github.com
+    owner: gripmock
+    repo: json-key
+    catalog_name: json-key
+    origin: official
+    resolved_commit: abc123
+    installed_at: 2026-01-01T00:00:00Z
+    files: []
+";
+        let mut lock: Lockfile = yaml_serde::from_str(yaml).unwrap();
+        assert!(lock.get("json-key").is_some());
+        assert!(lock.remove("json-key"));
+        assert!(lock.plugins.is_empty());
     }
 
     #[cfg_attr(miri, ignore)]

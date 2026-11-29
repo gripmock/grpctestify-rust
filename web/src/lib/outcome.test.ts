@@ -25,7 +25,9 @@ describe('outcomeBadge', () => {
 
   it('is an error when nothing came back at all', () => {
     expect(outcomeBadge({ status: 'error', messages: [], assertions: [{ passed: false }] }).kind).toBe('error');
-    expect(outcomeBadge({ status: 'error', messages: [] }).kind).toBe('error');
+    const empty = outcomeBadge({ status: 'error', messages: [] });
+    expect(empty.kind).toBe('error');
+    expect(empty.label).toBe('error');
   });
 
   it('is an error when every check passed and the call failed anyway', () => {
@@ -68,10 +70,6 @@ describe('a call that answered and then failed', () => {
 
   it('counts them', () => {
     expect(outcomeBadge({ status: 'error', messages: [1, 2, 3] }).label).toBe('error · 3 msgs');
-  });
-
-  it('says nothing of the kind when nothing came back', () => {
-    expect(outcomeBadge({ status: 'error', messages: [] }).label).toBe('error');
   });
 
   it('leaves an HTTP failure alone — one request, one answer', () => {

@@ -1,3 +1,4 @@
+use crate::grpc::RequestPayload;
 #[cfg(test)]
 #[cfg(test)]
 use crate::parser::ast::SectionType;
@@ -12,6 +13,36 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
 
+#[derive(Default)]
+pub(crate) struct RequestPathCounts {
+    dynamic: std::sync::atomic::AtomicU64,
+    json: std::sync::atomic::AtomicU64,
+    conversion_error: std::sync::atomic::AtomicU64,
+}
+
+impl RequestPathCounts {
+    fn record(&self, payload: &RequestPayload) {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let count = match payload {
+            RequestPayload::Json(_) => &self.json,
+            RequestPayload::Error(_) => &self.conversion_error,
+            RequestPayload::Dynamic(_) | RequestPayload::Bytes(_) => &self.dynamic,
+        };
+        count.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        (
+            self.dynamic.load(Relaxed),
+            self.json.load(Relaxed),
+            self.conversion_error.load(Relaxed),
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RequestSendResult {
     pub success: bool,
@@ -20,6 +51,7 @@ pub struct RequestSendResult {
 
 pub struct RequestHandler {
     coverage_collector: Option<Arc<CoverageCollector>>,
+    request_path_counts: Option<Arc<RequestPathCounts>>,
 }
 
 impl RequestHandler {
@@ -28,7 +60,15 @@ impl RequestHandler {
         _verbose: bool,
         coverage_collector: Option<Arc<CoverageCollector>>,
     ) -> Self {
-        Self { coverage_collector }
+        Self {
+            coverage_collector,
+            request_path_counts: None,
+        }
+    }
+
+    pub(crate) fn with_request_path_counts(mut self, counts: Arc<RequestPathCounts>) -> Self {
+        self.request_path_counts = Some(counts);
+        self
     }
 
     pub fn build_request(
@@ -49,12 +89,15 @@ impl RequestHandler {
 
     pub async fn send_request(
         &self,
-        tx: &Sender<Value>,
-        request_value: Value,
+        tx: &Sender<RequestPayload>,
+        request_value: RequestPayload,
         section_line: usize,
         _msg_type: Option<&MessageDescriptor>,
     ) -> RequestSendResult {
         if let Some(_collector) = &self.coverage_collector {}
+        if let Some(counts) = &self.request_path_counts {
+            counts.record(&request_value);
+        }
 
         match tx.send(request_value).await {
             Ok(_) => RequestSendResult {
@@ -156,6 +199,7 @@ impl RequestHandler {
                 files,
                 import_paths,
                 descriptor,
+                descriptor_set_bytes: None,
             }
         })
     }

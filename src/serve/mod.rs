@@ -8,10 +8,12 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use tower_http::trace::TraceLayer;
 
 use crate::serve::project::ProjectSettings;
@@ -42,6 +44,14 @@ pub struct PlayState {
     pub write_lock: tokio::sync::Mutex<()>,
     pub collections_mtime: Arc<AtomicU64>,
     pub jobs: Arc<jobs::JobRegistry>,
+    pub watcher_state: Arc<WatcherState>,
+}
+
+#[derive(Default)]
+pub struct WatcherState {
+    available: std::sync::atomic::AtomicBool,
+    reconcile_next_event: std::sync::atomic::AtomicBool,
+    snapshot: std::sync::Mutex<Option<FileSnapshot>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +144,20 @@ pub struct InfoResponse {
 }
 
 pub async fn info_handler(State(state): State<Arc<PlayState>>) -> Json<InfoResponse> {
+    if !state
+        .watcher_state
+        .available
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        let roots = watch_roots(&state.collections_dirs, state.project_root.as_deref());
+        if let Err(error) = refresh_fallback_snapshot(
+            &roots,
+            &state.watcher_state.snapshot,
+            &state.collections_mtime,
+        ) {
+            tracing::debug!("Playground file fallback scan failed: {error}.");
+        }
+    }
     let project = if state.project_root.is_some() {
         Some(api::project_info_inner(&state))
     } else {
@@ -260,7 +284,14 @@ async fn access_log_middleware(
         .map(fmt_size)
         .unwrap_or_else(|| "-".into());
 
-    let now = chrono::Local::now().format("%H:%M:%S%.3f");
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let now = format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.millisecond()
+    );
     let full_path = format!("{}{}", path, query);
 
     if path.starts_with("/api/") {
@@ -282,21 +313,224 @@ async fn access_log_middleware(
     response
 }
 
+type FileSnapshot = HashMap<PathBuf, (SystemTime, u64)>;
+
+impl WatcherState {
+    fn for_roots(roots: &[PathBuf]) -> Self {
+        Self {
+            available: std::sync::atomic::AtomicBool::new(false),
+            reconcile_next_event: std::sync::atomic::AtomicBool::new(false),
+            snapshot: std::sync::Mutex::new(collect_watched_files(roots).ok()),
+        }
+    }
+}
+
+fn watch_roots(dirs: &[PathBuf], project_root: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let mut roots = dirs.to_vec();
+    if let Some(root) = project_root {
+        roots.push(root.to_path_buf());
+    }
+    roots
+}
+
+fn collect_watched_files(roots: &[PathBuf]) -> io::Result<FileSnapshot> {
+    let mut files = HashMap::new();
+    for root in roots {
+        match std::fs::metadata(root) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+
+        for entry in walkdir::WalkDir::new(root).follow_links(false) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error)
+                    if error
+                        .io_error()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+
+            let name = entry.file_name().to_string_lossy();
+            if !name.ends_with(".gctf") && !name.starts_with(".env.") && name != "settings.json" {
+                continue;
+            }
+
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error)
+                    if error
+                        .io_error()
+                        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            files.insert(entry.into_path(), (metadata.modified()?, metadata.len()));
+        }
+    }
+    Ok(files)
+}
+
+fn refresh_fallback_snapshot(
+    roots: &[PathBuf],
+    snapshot: &std::sync::Mutex<Option<FileSnapshot>>,
+    mtime: &AtomicU64,
+) -> io::Result<bool> {
+    let current = collect_watched_files(roots)?;
+    let mut snapshot = snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(previous) = snapshot.as_ref() else {
+        *snapshot = Some(current);
+        return Ok(false);
+    };
+    if previous == &current {
+        return Ok(false);
+    }
+    *snapshot = Some(current);
+    mtime.fetch_add(1, Ordering::Relaxed);
+    Ok(true)
+}
+
+fn mark_watcher_available(
+    watcher_state: &WatcherState,
+    roots: &[PathBuf],
+    mtime: &AtomicU64,
+) -> io::Result<()> {
+    refresh_fallback_snapshot(roots, &watcher_state.snapshot, mtime)?;
+    watcher_state
+        .reconcile_next_event
+        .store(true, std::sync::atomic::Ordering::Release);
+    watcher_state
+        .available
+        .store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+fn replace_fallback_snapshot(
+    roots: &[PathBuf],
+    snapshot: &std::sync::Mutex<Option<FileSnapshot>>,
+) -> io::Result<()> {
+    let current = collect_watched_files(roots)?;
+    *snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(current);
+    Ok(())
+}
+
+const WATCHER_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn collect_watcher_batch(
+    rx: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    first: notify::Result<notify::Event>,
+    max_wait: std::time::Duration,
+) -> Vec<notify::Result<notify::Event>> {
+    let deadline = std::time::Instant::now() + max_wait;
+    let mut batch = vec![first];
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return batch;
+        }
+        match rx.recv_timeout(deadline.duration_since(now)) {
+            Ok(event) => batch.push(event),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return batch,
+        }
+    }
+}
+
+fn apply_watcher_batch(
+    events: &[notify::Result<notify::Event>],
+    mtime: &AtomicU64,
+    watcher_state: &WatcherState,
+    skip_invalidation: bool,
+) -> bool {
+    let mut has_valid_event = false;
+    let mut has_removal = false;
+    for event in events.iter().filter_map(|event| event.as_ref().ok()) {
+        has_valid_event = true;
+        has_removal |= matches!(event.kind, notify::EventKind::Remove(_));
+    }
+    if has_valid_event
+        && !has_removal
+        && !skip_invalidation
+        && watcher_state.available.load(Ordering::Acquire)
+    {
+        mtime.fetch_add(1, Ordering::Relaxed);
+    }
+    has_removal
+}
+
+fn reconcile_watcher_batch(
+    events: &[notify::Result<notify::Event>],
+    roots: &[PathBuf],
+    mtime: &AtomicU64,
+    watcher_state: &WatcherState,
+) -> io::Result<bool> {
+    let skip_invalidation = watcher_state
+        .reconcile_next_event
+        .swap(false, std::sync::atomic::Ordering::AcqRel);
+    if skip_invalidation {
+        refresh_fallback_snapshot(roots, &watcher_state.snapshot, mtime)?;
+    }
+    Ok(apply_watcher_batch(
+        events,
+        mtime,
+        watcher_state,
+        skip_invalidation,
+    ))
+}
+
+fn register_watch_roots(watcher: &mut notify::RecommendedWatcher, roots: &[PathBuf]) -> bool {
+    use notify::{RecursiveMode, Watcher};
+
+    let mut all_registered = !roots.is_empty();
+    for root in roots {
+        if !root.is_dir() {
+            all_registered = false;
+            continue;
+        }
+        if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
+            tracing::warn!("Cannot watch {}: {}.", root.display(), error);
+            all_registered = false;
+        }
+    }
+    all_registered
+}
+
+fn receive_watcher_event(
+    rx: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    watcher_state: &WatcherState,
+) -> Option<notify::Result<notify::Event>> {
+    match rx.recv() {
+        Ok(event) => Some(event),
+        Err(std::sync::mpsc::RecvError) => {
+            watcher_state
+                .available
+                .store(false, std::sync::atomic::Ordering::Release);
+            None
+        }
+    }
+}
+
 fn start_file_watcher(
     mtime: Arc<AtomicU64>,
-    dirs: &[PathBuf],
-    project_root: Option<&std::path::Path>,
+    watch_paths: Vec<PathBuf>,
+    watcher_state: Arc<WatcherState>,
 ) {
-    use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+    use notify::{Config, RecommendedWatcher, Watcher};
     use std::sync::mpsc;
-
-    let watch_paths: Vec<PathBuf> = {
-        let mut p = dirs.to_vec();
-        if let Some(r) = project_root {
-            p.push(r.to_path_buf());
-        }
-        p
-    };
 
     let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
     let mut watcher: RecommendedWatcher = match Watcher::new(tx, Config::default()) {
@@ -306,32 +540,69 @@ fn start_file_watcher(
             return;
         }
     };
-    for path in &watch_paths {
-        if path.is_dir()
-            && let Err(e) = watcher.watch(path, RecursiveMode::Recursive)
-        {
-            tracing::warn!("Cannot watch {}: {}.", path.display(), e);
+    let registered = register_watch_roots(&mut watcher, &watch_paths);
+    if registered {
+        if let Err(error) = mark_watcher_available(&watcher_state, &watch_paths, &mtime) {
+            tracing::warn!("Cannot establish playground watcher snapshot: {error}.");
+            return;
         }
+    } else {
+        watcher_state
+            .available
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     let static_paths = watch_paths;
 
     loop {
-        match rx.recv() {
-            Ok(Ok(event)) => {
-                mtime.fetch_add(1, Ordering::Relaxed);
-                if matches!(event.kind, notify::EventKind::Remove(_)) {
-                    for w in &static_paths {
-                        if w.is_dir() {
-                            let _ = watcher.watch(w, RecursiveMode::Recursive);
-                        }
-                    }
-                }
+        let Some(first) = receive_watcher_event(&rx, &watcher_state) else {
+            tracing::debug!("File watcher disconnected.");
+            return;
+        };
+        let batch = collect_watcher_batch(&rx, first, WATCHER_BATCH_WINDOW);
+        let reconciled_first_event = watcher_state
+            .reconcile_next_event
+            .load(std::sync::atomic::Ordering::Acquire);
+        let removed = match reconcile_watcher_batch(&batch, &static_paths, &mtime, &watcher_state) {
+            Ok(removed) => removed,
+            Err(error) => {
+                tracing::warn!("Cannot reconcile playground watcher snapshot: {error}.");
+                watcher_state
+                    .available
+                    .store(false, std::sync::atomic::Ordering::Release);
+                false
             }
-            Ok(Err(_)) => {}
-            Err(mpsc::RecvError) => {
-                tracing::debug!("File watcher disconnected.");
-                return;
+        };
+        if removed {
+            let registered = register_watch_roots(&mut watcher, &static_paths);
+            if registered {
+                let was_available = watcher_state.available.load(Ordering::Acquire);
+                let snapshot_update = if was_available {
+                    if !reconciled_first_event {
+                        mtime.fetch_add(1, Ordering::Relaxed);
+                    }
+                    replace_fallback_snapshot(&static_paths, &watcher_state.snapshot)
+                } else {
+                    refresh_fallback_snapshot(&static_paths, &watcher_state.snapshot, &mtime)
+                        .map(|_| ())
+                };
+                if let Err(error) = snapshot_update {
+                    tracing::warn!("Cannot update playground watcher snapshot: {error}.");
+                    watcher_state
+                        .available
+                        .store(false, std::sync::atomic::Ordering::Release);
+                } else {
+                    watcher_state
+                        .reconcile_next_event
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    watcher_state
+                        .available
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+            } else {
+                watcher_state
+                    .available
+                    .store(false, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -374,16 +645,19 @@ pub struct PlayToken {
 }
 
 pub fn token_for_bind(host: &str) -> Option<PlayToken> {
+    token_for_bind_with_env(
+        host,
+        std::env::var("GRPCTESTIFY_PLAY_TOKEN").ok().as_deref(),
+    )
+}
+
+fn token_for_bind_with_env(host: &str, configured_token: Option<&str>) -> Option<PlayToken> {
     if host_is_loopback(host) {
         return None;
     }
-    match std::env::var("GRPCTESTIFY_PLAY_TOKEN")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-    {
+    match configured_token.map(str::trim).filter(|v| !v.is_empty()) {
         Some(value) => Some(PlayToken {
-            value,
+            value: value.to_string(),
             generated: false,
         }),
         None => Some(PlayToken {
@@ -467,6 +741,7 @@ pub fn build_app(state: Arc<PlayState>) -> Router {
         .route("/api/versions", post(api::file_versions))
         .route("/api/reflect", post(api::reflect_server))
         .route("/api/import-grpcurl", post(api::import_grpcurl))
+        .route("/api/import-request-file", post(api::import_request_file))
         .route("/api/grpcurl", post(api::generate_grpcurl))
         .route("/api/call-command", post(api::generate_call_command))
         .route("/api/schema-fill", post(api::schema_fill))
@@ -565,12 +840,13 @@ pub async fn start_play_server(host: &str, port: u16, dir: PathBuf) -> Result<()
     let collections_dir_display = collections_dir.display().to_string();
 
     let collections_mtime = Arc::new(AtomicU64::new(0));
+    let watch_paths = watch_roots(&collections_dirs, project_root.as_deref());
+    let watcher_state = Arc::new(WatcherState::for_roots(&watch_paths));
 
     let w_mtime = collections_mtime.clone();
-    let w_dirs: Vec<PathBuf> = collections_dirs.clone();
-    let w_root = project_root.clone();
+    let w_watcher_state = watcher_state.clone();
     tokio::task::spawn_blocking(move || {
-        start_file_watcher(w_mtime, &w_dirs, w_root.as_deref());
+        start_file_watcher(w_mtime, watch_paths, w_watcher_state);
     });
 
     let shares_dir = project_root
@@ -590,6 +866,7 @@ pub async fn start_play_server(host: &str, port: u16, dir: PathBuf) -> Result<()
         write_lock: tokio::sync::Mutex::new(()),
         collections_mtime,
         jobs: Default::default(),
+        watcher_state,
     });
 
     let sweep_root = project_root.clone();
@@ -706,6 +983,285 @@ pub async fn start_play_server(host: &str, port: u16, dir: PathBuf) -> Result<()
 mod tests {
     use super::*;
 
+    fn watcher_test_state(root: PathBuf, watcher_state: Arc<WatcherState>) -> Arc<PlayState> {
+        Arc::new(PlayState {
+            collections_dir: root.clone(),
+            collections_dirs: vec![root],
+            shares_dir: PathBuf::new(),
+            project_root: None,
+            project_settings: None,
+            history_lock: tokio::sync::Mutex::new(()),
+            write_lock: tokio::sync::Mutex::new(()),
+            collections_mtime: Arc::new(AtomicU64::new(0)),
+            jobs: Default::default(),
+            watcher_state,
+        })
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn watcher_fallback_invalidates_once_per_snapshot_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let watcher_state = Arc::new(WatcherState::for_roots(&[dir.path().to_path_buf()]));
+        let state = watcher_test_state(dir.path().to_path_buf(), watcher_state);
+
+        assert_eq!(
+            info_handler(State(state.clone())).await.0.collections_mtime,
+            0
+        );
+        std::fs::write(dir.path().join("suite.gctf"), "content").expect("create collection");
+        assert_eq!(
+            info_handler(State(state.clone())).await.0.collections_mtime,
+            1
+        );
+        assert_eq!(
+            info_handler(State(state.clone())).await.0.collections_mtime,
+            1
+        );
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn watcher_fallback_does_not_invalidate_unchanged_snapshot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let watcher_state = Arc::new(WatcherState::for_roots(&[dir.path().to_path_buf()]));
+        let state = watcher_test_state(dir.path().to_path_buf(), watcher_state);
+
+        let _ = info_handler(State(state.clone())).await;
+        let response = info_handler(State(state)).await;
+
+        assert_eq!(response.0.collections_mtime, 0);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn watcher_fallback_handles_partial_registration_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut watcher: notify::RecommendedWatcher =
+            notify::Watcher::new(tx, notify::Config::default()).expect("create watcher");
+
+        assert!(!register_watch_roots(
+            &mut watcher,
+            &[dir.path().to_path_buf(), missing]
+        ));
+    }
+
+    #[test]
+    fn watcher_fallback_disables_after_event_channel_disconnect() {
+        let watcher_state = WatcherState::default();
+        watcher_state.available.store(true, Ordering::Release);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+
+        assert!(receive_watcher_event(&rx, &watcher_state).is_none());
+        assert!(!watcher_state.available.load(Ordering::Acquire));
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn watcher_fallback_stops_after_watcher_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let file = root.join("suite.gctf");
+        std::fs::write(&file, "a").expect("create collection");
+        let watcher_state = Arc::new(WatcherState::for_roots(std::slice::from_ref(&root)));
+        watcher_state.available.store(true, Ordering::Release);
+        let state = watcher_test_state(root, watcher_state);
+
+        std::fs::write(file, "longer").expect("modify collection");
+        let response = info_handler(State(state.clone())).await;
+        assert_eq!(response.0.collections_mtime, 0);
+
+        state
+            .watcher_state
+            .available
+            .store(false, Ordering::Release);
+        let response = info_handler(State(state)).await;
+        assert_eq!(response.0.collections_mtime, 1);
+    }
+
+    #[tokio::test]
+    async fn watcher_fallback_scan_error_does_not_fail_info() {
+        let invalid_root = PathBuf::from("\0");
+        let watcher_state = Arc::new(WatcherState::for_roots(std::slice::from_ref(&invalid_root)));
+        let state = watcher_test_state(invalid_root, watcher_state);
+
+        let response = info_handler(State(state)).await;
+
+        assert_eq!(response.0.status, "ok");
+        assert_eq!(response.0.collections_mtime, 0);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn watcher_fallback_reconciles_snapshot_before_enabling_watcher() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let file = root.join("suite.gctf");
+        std::fs::write(&file, "a").expect("create collection");
+        let watcher_state = WatcherState::for_roots(std::slice::from_ref(&root));
+        let mtime = AtomicU64::new(0);
+
+        std::fs::write(file, "longer").expect("modify collection during startup");
+        mark_watcher_available(&watcher_state, std::slice::from_ref(&root), &mtime)
+            .expect("reconcile before enabling");
+
+        assert!(watcher_state.available.load(Ordering::Acquire));
+        assert_eq!(mtime.load(Ordering::Relaxed), 1);
+
+        let queued = [Ok(notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Any,
+        )))];
+        reconcile_watcher_batch(&queued, std::slice::from_ref(&root), &mtime, &watcher_state)
+            .expect("reconcile queued startup event");
+        assert_eq!(mtime.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn watcher_fallback_deduplicates_events_from_partial_registration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let watcher_state = Arc::new(WatcherState::for_roots(std::slice::from_ref(&root)));
+        let state = watcher_test_state(root, watcher_state.clone());
+        std::fs::write(dir.path().join("suite.gctf"), "content").expect("create collection");
+        let events = [Ok(notify::Event::new(notify::EventKind::Create(
+            notify::event::CreateKind::Any,
+        )))];
+
+        assert!(!apply_watcher_batch(
+            &events,
+            &state.collections_mtime,
+            &watcher_state,
+            false
+        ));
+        assert_eq!(state.collections_mtime.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            info_handler(State(state.clone())).await.0.collections_mtime,
+            1
+        );
+        assert_eq!(info_handler(State(state)).await.0.collections_mtime, 1);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn watcher_fallback_snapshot_ignores_unrelated_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).expect("nested directory");
+        for name in [".env.local", "settings.json", "suite.gctf", "notes.md"] {
+            std::fs::write(root.join(name), "content").expect("write test file");
+        }
+        std::fs::write(nested.join("nested.gctf"), "content").expect("write nested collection");
+
+        let snapshot = collect_watched_files(&[root.to_path_buf(), nested.clone()])
+            .expect("collect watched files");
+
+        assert_eq!(snapshot.len(), 4);
+        assert!(snapshot.contains_key(&root.join(".env.local")));
+        assert!(snapshot.contains_key(&root.join("settings.json")));
+        assert!(snapshot.contains_key(&root.join("suite.gctf")));
+        assert!(snapshot.contains_key(&nested.join("nested.gctf")));
+        assert!(!snapshot.contains_key(&root.join("notes.md")));
+
+        let missing = collect_watched_files(&[root.join("missing")]).expect("missing root");
+        assert!(missing.is_empty());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn watcher_fallback_snapshot_detects_create_modify_delete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let initial = collect_watched_files(std::slice::from_ref(&root)).expect("initial scan");
+        let file = root.join("suite.gctf");
+
+        std::fs::write(&file, "a").expect("create collection");
+        let created = collect_watched_files(std::slice::from_ref(&root)).expect("created scan");
+        assert_eq!(created.len(), 1);
+        assert_ne!(initial, created);
+
+        std::fs::write(&file, "longer").expect("modify collection");
+        let modified = collect_watched_files(std::slice::from_ref(&root)).expect("modified scan");
+        assert_ne!(created, modified);
+
+        std::fs::remove_file(file).expect("delete collection");
+        let deleted = collect_watched_files(std::slice::from_ref(&root)).expect("deleted scan");
+        assert!(deleted.is_empty());
+        assert_ne!(modified, deleted);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn watcher_fallback_snapshot_uses_initial_baseline_and_invalidates_changes_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let snapshot = std::sync::Mutex::new(None);
+        let mtime = AtomicU64::new(0);
+        let roots = std::slice::from_ref(&root);
+
+        assert!(!refresh_fallback_snapshot(roots, &snapshot, &mtime).expect("baseline scan"));
+        assert_eq!(mtime.load(Ordering::Relaxed), 0);
+
+        let file = root.join("suite.gctf");
+        std::fs::write(&file, "a").expect("create collection");
+        assert!(refresh_fallback_snapshot(roots, &snapshot, &mtime).expect("create scan"));
+        assert_eq!(mtime.load(Ordering::Relaxed), 1);
+        assert!(!refresh_fallback_snapshot(roots, &snapshot, &mtime).expect("unchanged scan"));
+        assert_eq!(mtime.load(Ordering::Relaxed), 1);
+
+        std::fs::write(&file, "longer").expect("modify collection");
+        assert!(refresh_fallback_snapshot(roots, &snapshot, &mtime).expect("modify scan"));
+        assert_eq!(mtime.load(Ordering::Relaxed), 2);
+
+        std::fs::remove_file(file).expect("delete collection");
+        assert!(refresh_fallback_snapshot(roots, &snapshot, &mtime).expect("delete scan"));
+        assert_eq!(mtime.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn watcher_batches_collect_already_queued_events() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok(notify::Event::new(notify::EventKind::Any)))
+            .unwrap();
+        tx.send(Ok(notify::Event::new(notify::EventKind::Any)))
+            .unwrap();
+        drop(tx);
+
+        let first = rx.recv().unwrap();
+        let batch = collect_watcher_batch(&rx, first, std::time::Duration::from_millis(100));
+
+        assert_eq!(batch.len(), 2);
+    }
+
+    #[test]
+    fn watcher_batch_invalidates_once_and_reports_removal() {
+        let mtime = std::sync::atomic::AtomicU64::new(0);
+        let watcher_state = WatcherState::default();
+        watcher_state.available.store(true, Ordering::Release);
+        let events = [
+            Ok(notify::Event::new(notify::EventKind::Create(
+                notify::event::CreateKind::Any,
+            ))),
+            Err(notify::Error::generic("watch failure")),
+        ];
+
+        assert!(!apply_watcher_batch(&events, &mtime, &watcher_state, false));
+        assert_eq!(mtime.load(Ordering::Relaxed), 1);
+
+        let removal = [Ok(notify::Event::new(notify::EventKind::Remove(
+            notify::event::RemoveKind::Any,
+        )))];
+        assert!(apply_watcher_batch(&removal, &mtime, &watcher_state, false));
+        assert_eq!(mtime.load(Ordering::Relaxed), 1);
+
+        assert!(!apply_watcher_batch(&[], &mtime, &watcher_state, false));
+        assert_eq!(mtime.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn test_host_header_name() {
         assert_eq!(host_header_name("localhost"), "localhost");
@@ -723,13 +1279,12 @@ mod tests {
         assert!(token_for_bind("localhost").is_none());
         assert!(token_for_bind("[::1]").is_none());
 
-        let made = token_for_bind("0.0.0.0").expect("a network bind needs one");
+        let made = token_for_bind_with_env("0.0.0.0", None).expect("a network bind needs one");
         assert!(made.generated);
         assert!(made.value.len() >= 32, "{}", made.value);
 
-        unsafe { std::env::set_var("GRPCTESTIFY_PLAY_TOKEN", "  chosen-by-the-operator  ") };
-        let given = token_for_bind("0.0.0.0").expect("a network bind needs one");
-        unsafe { std::env::remove_var("GRPCTESTIFY_PLAY_TOKEN") };
+        let given = token_for_bind_with_env("0.0.0.0", Some("  chosen-by-the-operator  "))
+            .expect("a network bind needs one");
         assert!(!given.generated);
         assert_eq!(given.value, "chosen-by-the-operator");
     }

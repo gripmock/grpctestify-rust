@@ -47,18 +47,6 @@ impl Family {
     }
 }
 
-pub enum Call {
-    Rpc {
-        package: String,
-        service: String,
-        method: String,
-    },
-    Http {
-        method: String,
-        path: String,
-    },
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GctfDocument {
     pub file_path: String,
@@ -180,7 +168,7 @@ impl GctfAttribute {
     }
 
     pub fn format_directive(&self) -> String {
-        let name = canonical_key_spelling(&self.name);
+        let name = &self.name;
         if self.value == "true" {
             format!("#[{}]", name)
         } else {
@@ -408,7 +396,7 @@ impl SectionType {
             "REQUEST" => Some(SectionType::Request),
             "RESPONSE" => Some(SectionType::Response),
             "ERROR" => Some(SectionType::Error),
-            "REQUEST_HEADERS" | "HEADERS" => Some(SectionType::RequestHeaders),
+            "REQUEST_HEADERS" => Some(SectionType::RequestHeaders),
             "ASSERTS" => Some(SectionType::Asserts),
             "PROTO" => Some(SectionType::Proto),
             "TLS" => Some(SectionType::Tls),
@@ -658,6 +646,28 @@ impl GctfDocument {
         env_address.map(|s| s.to_string())
     }
 
+    pub fn environment_address_for_transport<'a>(
+        &self,
+        env_address: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let address = env_address?.trim();
+        if address.is_empty() {
+            return None;
+        }
+        if self.family() != Family::Apif {
+            return Some(address);
+        }
+
+        let scheme = address.split_once("://").map(|(scheme, _)| scheme);
+        let is_http_origin = scheme.is_some_and(|scheme| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        });
+        match (self.transport(), is_http_origin) {
+            (Transport::Http, true) | (Transport::Grpc, false) => Some(address),
+            _ => None,
+        }
+    }
+
     pub fn get_endpoint(&self) -> Option<String> {
         if let Some(section) = self.first_section(SectionType::Endpoint)
             && let SectionContent::Single(endpoint) = &section.content
@@ -687,21 +697,6 @@ impl GctfDocument {
                     Transport::Grpc
                 }
             }
-        }
-    }
-
-    pub fn parse_call(&self) -> Option<Call> {
-        match self.transport() {
-            Transport::Grpc => self
-                .parse_endpoint()
-                .map(|(package, service, method)| Call::Rpc {
-                    package,
-                    service,
-                    method,
-                }),
-            Transport::Http => self
-                .parse_http_endpoint()
-                .map(|(method, path)| Call::Http { method, path }),
         }
     }
 
@@ -862,6 +857,49 @@ mod tests {
     }
 
     #[test]
+    fn an_apif_environment_address_only_applies_to_its_transport() {
+        let mut http = GctfDocument::new("checkout.apif".to_string());
+        http.sections.push(Section {
+            section_type: SectionType::Endpoint,
+            content: SectionContent::Single("GET /orders".to_string()),
+            inline_options: Default::default(),
+            raw_content: String::new(),
+            start_line: 0,
+            end_line: 0,
+            attributes: Vec::new(),
+            span: SectionSpan::default(),
+        });
+        let mut grpc = GctfDocument::new("checkout.apif".to_string());
+        grpc.sections.push(Section {
+            section_type: SectionType::Endpoint,
+            content: SectionContent::Single("orders.Service/Get".to_string()),
+            inline_options: Default::default(),
+            raw_content: String::new(),
+            start_line: 0,
+            end_line: 0,
+            attributes: Vec::new(),
+            span: SectionSpan::default(),
+        });
+
+        assert_eq!(
+            http.environment_address_for_transport(Some(" https://api.example.com ")),
+            Some("https://api.example.com")
+        );
+        assert_eq!(
+            http.environment_address_for_transport(Some("localhost:4770")),
+            None
+        );
+        assert_eq!(
+            grpc.environment_address_for_transport(Some("localhost:4770")),
+            Some("localhost:4770")
+        );
+        assert_eq!(
+            grpc.environment_address_for_transport(Some("https://api.example.com")),
+            None
+        );
+    }
+
+    #[test]
     fn an_http_endpoint_is_not_a_service_and_a_method() {
         let mut doc = GctfDocument::new("t.httf".to_string());
         doc.sections.push(Section {
@@ -983,11 +1021,8 @@ mod tests {
     }
 
     #[test]
-    fn section_type_from_keyword_aliases() {
-        assert_eq!(
-            SectionType::from_keyword("HEADERS"),
-            Some(SectionType::RequestHeaders)
-        );
+    fn section_type_rejects_deprecated_headers_alias() {
+        assert_eq!(SectionType::from_keyword("HEADERS"), None);
         assert_eq!(
             SectionType::from_keyword("REQUEST_HEADERS"),
             Some(SectionType::RequestHeaders)
@@ -1656,14 +1691,14 @@ mod tests {
     }
 
     #[test]
-    fn gctf_attribute_format_directive_canonicalizes_deprecated_names() {
+    fn gctf_attribute_format_directive_does_not_canonicalize_names() {
         assert_eq!(
             GctfAttribute::new("retry-delay", "0.5").format_directive(),
-            "#[retry_delay(0.5)]"
+            "#[retry-delay(0.5)]"
         );
         assert_eq!(
             GctfAttribute::flag("no-retry").format_directive(),
-            "#[no_retry]"
+            "#[no-retry]"
         );
         assert_eq!(
             GctfAttribute::new("timeout", "5").format_directive(),

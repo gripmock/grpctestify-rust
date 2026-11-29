@@ -183,19 +183,22 @@ fn web_config(
 ) -> GrpcClientConfig {
     GrpcClientConfig {
         address: address.to_string(),
+        authority: None,
         timeout_seconds: 5,
         tls_config: None,
-        proto_config: Some(ProtoConfig {
+        proto_config: Some(std::sync::Arc::new(ProtoConfig {
             files: vec![],
             import_paths: vec![],
             descriptor: Some(descriptor_path.to_string()),
-        }),
+            descriptor_set_bytes: None,
+        })),
         metadata: None,
         target_service: None,
         compression,
         connection_id: 0,
         protocol: WireProtocol::GrpcWeb,
         version: "test".to_string(),
+        resolved_addresses: None,
     }
 }
 

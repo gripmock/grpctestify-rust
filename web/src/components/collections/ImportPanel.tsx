@@ -6,6 +6,8 @@ import { importSummary, planImport } from '../../lib/grpcurl-import';
 import { curlSummary, isCurl, parseCurl } from '../../lib/curl-import';
 import { callSummary, grpctestifySubcommand, isGrpctestify, parseGrpctestifyCall } from '../../lib/gctf-call-import';
 import { joinEndpoint } from '../../lib/http-endpoint';
+import { importRequestFile } from '../../lib/request-file-import';
+import { count } from 'luvo/data/plural';
 import { Upload, Terminal, AlertCircle, Check } from 'lucide-react';
 import { useToast } from 'luvo/ui/useToast';
 
@@ -20,6 +22,7 @@ export function ImportPanel({ onDone }: { onDone?: () => void } = {}) {
   const [summary, setSummary] = useState('');
   const [ignored, setIgnored] = useState<string[]>([]);
   const [adjusted, setAdjusted] = useState<string[]>([]);
+  const [requestFileNotes, setRequestFileNotes] = useState<string[]>([]);
   const setEndpoint = useStore(s => s.setEndpoint);
   const setRequestBodies = useStore(s => s.setRequestBodies);
   const setRequestHeaders = useStore(s => s.setRequestHeaders);
@@ -45,6 +48,7 @@ export function ImportPanel({ onDone }: { onDone?: () => void } = {}) {
     }
     newWorkspace();
     setEndpoint(endpoint);
+    setSectionKv('options', imported.options);
     if (imported.address) setAddress(imported.address);
     setRequestBodies(imported.body ? [imported.body] : []);
     if (Object.keys(imported.headers).length > 0) setRequestHeaders(imported.headers);
@@ -186,6 +190,29 @@ export function ImportPanel({ onDone }: { onDone?: () => void } = {}) {
     }
   };
 
+  const handleRequestFile = async (file: File | undefined) => {
+    if (!file) return;
+    setLoading(true);
+    setError(null);
+    setSuccess(false);
+    setIgnored([]);
+    setAdjusted([]);
+    setRequestFileNotes([]);
+    try {
+      const imported = await importRequestFile(file);
+      const said = `${count(imported.count, 'request')} from ${file.name}`;
+      setSummary(said);
+      setRequestFileNotes(imported.warnings);
+      setSuccess(true);
+      toast.success(`Imported ${said}`);
+      onDone?.();
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const examples = [
     'grpcurl -plaintext localhost:4770 helloworld.Greeter/SayHello',
     "grpcurl -plaintext -d '{\"name\":\"World\"}' localhost:4770 helloworld.Greeter/SayHello",
@@ -206,6 +233,21 @@ export function ImportPanel({ onDone }: { onDone?: () => void } = {}) {
         <span className="mono"> grpctestify call</span> command to fill the request fields — the
         first word says which.
       </div>
+
+      <label className="stack is-tight">
+        <span className="field-label">Request file (.http or .rest)</span>
+        <input
+          className="field"
+          type="file"
+          accept=".http,.rest"
+          disabled={loading}
+          onChange={e => {
+            const file = e.currentTarget.files?.[0];
+            e.currentTarget.value = '';
+            void handleRequestFile(file);
+          }}
+        />
+      </label>
 
       <fieldset className={`panel${error ? ' is-bad' : ''}`}>
         <legend>
@@ -248,6 +290,11 @@ export function ImportPanel({ onDone }: { onDone?: () => void } = {}) {
           {adjusted.length > 0 && (
             <div className="note">
               Carried differently: <span className="mono">{adjusted.join(' · ')}</span>.
+            </div>
+          )}
+          {requestFileNotes.length > 0 && (
+            <div className="note is-warn">
+              Not run or imported: <span className="mono">{requestFileNotes.join(' · ')}</span>.
             </div>
           )}
           {onDone && (

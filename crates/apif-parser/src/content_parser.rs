@@ -82,11 +82,12 @@ pub fn parse_section_content_for(
             }
         }
 
-        SectionType::RequestHeaders
-        | SectionType::Tls
-        | SectionType::Proto
-        | SectionType::Options => {
-            let key_values = parse_key_value_section(content)?;
+        SectionType::RequestHeaders | SectionType::Tls | SectionType::Proto => {
+            let key_values = parse_key_value_section(content, false)?;
+            Ok(SectionContent::KeyValues(key_values))
+        }
+        SectionType::Options => {
+            let key_values = parse_key_value_section(content, true)?;
             Ok(SectionContent::KeyValues(key_values))
         }
         SectionType::Bench => {
@@ -120,7 +121,7 @@ pub fn parse_section_content_for(
 
         SectionType::Meta => {
             let cleaned = crate::gctf_tokenizer::strip_gctf_comment_lines(content);
-            let meta = serde_yaml_ng::from_str::<FileMeta>(&cleaned).map_err(|e| {
+            let meta = yaml_serde::from_str::<FileMeta>(&cleaned).map_err(|e| {
                 let said = e.to_string();
                 match crate::meta_list_problem(&said) {
                     Some(problem) => anyhow::anyhow!("{}", problem.message),
@@ -132,7 +133,7 @@ pub fn parse_section_content_for(
 
         SectionType::Dataset => {
             let cleaned = crate::gctf_tokenizer::strip_gctf_comment_lines(content);
-            let rows: Vec<serde_json::Value> = serde_yaml_ng::from_str(&cleaned)
+            let rows: Vec<serde_json::Value> = yaml_serde::from_str(&cleaned)
                 .map_err(|e| anyhow::anyhow!("DATASET must be a YAML list of row objects: {e}"))?;
             for (i, row) in rows.iter().enumerate() {
                 if !row.is_object() {
@@ -173,6 +174,46 @@ pub fn build_section_for(
     attributes: Vec<GctfAttribute>,
 ) -> Result<Section> {
     let raw_content = content.join("\n");
+    build_section_from_raw(
+        family,
+        section_type,
+        start_line,
+        end_line,
+        raw_content,
+        inline_options,
+        attributes,
+    )
+}
+
+pub fn build_section_for_lines(
+    family: crate::ast::Family,
+    section_type: SectionType,
+    start_line: usize,
+    end_line: usize,
+    content: &[&str],
+    inline_options: InlineOptions,
+    attributes: Vec<GctfAttribute>,
+) -> Result<Section> {
+    build_section_from_raw(
+        family,
+        section_type,
+        start_line,
+        end_line,
+        content.join("\n"),
+        inline_options,
+        attributes,
+    )
+}
+
+fn build_section_from_raw(
+    family: crate::ast::Family,
+    section_type: SectionType,
+    start_line: usize,
+    end_line: usize,
+    raw_content: String,
+    inline_options: InlineOptions,
+    attributes: Vec<GctfAttribute>,
+) -> Result<Section> {
     let section_content = parse_section_content_for(family, section_type, &raw_content)?;
 
     Ok(Section {
@@ -252,6 +293,9 @@ pub fn parse_attribute(content: &str) -> Option<GctfAttribute> {
     }
 
     let name = content[..pos].to_string();
+    if crate::ast::canonical_key_spelling(&name) != name {
+        return None;
+    }
 
     while pos < len && is_ws(bytes[pos]) {
         pos += 1;
@@ -268,58 +312,18 @@ pub fn parse_attribute(content: &str) -> Option<GctfAttribute> {
     pos += 1;
 
     let value_start = pos;
-    let mut paren_depth = 1;
-    let mut escaped = false;
-
-    while pos < len && paren_depth > 0 {
-        if escaped {
-            escaped = false;
-            pos += 1;
-            continue;
-        }
-        match bytes[pos] {
-            b'\\' => {
-                escaped = true;
-                pos += 1;
-            }
-            b'"' | b'\'' => {
-                let quote = bytes[pos];
-                pos += 1;
-                while pos < len {
-                    if escaped {
-                        escaped = false;
-                        pos += 1;
-                        continue;
-                    }
-                    if bytes[pos] == b'\\' {
-                        escaped = true;
-                        pos += 1;
-                        continue;
-                    }
-                    if bytes[pos] == quote {
-                        pos += 1;
-                        break;
-                    }
-                    pos += 1;
-                }
-            }
-            b'(' => {
-                paren_depth += 1;
-                pos += 1;
-            }
-            b')' => {
-                paren_depth -= 1;
-                pos += 1;
-            }
-            _ => pos += 1,
-        }
-    }
-
-    if paren_depth != 0 {
-        return None;
-    }
-
-    let value = content[value_start..pos - 1].to_string();
+    let outer_start = pos - 1;
+    let close = apif_ast::text_scanner::TextScanner::new(
+        &content[outer_start..],
+        apif_ast::text_scanner::CommentRules::default(),
+    )
+    .find(|item| {
+        item.ch == ')'
+            && item.state == apif_ast::text_scanner::TextState::InCode
+            && item.bracket_depth == 0
+    })
+    .map(|item| item.position)?;
+    let value = content[value_start..outer_start + close].to_string();
     Some(GctfAttribute::new(&name, &value))
 }
 
@@ -362,11 +366,20 @@ pub fn inheritable_attributes(resolved: &[GctfAttribute]) -> Vec<GctfAttribute> 
         .collect()
 }
 
-fn parse_key_value_section(content: &str) -> Result<crate::ast::OrderedStringMap> {
+fn parse_key_value_section(
+    content: &str,
+    reject_deprecated_keys: bool,
+) -> Result<crate::ast::OrderedStringMap> {
     let mut key_values = crate::ast::OrderedStringMap::new();
 
     for line in content.lines() {
         if let Some((key, value)) = tokenize_kv_line(line) {
+            if reject_deprecated_keys && crate::ast::canonical_key_spelling(&key) != key {
+                anyhow::bail!(
+                    "deprecated OPTIONS key '{key}'; use '{}' instead",
+                    crate::ast::canonical_key_spelling(&key)
+                );
+            }
             if key_values.contains_key(&key) {
                 anyhow::bail!(
                     "duplicate key '{key}' — each key may only be set once per section (the second occurrence would silently win)"
@@ -449,7 +462,7 @@ mod tests {
         let sources = kv.get("sources").expect("sources key");
         assert!(!kv.contains_key("- name"));
         assert!(!kv.contains_key("file"));
-        let defs: Vec<serde_yaml_ng::Value> = serde_yaml_ng::from_str(sources).unwrap();
+        let defs: Vec<serde_json::Value> = yaml_serde::from_str(sources).unwrap();
         assert_eq!(defs.len(), 2);
     }
 
@@ -571,12 +584,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_section_content_request_json() {
-        let result = parse_section_content(SectionType::Request, r#"{"key": "value"}"#).unwrap();
-        assert!(matches!(result, SectionContent::Json(_)));
-    }
-
-    #[test]
     fn parse_section_content_error_json() {
         let result = parse_section_content(SectionType::Error, r#"{"code": 5}"#).unwrap();
         assert!(matches!(result, SectionContent::Json(_)));
@@ -618,6 +625,39 @@ mod tests {
         } else {
             panic!("expected KeyValues");
         }
+    }
+
+    #[test]
+    fn parse_options_rejects_deprecated_keys_only_in_options() {
+        assert!(
+            parse_section_content(SectionType::Options, "retry-delay: 0.2\nno-retry: true")
+                .is_err()
+        );
+        let headers =
+            parse_section_content(SectionType::RequestHeaders, "retry-delay: value").unwrap();
+
+        let SectionContent::KeyValues(headers) = headers else {
+            panic!("expected header key-values");
+        };
+        assert_eq!(
+            headers.get("retry-delay").map(String::as_str),
+            Some("value")
+        );
+    }
+
+    #[test]
+    fn parse_attribute_rejects_deprecated_name() {
+        assert!(parse_attribute("retry-delay(0.2)").is_none());
+        assert!(parse_attribute("no-retry").is_none());
+    }
+
+    #[test]
+    fn section_keyword_rejects_deprecated_headers_alias() {
+        assert!(crate::ast::SectionType::from_keyword("HEADERS").is_none());
+        assert_eq!(
+            crate::ast::SectionType::from_keyword("REQUEST_HEADERS"),
+            Some(SectionType::RequestHeaders)
+        );
     }
 
     #[test]

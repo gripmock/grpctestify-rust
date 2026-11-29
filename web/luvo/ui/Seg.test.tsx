@@ -9,15 +9,10 @@ const OPTIONS = [
 ];
 
 describe('a segmented choice', () => {
-  it('says which one is chosen', () => {
+  it('marks the choice and keeps one tab stop', () => {
     const ui = mount(<Seg label="Which" value="b" onChange={() => {}} options={OPTIONS} />);
     expect(ui.get('[role="radiogroup"]')?.getAttribute('aria-label')).toBe('Which');
     expect(ui.all('[role="radio"]').map(r => r.getAttribute('aria-checked'))).toEqual(['false', 'true', 'false']);
-    ui.unmount();
-  });
-
-  it('keeps one tab stop for the group', () => {
-    const ui = mount(<Seg label="Which" value="b" onChange={() => {}} options={OPTIONS} />);
     expect(ui.all('[role="radio"]').map(r => r.tabIndex)).toEqual([-1, 0, -1]);
     ui.unmount();
   });

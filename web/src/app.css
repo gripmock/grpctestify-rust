@@ -772,128 +772,8 @@ button.env:hover { background: color-mix(in oklab, var(--fail) 30%, transparent)
 .golf-strokes { padding-right: var(--gap-3); font-size: var(--ui-2xs); }
 .golf-out { min-height: 1.25rem; font-size: var(--ui-2xs); }
 .golf-want { font-size: var(--ui-2xs); }
-.status-keys { padding-inline: var(--gap-2); }
-.status-version { gap: var(--gap-2); padding-inline: var(--gap-2); }
-.status-target { gap: var(--gap-2); }
-/* The suite as a reader sees it: pages on the left, the page on the right. */
-.docs-scope { flex: 1; text-align: right; font-size: var(--ui-2xs); }
-.docs-body { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: var(--gap-6); min-height: min(70vh, 40rem); }
-.docs-pages { display: flex; flex-direction: column; gap: var(--gap-hair); overflow: auto; max-height: min(70vh, 40rem); }
-.docs-page { min-width: 0; }
-.docs-ladder {
-  margin: var(--gap-3) 0;
-  padding: var(--gap-3) var(--gap-4);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-xs);
-  background: var(--surface);
-}
-.ladder-heads { display: flex; gap: var(--gap-5); margin-bottom: var(--gap-3); font-size: var(--ui-2xs); color: var(--ink-muted); }
-.ladder-head { padding-bottom: var(--gap-1); border-bottom: 1px solid var(--line-strong); }
-.ladder-step { display: flex; align-items: baseline; gap: var(--gap-3); padding: var(--gap-1) 0; font-size: var(--ui-2xs); }
-.ladder-step.is-answer { color: var(--ink-muted); }
-.ladder-arrow { color: var(--accent); }
-.ladder-step.is-answer .ladder-arrow { color: var(--ok); }
-.ladder-label { flex: 1; min-width: 0; }
-.ladder-who { flex: 0 0 auto; }
-.docs-markdown {
-  margin: 0;
-  flex: 1;
-  max-height: 24rem;
-  overflow: auto;
-  padding: var(--gap-3) var(--gap-4);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-xs);
-  background: var(--surface-sunken);
-  font-size: var(--ui-2xs);
-  white-space: pre-wrap;
-}
-/* A failure: what happened, the transport's own words under it, and what to do
-   about it. */
-.failure { display: flex; flex-direction: column; gap: var(--gap-2); }
-/* Servers write failures in several lines — a stub that did not match prints
-   the input it compared. Flattened into a paragraph it was unreadable. */
-.failure > .assert span:last-child { white-space: pre-wrap; overflow-wrap: anywhere; }
-.failure-detail {
-  font-size: var(--ui-2xs);
-  color: var(--ink-muted);
-  padding-inline-start: var(--gap-5);
-  overflow-wrap: anywhere;
-}
-.failure-fixes {
-  margin: 0;
-  padding-inline-start: var(--gap-5);
-  font-size: var(--ui-xs);
-  color: var(--ink-muted);
-  display: flex;
-  flex-direction: column;
-  gap: var(--gap-1);
-  list-style: none;
-}
-/* What to do reads as a step, not as another line of what went wrong. */
-.failure-fixes > li { display: flex; gap: var(--gap-2); }
-.failure-fixes > li::before { content: '→'; color: var(--accent); }
 
 .modal.merge { width: min(24rem, calc(100vw - 2rem)); }
-.status-keys { padding-inline: var(--gap-2); }
-.status-version { gap: var(--gap-2); padding-inline: var(--gap-2); }
-.status-target { gap: var(--gap-2); }
-/* The suite as a reader sees it: pages on the left, the page on the right. */
-.docs-scope { flex: 1; text-align: right; font-size: var(--ui-2xs); }
-.docs-body { display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: var(--gap-6); min-height: min(70vh, 40rem); }
-.docs-pages { display: flex; flex-direction: column; gap: var(--gap-hair); overflow: auto; max-height: min(70vh, 40rem); }
-.docs-page { min-width: 0; }
-.docs-ladder {
-  margin: var(--gap-3) 0;
-  padding: var(--gap-3) var(--gap-4);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-xs);
-  background: var(--surface);
-}
-.ladder-heads { display: flex; gap: var(--gap-5); margin-bottom: var(--gap-3); font-size: var(--ui-2xs); color: var(--ink-muted); }
-.ladder-head { padding-bottom: var(--gap-1); border-bottom: 1px solid var(--line-strong); }
-.ladder-step { display: flex; align-items: baseline; gap: var(--gap-3); padding: var(--gap-1) 0; font-size: var(--ui-2xs); }
-.ladder-step.is-answer { color: var(--ink-muted); }
-.ladder-arrow { color: var(--accent); }
-.ladder-step.is-answer .ladder-arrow { color: var(--ok); }
-.ladder-label { flex: 1; min-width: 0; }
-.ladder-who { flex: 0 0 auto; }
-.docs-markdown {
-  margin: 0;
-  flex: 1;
-  max-height: 24rem;
-  overflow: auto;
-  padding: var(--gap-3) var(--gap-4);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-xs);
-  background: var(--surface-sunken);
-  font-size: var(--ui-2xs);
-  white-space: pre-wrap;
-}
-/* A failure: what happened, the transport's own words under it, and what to do
-   about it. */
-.failure { display: flex; flex-direction: column; gap: var(--gap-2); }
-/* Servers write failures in several lines — a stub that did not match prints
-   the input it compared. Flattened into a paragraph it was unreadable. */
-.failure > .assert span:last-child { white-space: pre-wrap; overflow-wrap: anywhere; }
-.failure-detail {
-  font-size: var(--ui-2xs);
-  color: var(--ink-muted);
-  padding-inline-start: var(--gap-5);
-  overflow-wrap: anywhere;
-}
-.failure-fixes {
-  margin: 0;
-  padding-inline-start: var(--gap-5);
-  font-size: var(--ui-xs);
-  color: var(--ink-muted);
-  display: flex;
-  flex-direction: column;
-  gap: var(--gap-1);
-  list-style: none;
-}
-/* What to do reads as a step, not as another line of what went wrong. */
-.failure-fixes > li { display: flex; gap: var(--gap-2); }
-.failure-fixes > li::before { content: '→'; color: var(--accent); }
 
 /* runner — five clicks on the version. The board is one <pre>: the same board
    in every theme, and nothing to lay out. */
@@ -1604,6 +1484,8 @@ button.env:hover { background: color-mix(in oklab, var(--fail) 30%, transparent)
    scrolling back up first. The body holds the panels; each panel scrolls its
    own list. */
 .sidebar-body { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; padding: var(--gap-4); }
+.rail-list { min-height: 0; }
+.tree-row { min-width: 0; }
 .rail-panel, .history { flex: 1; min-height: 0; }
 .rail-panel > .tree, .history > .history-calls { flex: 1; min-height: 0; overflow: auto; }
 
@@ -2574,6 +2456,75 @@ select.field.is-narrow { width: 13rem; }
 .plan-from.is-environment { color: var(--ink); }
 .plan-from.is-workbench { color: var(--warn); }
 
+.modal.docs-dialog { width: min(78rem, calc(100vw - 2rem)); }
+.docs-body { display: block; min-height: 0; }
+.docs-reading-desk {
+  display: grid;
+  grid-template-columns: minmax(12rem, 15rem) minmax(0, 1fr);
+  gap: var(--gap-6);
+  min-height: min(70vh, 44rem);
+}
+.docs-pages {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-2);
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  padding-right: var(--gap-3);
+  border-right: 1px solid var(--line);
+}
+.docs-page-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-hair);
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.docs-page { min-height: 0; }
+.docs-page > .bar { flex: 0 0 auto; }
+.docs-preview,
+.docs-markdown {
+  height: min(68vh, 38rem);
+  max-height: none;
+  width: 100%;
+  max-width: 84ch;
+  margin-inline: auto;
+  line-height: 1.65;
+}
+.docs-preview { font-size: var(--ui-sm); }
+.docs-p { font-size: var(--ui-sm); }
+.docs-h1 { font-size: 1.5rem; }
+.docs-h2 { font-size: 1.125rem; }
+.docs-h3 { font-size: var(--ui-base); }
+.docs-code,
+.docs-table { font-size: var(--ui-xs); }
+
+@media (max-width: 48rem) {
+  .modal.docs-dialog { width: calc(100vw - 1rem); }
+  .docs-reading-desk {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--gap-3);
+    min-height: 0;
+  }
+  .docs-pages {
+    overflow: hidden;
+    padding: 0 0 var(--gap-2);
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .docs-page-list {
+    flex-direction: row;
+    flex: 0 0 auto;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .docs-page-list .row { flex: 0 0 auto; white-space: nowrap; }
+  .docs-preview,
+  .docs-markdown { height: min(56vh, 34rem); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   :root, :root[data-theme] { --motion-scale: 0 !important; }
   .caret, .animate-spin, .spinner { animation: none; }
@@ -2585,4 +2536,3 @@ select.field.is-narrow { width: 13rem; }
 /* Tailwind's radii and shadows are a fixed scale; the theme's are not. A
    utility written in JSX answers to the theme, so a square theme comes out
    square everywhere. */
-

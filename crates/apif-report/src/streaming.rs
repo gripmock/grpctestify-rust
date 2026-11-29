@@ -4,7 +4,7 @@ use serde_json::json;
 use std::io::{self, Write};
 use std::sync::Once;
 
-use super::Reporter;
+use super::{REPORT_FORMAT, REPORT_SCHEMA_VERSION, ReportSummary, ReportTest, Reporter};
 
 pub struct StreamingJsonReporter {
     suite_started: Once,
@@ -26,8 +26,10 @@ impl StreamingJsonReporter {
     fn ensure_suite_started(&self) {
         self.suite_started.call_once(|| {
             self.emit(&json!({
+                "format": REPORT_FORMAT,
+                "schema_version": REPORT_SCHEMA_VERSION,
                 "event": "suite_start",
-                "testCount": self.test_count,
+                "test_count": self.test_count,
                 "timestamp": apif_cfg_runtime::now_rfc3339(),
             }));
         });
@@ -62,73 +64,39 @@ impl Reporter for StreamingJsonReporter {
         self.ensure_suite_started();
 
         self.emit(&json!({
+            "format": REPORT_FORMAT,
+            "schema_version": REPORT_SCHEMA_VERSION,
             "event": "test_start",
-            "testId": test_name,
+            "test_id": test_name,
             "timestamp": apif_cfg_runtime::now_rfc3339()
         }));
     }
 
     fn on_test_end(&self, test_name: &str, result: &TestResult) {
-        let event_type = match result.status {
-            apif_state::TestStatus::Pass => "test_pass",
-            apif_state::TestStatus::Fail => "test_fail",
-            apif_state::TestStatus::Skip => "test_skip",
+        let report_test = ReportTest::from_result(result, test_name);
+        let event_type = match report_test.outcome {
+            "passed" => "test_pass",
+            "failed" => "test_fail",
+            "skipped" => "test_skip",
+            _ => unreachable!(),
         };
 
-        let mut event = json!({
+        self.emit(&json!({
+            "format": REPORT_FORMAT,
+            "schema_version": REPORT_SCHEMA_VERSION,
             "event": event_type,
-            "testId": test_name,
-            "duration": result.duration_ms,
+            "test_id": test_name,
+            "test": report_test,
             "timestamp": apif_cfg_runtime::now_rfc3339()
-        });
-
-        if let Some(msg) = &result.error_message {
-            event["message"] = json!(msg);
-        }
-
-        if let Some(grpc_ms) = result.call_duration_ms {
-            event["grpcDuration"] = json!(grpc_ms);
-        }
-
-        if !result.assertions.is_empty() {
-            event["assertions"] = json!(
-                result
-                    .assertions
-                    .iter()
-                    .map(|a| {
-                        let mut j = json!({
-                            "line": a.line,
-                            "expression": a.expression,
-                            "passed": a.passed,
-                        });
-                        if let Some(expected) = &a.expected {
-                            j["expected"] = json!(expected);
-                        }
-                        if let Some(actual) = &a.actual {
-                            j["actual"] = json!(actual);
-                        }
-                        if let Some(message) = &a.message {
-                            j["message"] = json!(message);
-                        }
-                        j
-                    })
-                    .collect::<Vec<_>>()
-            );
-        }
-
-        self.emit(&event);
+        }));
     }
 
     fn on_suite_end(&self, results: &TestResults) -> Result<()> {
         self.emit(&json!({
+            "format": REPORT_FORMAT,
+            "schema_version": REPORT_SCHEMA_VERSION,
             "event": "suite_end",
-            "summary": {
-                "total": results.total(),
-                "passed": results.passed(),
-                "failed": results.failed(),
-                "skipped": results.skipped(),
-                "duration": results.metrics.total_duration_ms
-            },
+            "summary": ReportSummary::from_results(results),
             "timestamp": apif_cfg_runtime::now_rfc3339()
         }));
 
@@ -202,12 +170,37 @@ mod tests {
             .find(|l| l.contains("test_fail"))
             .expect("test_fail event");
         let event: serde_json::Value = serde_json::from_str(line).unwrap();
-        let assertions = event["assertions"].as_array().expect("assertions array");
+        let assertions = event["test"]["assertion_diagnostics"]
+            .as_array()
+            .expect("assertions array");
         assert_eq!(assertions.len(), 1);
         assert_eq!(assertions[0]["line"], 4);
         assert_eq!(assertions[0]["passed"], false);
         assert_eq!(assertions[0]["expected"], "true");
         assert_eq!(assertions[0]["actual"], "false");
+    }
+
+    #[test]
+    fn streaming_test_end_includes_step_verdicts_and_addresses() {
+        let reporter = StreamingJsonReporter::new(1);
+        let result = TestResult::pass("checkout.apif", 20, None).with_steps(vec![
+            apif_state::TestStepResult {
+                address: Some("https://api.example.test".into()),
+                duration_ms: 20,
+                passed: true,
+            },
+        ]);
+        reporter.on_test_end("checkout", &result);
+
+        let cap = reporter.captured.lock().unwrap();
+        let line = cap.iter().find(|line| line.contains("test_pass")).unwrap();
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["test"]["steps"][0]["passed"], true);
+        assert_eq!(
+            event["test"]["steps"][0]["address"],
+            "https://api.example.test"
+        );
+        assert_eq!(event["test"]["steps"][0]["duration_ms"], 20);
     }
 
     #[test]
@@ -222,7 +215,49 @@ mod tests {
             .find(|l| l.contains("test_pass"))
             .expect("test_pass event");
         let event: serde_json::Value = serde_json::from_str(line).unwrap();
-        assert!(event.get("assertions").is_none());
+        assert!(event["test"].get("assertion_diagnostics").is_some());
+        assert_eq!(
+            event["test"]["assertion_diagnostics"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn streaming_events_identify_the_schema_and_share_test_semantics() {
+        let reporter = StreamingJsonReporter::new(1);
+        reporter.on_test_start("broken.gctf");
+        let result = TestResult::fail("broken.gctf", "deadline exceeded".into(), 12, None);
+        reporter.on_test_end("broken.gctf", &result);
+        let mut results = TestResults::new();
+        results.add(result);
+        reporter.on_suite_end(&results).unwrap();
+
+        let captured = reporter.captured.lock().unwrap();
+        let events: Vec<serde_json::Value> = captured
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events.iter().all(|event| {
+            event["format"] == crate::REPORT_FORMAT
+                && event["schema_version"] == crate::REPORT_SCHEMA_VERSION
+        }));
+        let start = events
+            .iter()
+            .find(|event| event["event"] == "test_start")
+            .unwrap();
+        let end = events
+            .iter()
+            .find(|event| event["event"] == "test_fail")
+            .unwrap();
+        assert_eq!(start["test_id"], end["test"]["id"]);
+        assert_eq!(end["test"]["outcome"], "failed");
+        assert_eq!(end["test"]["failure_kind"], "execution_error");
+        assert_eq!(end["test"]["duration_ms"], 12);
+        let suite = events
+            .iter()
+            .find(|event| event["event"] == "suite_end")
+            .unwrap();
+        assert_eq!(suite["summary"]["total"], 1);
     }
 
     #[test]

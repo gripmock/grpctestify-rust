@@ -23,6 +23,20 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+export async function uploadProto(file: File, kind: ProtoKind): Promise<Response> {
+  const content = kind === 'descriptor'
+    ? bytesToBase64(new Uint8Array(await file.arrayBuffer()))
+    : await file.text();
+  const body = kind === 'descriptor'
+    ? { filename: file.name, encoding: 'base64', content }
+    : { filename: file.name, content };
+  return fetch('/api/proto-upload', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
 export function refusalFor(filename: string): string {
   return `${filename}: only .gctf, .httf, .proto and a descriptor set (.pb, .bin, .desc, .protoset) can be dropped here`;
 }

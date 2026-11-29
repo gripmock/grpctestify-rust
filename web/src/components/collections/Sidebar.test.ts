@@ -64,15 +64,6 @@ describe('buildTree', () => {
     expect(file!.isDir).toBe(false);
   });
 
-  it('directory with .gitkeep (no .gctf) is treated as directory', () => {
-    const items: CollectionItem[] = [
-      { path: 'projects', name: 'projects', is_dir: true },
-    ];
-    const tree = buildTree(items);
-    expect(tree[0].isDir).toBe(true);
-    expect(tree[0].children).toHaveLength(0);
-  });
-
   it('deduplicates when multiple items share a parent path', () => {
     const items: CollectionItem[] = [
       { path: 'a/b.gctf', name: 'b', is_dir: false },

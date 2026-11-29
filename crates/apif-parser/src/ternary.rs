@@ -28,32 +28,24 @@ fn ternary_to_jq_depth(expr: &str, depth: usize) -> String {
     let mut result = String::new();
     let mut paren_depth = 0;
     let mut paren_start = None;
-    let mut in_quotes = false;
-    let mut quote_char = None;
 
-    for (i, c) in expr.char_indices() {
-        match c {
-            '\'' | '"' => {
-                if !in_quotes {
-                    in_quotes = true;
-                    quote_char = Some(c);
-                } else if Some(c) == quote_char {
-                    in_quotes = false;
-                    quote_char = None;
-                }
-            }
-            '(' if !in_quotes => {
+    for item in apif_ast::text_scanner::TextScanner::new(
+        expr,
+        apif_ast::text_scanner::CommentRules::default(),
+    ) {
+        match (item.state, item.ch) {
+            (apif_ast::text_scanner::TextState::InCode, '(') => {
                 if paren_depth == 0 {
-                    paren_start = Some(i);
+                    paren_start = Some(item.position);
                 }
                 paren_depth += 1;
             }
-            ')' if !in_quotes => {
+            (apif_ast::text_scanner::TextState::InCode, ')') => {
                 paren_depth -= 1;
                 if paren_depth == 0
                     && let Some(start) = paren_start
                 {
-                    let content = &expr[start + 1..i];
+                    let content = &expr[start + 1..item.position];
                     let processed = ternary_to_jq_depth(content, depth + 1);
                     result.push('(');
                     result.push_str(&processed);
@@ -66,7 +58,7 @@ fn ternary_to_jq_depth(expr: &str, depth: usize) -> String {
         }
 
         if paren_depth == 0 {
-            result.push(c);
+            result.push(item.ch);
         }
     }
 
@@ -78,76 +70,32 @@ fn ternary_to_jq_depth(expr: &str, depth: usize) -> String {
 }
 
 fn find_top_level_question_mark(expr: &str) -> Option<usize> {
-    let mut in_quotes = false;
-    let mut quote_char = '\0';
-    let mut escaped = false;
-    let mut paren_depth = 0;
-    let mut bracket_depth = 0;
-
-    for (i, c) in expr.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == quote_char {
-                in_quotes = false;
-            }
-            continue;
-        }
-        match c {
-            '\'' | '"' => {
-                in_quotes = true;
-                quote_char = c;
-            }
-            '(' | '{' => paren_depth += 1,
-            ')' | '}' => paren_depth -= 1,
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth -= 1,
-            '?' if paren_depth == 0 && bracket_depth == 0 => {
-                return Some(i);
-            }
-            _ => {}
-        }
-    }
-
-    None
+    apif_ast::text_scanner::TextScanner::new(expr, apif_ast::text_scanner::CommentRules::default())
+        .find(|item| {
+            item.state == apif_ast::text_scanner::TextState::InCode
+                && item.ch == '?'
+                && item.bracket_depth == 0
+        })
+        .map(|item| item.position)
 }
 
 fn find_matching_colon(expr: &str) -> Option<usize> {
-    let mut in_quotes = false;
-    let mut quote_char = '\0';
-    let mut escaped = false;
-    let mut paren_depth = 0;
-    let mut bracket_depth = 0;
     let mut ternary_depth = 0;
 
-    for (i, c) in expr.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == quote_char {
-                in_quotes = false;
-            }
+    for item in apif_ast::text_scanner::TextScanner::new(
+        expr,
+        apif_ast::text_scanner::CommentRules::default(),
+    ) {
+        if item.state != apif_ast::text_scanner::TextState::InCode || item.bracket_depth != 0 {
             continue;
         }
-        match c {
-            '\'' | '"' => {
-                in_quotes = true;
-                quote_char = c;
-            }
-            '(' | '{' => paren_depth += 1,
-            ')' | '}' => paren_depth -= 1,
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth -= 1,
-            '?' if paren_depth == 0 && bracket_depth == 0 => {
+        match item.ch {
+            '?' => {
                 ternary_depth += 1;
             }
-            ':' if paren_depth == 0 && bracket_depth == 0 => {
+            ':' => {
                 if ternary_depth == 0 {
-                    return Some(i);
+                    return Some(item.position);
                 }
                 ternary_depth -= 1;
             }

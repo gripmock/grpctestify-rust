@@ -359,12 +359,37 @@ pub fn load_all_configured_plugins() -> Vec<Arc<dyn Plugin>> {
         .collect()
 }
 
-pub fn load_all_inline_option_keys() -> std::collections::HashSet<String> {
-    load_all_configured_plugins_typed()
-        .into_iter()
-        .filter(|p| p.inline_option)
-        .map(|p| p.name)
-        .collect()
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ConfiguredPluginMetadata {
+    pub plugin_names: std::collections::HashSet<String>,
+    pub optimizer_safe_boolean_names: std::collections::HashSet<String>,
+    pub inline_option_keys: std::collections::HashSet<String>,
+}
+
+pub fn configured_plugin_metadata() -> ConfiguredPluginMetadata {
+    configured_plugin_metadata_from(load_all_configured_plugins_typed())
+}
+
+fn configured_plugin_metadata_from(plugins: Vec<RhaiPlugin>) -> ConfiguredPluginMetadata {
+    let mut metadata = ConfiguredPluginMetadata::default();
+    for plugin in plugins {
+        metadata.plugin_names.insert(plugin.name.clone());
+
+        let signature = plugin.signature();
+        if signature.return_type == TypeInfo::Bool
+            && signature.safe_for_rewrite
+            && signature.deterministic
+            && signature.idempotent
+        {
+            metadata
+                .optimizer_safe_boolean_names
+                .insert(plugin.name.clone());
+        }
+        if plugin.inline_option {
+            metadata.inline_option_keys.insert(plugin.name);
+        }
+    }
+    metadata
 }
 
 fn load_all_configured_plugins_typed() -> Vec<RhaiPlugin> {
@@ -767,5 +792,51 @@ mod tests {
     fn load_rhai_plugins_on_missing_dir_returns_empty() {
         let plugins = load_rhai_plugins(Path::new("/nonexistent/plugin/dir"));
         assert!(plugins.is_empty());
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn configured_plugin_metadata_derives_all_sets_from_one_loaded_plugin_list() {
+        let dir = tempfile::tempdir().unwrap();
+        write_script(
+            dir.path(),
+            "safe.rhai",
+            "/// @returns bool\n/// @pure\nfn safe_check(x) { x > 0 }",
+        );
+        write_script(
+            dir.path(),
+            "unsafe.rhai",
+            "/// @returns bool\nfn unsafe_check(x) { x > 0 }",
+        );
+        write_script(
+            dir.path(),
+            "value.rhai",
+            "/// @returns number\n/// @pure\nfn number_value(x) { x }",
+        );
+        write_script(
+            dir.path(),
+            "option.rhai",
+            "/// @inline_option\nfn option_key(x) { x }",
+        );
+
+        let metadata = configured_plugin_metadata_from(load_rhai_plugins_typed(dir.path()));
+
+        assert_eq!(
+            metadata.plugin_names,
+            std::collections::HashSet::from([
+                "safe_check".to_string(),
+                "unsafe_check".to_string(),
+                "number_value".to_string(),
+                "option_key".to_string(),
+            ])
+        );
+        assert_eq!(
+            metadata.optimizer_safe_boolean_names,
+            std::collections::HashSet::from(["safe_check".to_string()])
+        );
+        assert_eq!(
+            metadata.inline_option_keys,
+            std::collections::HashSet::from(["option_key".to_string()])
+        );
     }
 }

@@ -7,6 +7,7 @@
 use std::io::Write;
 
 use grpctestify::cli::args::CallArgs;
+use grpctestify::execution::runner::{TestExecutionResult, TestExecutionStatus, TestRunner};
 
 #[path = "servers/servers.rs"]
 mod servers;
@@ -46,6 +47,32 @@ fn call_args(file: std::path::PathBuf) -> CallArgs {
     }
 }
 
+async fn run_gctf(address: &str, source: &str) -> TestExecutionResult {
+    let dir = tempfile::tempdir().unwrap();
+    let descriptor = dir.path().join("test_servers.bin");
+    std::fs::File::create(&descriptor)
+        .unwrap()
+        .write_all(TEST_SERVERS_DESCRIPTOR)
+        .unwrap();
+
+    let file = dir.path().join("case.gctf");
+    std::fs::write(
+        &file,
+        format!(
+            "--- ADDRESS ---\n{address}\n\n--- PROTO ---\ndescriptor: {}\n\n{source}",
+            descriptor.display()
+        ),
+    )
+    .unwrap();
+
+    let document = grpctestify::parse_gctf(&file).expect("parse test document");
+    TestRunner::new(false, 10, false, false, false, None)
+        .with_capture_exchange(true)
+        .run_test(&document)
+        .await
+        .expect("run test document")
+}
+
 /// Regression: `call` built its client with `proto_config: None`, so the file's
 /// `PROTO` section was read by `run` and ignored by `call` — the same file
 /// passed one and failed the other with "does not serve reflection".
@@ -73,9 +100,10 @@ async fn call_reads_the_descriptor_the_file_names() {
     )
     .unwrap();
 
-    grpctestify::commands::handle_call(&call_args(file))
+    let exit = grpctestify::commands::handle_call(&call_args(file))
         .await
         .expect("the call reads the descriptor rather than asking the server for one");
+    assert_eq!(exit, std::process::ExitCode::SUCCESS);
 }
 
 /// `--address` outranks the file's own ADDRESS section, the way `--protocol`
@@ -107,9 +135,10 @@ async fn the_address_flag_is_where_the_call_goes() {
     let mut args = call_args(file);
     args.address = Some(address);
 
-    grpctestify::commands::handle_call(&args)
+    let exit = grpctestify::commands::handle_call(&args)
         .await
         .expect("the flag decides where the call goes, not the file");
+    assert_eq!(exit, std::process::ExitCode::SUCCESS);
 }
 
 /// Regression: `{{NAME}}` was documented as coming from the project's active
@@ -233,5 +262,102 @@ async fn a_grpc_address_reads_the_variables_the_http_one_does() {
         ),
         "the address resolved and the call went to the echo server: {:?}",
         result.status
+    );
+}
+
+#[tokio::test]
+async fn the_shared_call_boundary_preserves_unary_rpc_results() {
+    let address = servers::echo::spawn_echo_server_without_reflection().await;
+    let result = run_gctf(
+        &address,
+        "--- ENDPOINT ---\necho.EchoService/SayHello\n\n\
+         --- REQUEST ---\n{\"message\":\"Ada\"}\n\n\
+         --- RESPONSE ---\n{\"message\":\"Hello, Ada!\"}\n",
+    )
+    .await;
+
+    assert_eq!(result.status, TestExecutionStatus::Pass);
+    assert_eq!(
+        result
+            .captured_response
+            .expect("captured response")
+            .messages,
+        vec![serde_json::json!({"message": "Hello, Ada!"})]
+    );
+}
+
+#[tokio::test]
+async fn the_shared_call_boundary_preserves_client_streaming_results() {
+    let address = servers::echo::spawn_echo_server_without_reflection().await;
+    let result = run_gctf(
+        &address,
+        "--- ENDPOINT ---\necho.EchoService/Repeat\n\n\
+         --- REQUEST ---\n{\"message\":\"one\"}\n\n\
+         --- REQUEST ---\n{\"message\":\"two\"}\n\n\
+         --- RESPONSE ---\n{\"total_messages\":2,\"concatenated\":\"one two\"}\n",
+    )
+    .await;
+
+    assert_eq!(result.status, TestExecutionStatus::Pass);
+    assert_eq!(
+        result
+            .captured_response
+            .expect("captured response")
+            .messages,
+        vec![serde_json::json!({"total_messages": 2, "concatenated": "one two"})]
+    );
+}
+
+#[tokio::test]
+async fn the_shared_call_boundary_preserves_server_streaming_order() {
+    let address = servers::echo::spawn_echo_server_without_reflection().await;
+    let result = run_gctf(
+        &address,
+        "--- ENDPOINT ---\necho.EchoService/ServerStream\n\n\
+         --- REQUEST ---\n{\"prefix\":\"item\",\"count\":3}\n\n\
+         --- RESPONSE ---\n{\"index\":0,\"message\":\"item #0\"}\n\n\
+         --- RESPONSE ---\n{\"index\":1,\"message\":\"item #1\"}\n\n\
+         --- RESPONSE ---\n{\"index\":2,\"message\":\"item #2\"}\n",
+    )
+    .await;
+
+    assert_eq!(result.status, TestExecutionStatus::Pass);
+    assert_eq!(
+        result
+            .captured_response
+            .expect("captured response")
+            .messages,
+        vec![
+            serde_json::json!({"message": "item #0"}),
+            serde_json::json!({"index": 1, "message": "item #1"}),
+            serde_json::json!({"index": 2, "message": "item #2"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_shared_call_boundary_preserves_bidirectional_streaming_order() {
+    let address = servers::echo::spawn_echo_server_without_reflection().await;
+    let result = run_gctf(
+        &address,
+        "--- ENDPOINT ---\necho.EchoService/BidiStream\n\n\
+         --- REQUEST ---\n{\"message\":\"first\",\"send_response\":true}\n\n\
+         --- RESPONSE ---\n{\"echo\":\"first\",\"sequence\":0}\n\n\
+         --- REQUEST ---\n{\"message\":\"skip\",\"send_response\":false}\n\n\
+         --- REQUEST ---\n{\"message\":\"second\",\"send_response\":true}\n\n\
+         --- RESPONSE ---\n{\"echo\":\"second\",\"sequence\":1}\n",
+    )
+    .await;
+
+    assert_eq!(result.status, TestExecutionStatus::Pass);
+    assert_eq!(
+        result
+            .captured_response
+            .expect("captured response")
+            .messages,
+        vec![
+            serde_json::json!({"echo": "first"}),
+            serde_json::json!({"echo": "second", "sequence": 1}),
+        ]
     );
 }

@@ -36,43 +36,24 @@ impl Plugin for HeaderExtractPlugin {
     }
 
     fn execute(&self, args: &[Value], context: &PluginContext) -> Result<PluginResult> {
-        if args.is_empty() {
-            return Ok(PluginResult::Assertion(AssertionResult::fail(
-                "@header requires 1 argument: the header name",
-            )));
-        }
-
-        if args.len() > 1 {
-            return Ok(PluginResult::Assertion(AssertionResult::fail(
-                "@header accepts only 1 argument",
-            )));
-        }
-
-        let header_name = match &args[0] {
-            Value::String(name) => name.to_lowercase(),
-            _ => {
-                return Ok(PluginResult::Assertion(AssertionResult::fail(
-                    "@header argument must be a string",
-                )));
+        let header_name = match crate::metadata_name_arg(
+            args,
+            "@header requires 1 argument: the header name",
+            "@header accepts only 1 argument",
+            "@header argument must be a string",
+        ) {
+            Ok(name) => name,
+            Err(message) => {
+                return Ok(PluginResult::Assertion(AssertionResult::fail(message)));
             }
         };
 
-        let headers = match context.headers {
-            Some(h) => h,
-            None => {
-                return Ok(PluginResult::Value(Value::Null));
-            }
-        };
-
-        let value = headers
-            .iter()
-            .find(|(k, _)| k.to_lowercase() == header_name)
-            .map(|(_, v)| v.clone());
-
-        match value {
-            Some(v) => Ok(PluginResult::Value(Value::String(v))),
-            None => Ok(PluginResult::Value(Value::Null)),
-        }
+        Ok(PluginResult::Value(
+            crate::metadata_value(context.headers, header_name)
+                .cloned()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        ))
     }
 }
 
@@ -106,35 +87,19 @@ impl Plugin for HasHeaderPlugin {
     }
 
     fn execute(&self, args: &[Value], context: &PluginContext) -> Result<PluginResult> {
-        if args.is_empty() {
-            return Ok(PluginResult::Assertion(AssertionResult::fail(
-                "@has_header requires 1 argument: the header name",
-            )));
-        }
-
-        if args.len() > 1 {
-            return Ok(PluginResult::Assertion(AssertionResult::fail(
-                "@has_header accepts only 1 argument",
-            )));
-        }
-
-        let header_name = match &args[0] {
-            Value::String(name) => name.to_lowercase(),
-            _ => {
-                return Ok(PluginResult::Assertion(AssertionResult::fail(
-                    "@has_header argument must be a string",
-                )));
+        let header_name = match crate::metadata_name_arg(
+            args,
+            "@has_header requires 1 argument: the header name",
+            "@has_header accepts only 1 argument",
+            "@has_header argument must be a string",
+        ) {
+            Ok(name) => name,
+            Err(message) => {
+                return Ok(PluginResult::Assertion(AssertionResult::fail(message)));
             }
         };
 
-        let headers = match context.headers {
-            Some(h) => h,
-            None => {
-                return Ok(PluginResult::Value(Value::Bool(false)));
-            }
-        };
-
-        let exists = headers.iter().any(|(k, _)| k.to_lowercase() == header_name);
+        let exists = crate::metadata_value(context.headers, header_name).is_some();
 
         Ok(PluginResult::Value(Value::Bool(exists)))
     }
@@ -229,10 +194,14 @@ mod tests {
 
         let result = plugin.execute(&[], &context).unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@header requires 1 argument: the header name"
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[test]
@@ -250,10 +219,14 @@ mod tests {
             )
             .unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@header accepts only 1 argument"
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[test]
@@ -265,10 +238,14 @@ mod tests {
             .execute(&[Value::Number(123.into())], &context)
             .unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@header argument must be a string"
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[test]
@@ -361,6 +338,23 @@ mod tests {
     }
 
     #[test]
+    fn has_header_plugin_no_args() {
+        let plugin = HasHeaderPlugin;
+        let context = create_context_with_headers();
+
+        let result = plugin.execute(&[], &context).unwrap();
+
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@has_header requires 1 argument: the header name"
+            ),
+            "got: {result:?}"
+        );
+    }
+
+    #[test]
     fn has_header_plugin_name() {
         let plugin = HasHeaderPlugin;
         assert_eq!(plugin.name(), "has_header");
@@ -387,10 +381,14 @@ mod tests {
             )
             .unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@has_header accepts only 1 argument"
+            ),
+            "got: {result:?}"
+        );
     }
 
     #[test]
@@ -402,9 +400,24 @@ mod tests {
             .execute(&[Value::Number(123.into())], &context)
             .unwrap();
 
-        assert!(matches!(
-            result,
-            PluginResult::Assertion(AssertionResult::Fail { .. })
-        ));
+        assert!(
+            matches!(
+                &result,
+                PluginResult::Assertion(AssertionResult::Fail { message, .. })
+                    if message == "@has_header argument must be a string"
+            ),
+            "got: {result:?}"
+        );
+    }
+
+    #[test]
+    fn header_plugin_signatures_remain_distinct() {
+        let extract = HeaderExtractPlugin.signature();
+        let presence = HasHeaderPlugin.signature();
+
+        assert_eq!(extract.return_type, TypeInfo::String);
+        assert!(!extract.safe_for_rewrite);
+        assert_eq!(presence.return_type, TypeInfo::Bool);
+        assert!(presence.safe_for_rewrite);
     }
 }

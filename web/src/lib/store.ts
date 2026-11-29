@@ -57,7 +57,7 @@ let reflectSeq = 0;
 let openSeq = 0;
 const REFLECT_TIMEOUT_MS = 30_000;
 
-const EMPTY_REQUEST = { endpoint: '', headers: {}, bodies: DEFAULT_BODIES };
+const EMPTY_REQUEST = { endpoint: '', headers: {}, bodies: DEFAULT_BODIES, options: {} };
 
 function bodiesFor(
   path: string | null | undefined,
@@ -107,7 +107,7 @@ function saveBrowserEnvs(browser: Environment[]) {
 const STORAGE_KEY = 'grpctestify-history';
 const TOTALS_KEY = 'grpctestify-totals';
 const MAX_STORAGE_BYTES = 4_000_000;
-const MAX_TABS = 50;
+export const MAX_TABS = 50;
 
 function defaultTab(): Tab {
   const tId = id();
@@ -129,6 +129,7 @@ function defaultTab(): Tab {
     addressTouched: false,
     protocolTouched: false,
     runMode: 'execute',
+    options: {},
   };
 }
 
@@ -166,6 +167,7 @@ function snapshot(state: PlayStore, tabId: string, overrides?: Partial<Tab>): Ta
     address: overrides?.address ?? (state.addressTouched ? state.address : undefined),
     protocolTouched: overrides?.protocolTouched ?? state.protocolTouched,
     runMode: overrides?.runMode ?? state.runMode,
+    options: overrides?.options ?? state.request.options ?? existing?.options ?? existing?.collectionParsed?.options ?? {},
     ...overrides,
   };
 }
@@ -678,7 +680,12 @@ async function fetchCollection(path: string): Promise<CollectionRead | null> {
 
 function loadTab(tab: Tab) {
   return {
-    request: { endpoint: tab.endpoint, headers: tab.headers, bodies: tab.bodies },
+    request: {
+      endpoint: tab.endpoint,
+      headers: tab.headers,
+      bodies: tab.bodies,
+      options: tab.options ?? tab.collectionParsed?.options ?? {},
+    },
     response: tab.response,
     requestTab: tab.requestTab,
     gctfTab: tab.gctfTab,
@@ -711,6 +718,7 @@ export function serializeTab(t: Tab): StoredTab {
     ...(unsaved ? { r: t.rawContent! } : {}),
     ...(t.runMode === 'run' ? { m: 'run' as const } : {}),
     ...(!t.collectionPath && t.addressTouched && t.address ? { d: t.address } : {}),
+    ...(t.options && Object.keys(t.options).length > 0 ? { o: t.options } : {}),
   };
 }
 
@@ -737,6 +745,7 @@ export function deserializeTab(s: StoredTab): Tab {
     rawContent: s.r ?? null,
     rawOriginal: null,
     runMode: s.m === 'run' ? 'run' : 'execute',
+    options: s.o ?? {},
     ...(s.d ? { address: s.d, addressTouched: true } : {}),
   };
 }
@@ -882,7 +891,7 @@ function parsedOrShell(st: PlayStore): CollectionParsed {
     endpoint: st.request.endpoint, address: st.address, headers: st.request.headers,
     bodies: st.request.bodies, asserts: [], extracts: {},
     meta_name: null, meta_tags: [], meta_owner: null, meta_summary: null, meta_links: [],
-    tls: {}, options: {}, bench: {}, proto: {}, dataset: [], attributes: [],
+    tls: {}, options: st.request.options ?? {}, bench: {}, proto: {}, dataset: [], attributes: [],
     expect_responses: [], expect_error: null,
   };
 }
@@ -892,14 +901,31 @@ function blankExpect(): ExpectMessage {
 }
 
 function withParsed(st: PlayStore, next: CollectionParsed) {
-  const tabs = st.tabs.map(t => t.id === st.activeTabId ? { ...t, collectionParsed: next } : t);
-  return { tabs, collectionParsed: next };
+  const tabs = st.tabs.map(t => t.id === st.activeTabId
+    ? { ...t, collectionParsed: next, options: next.options }
+    : t);
+  return {
+    tabs,
+    collectionParsed: next,
+    request: { ...st.request, options: next.options },
+  };
 }
 
 export type SavePayloadSource = Pick<
   PlayStore,
   'collectionParsed' | 'protocol' | 'protocolTouched' | 'request' | 'address' | 'addressTouched'
 >;
+
+export function savePayloadSource(s: SavePayloadSource): SavePayloadSource {
+  return {
+    collectionParsed: s.collectionParsed,
+    protocol: s.protocol,
+    request: s.request,
+    address: s.address,
+    addressTouched: s.addressTouched,
+    protocolTouched: s.protocolTouched,
+  };
+}
 
 export function structuredSave(st: SavePayloadSource) {
   const p = st.collectionParsed;
@@ -1108,7 +1134,12 @@ export const useStore = create<PlayStore>((set, get) => ({
   rawError: null,
   parseError: null,
   staleOnDisk: false,
-  request: initTab ? { endpoint: initTab.endpoint, headers: initTab.headers, bodies: initTab.bodies } : { ...EMPTY_REQUEST },
+    request: initTab ? {
+      endpoint: initTab.endpoint,
+      headers: initTab.headers,
+      bodies: initTab.bodies,
+      options: initTab.options ?? initTab.collectionParsed?.options ?? {},
+    } : { ...EMPTY_REQUEST },
   requestTab: initTab?.rawContent ? 'source' : 'body',
   gctfTab: 'request',
   response: null,
@@ -1405,7 +1436,10 @@ export const useStore = create<PlayStore>((set, get) => ({
       return;
     }
     stopFollowing?.();
-    set({ runJobId: job.id, lastReports: { jobId: job.id, files: [] } });
+    set({
+      runJobId: job.id,
+      lastReports: { jobId: job.id, files: [] },
+    });
     stopFollowing = follow(job.id, set, get);
   },
 
@@ -1633,6 +1667,28 @@ export const useStore = create<PlayStore>((set, get) => ({
       ...loadTab(newTab),
     });
     return newTab.id;
+  },
+
+  addTabs: (configs) => {
+    const state = get();
+    if (state.tabs.length + configs.length > MAX_TABS) return false;
+    if (configs.length === 0) return true;
+
+    const active = state.activeTabId ? snapshot(state, state.activeTabId) : null;
+    const existing = active
+      ? state.tabs.map(tab => tab.id === active.id ? active : tab)
+      : state.tabs;
+    const added = configs.map(config => ({
+      ...defaultTab(),
+      ...config,
+      id: id(),
+      response: null,
+    }));
+    const tabs = [...existing, ...added];
+    const last = added[added.length - 1];
+    saveTabsToStorage(tabs, last.id);
+    set({ tabs, activeTabId: last.id, ...loadTab(last) });
+    return true;
   },
 
   moveTab: (from, to) => set(s => {
@@ -2097,6 +2153,7 @@ export const useStore = create<PlayStore>((set, get) => ({
       url,
       headers: filled.headers,
       body: filled.bodies.find(b => b.trim()) ?? '',
+      options: st.request.options,
     });
   },
 
@@ -2238,6 +2295,7 @@ export const useStore = create<PlayStore>((set, get) => ({
             : undefined,
           session_id: st.sessionId || undefined,
           timeout_seconds: st.requestTimeoutMs > 0 ? Math.max(1, Math.ceil(st.requestTimeoutMs / 1000)) : undefined,
+          options: st.request.options,
         }),
         signal,
       });
@@ -2256,7 +2314,11 @@ export const useStore = create<PlayStore>((set, get) => ({
       let data: any;
       try { data = JSON.parse(said); } catch {
         const errResult: CallResult = { status: 'error', statusCode: null, messages: [], headers: {}, trailers: {}, error: said.trim() || `Server returned ${res.status} ${res.statusText}`, durationMs: Math.round(performance.now() - start) };
-        const errEntry: HistoryEntry = { id: id(), timestamp: now(), endpoint: st.request.endpoint, bodies: st.request.bodies, headers: st.request.headers, response: errResult };
+        const errEntry: HistoryEntry = {
+          id: id(), timestamp: now(), endpoint: st.request.endpoint,
+          bodies: st.request.bodies, headers: st.request.headers, response: errResult,
+          options: st.request.options,
+        };
         historyCache.put(errEntry.id, errEntry);
         saveHistoryToStorage();
         const totalError = get().totalError + 1;
@@ -2292,6 +2354,7 @@ export const useStore = create<PlayStore>((set, get) => ({
       const entry: HistoryEntry = {
         id: id(), timestamp: now(), endpoint: st.request.endpoint,
         bodies: st.request.bodies, headers: st.request.headers, response: result,
+        options: st.request.options,
         ...(resolvedVars.length > 0 ? { resolved: resolvedVars } : {}),
         ...(workspacePath ? { collectionPath: workspacePath } : {}),
         ...((st.collectionParsed?.dataset?.length ?? 0) > 0
@@ -2324,7 +2387,11 @@ export const useStore = create<PlayStore>((set, get) => ({
         return;
       }
       const errResult: CallResult = { status: 'error', statusCode: null, messages: [], headers: {}, trailers: {}, error: err?.message || String(err), durationMs: Math.round(performance.now() - start) };
-      const errEntry: HistoryEntry = { id: id(), timestamp: now(), endpoint: st.request.endpoint, bodies: st.request.bodies, headers: st.request.headers, response: errResult };
+      const errEntry: HistoryEntry = {
+        id: id(), timestamp: now(), endpoint: st.request.endpoint,
+        bodies: st.request.bodies, headers: st.request.headers, response: errResult,
+        options: st.request.options,
+      };
       historyCache.put(errEntry.id, errEntry);
       saveHistoryToStorage();
       const totalError = get().totalError + 1;
@@ -2697,7 +2764,16 @@ export const useStore = create<PlayStore>((set, get) => ({
 
   setSectionKv: (section, kv) => {
     const st = get();
-    set(withParsed(st, { ...parsedOrShell(st), [section]: kv }));
+    const parsed = { ...parsedOrShell(st), [section]: kv };
+    const tabs = st.tabs.map(t => t.id === st.activeTabId
+      ? { ...t, collectionParsed: parsed, ...(section === 'options' ? { options: kv } : {}) }
+      : t);
+    if (section === 'options') {
+      saveTabsToStorage(tabs, st.activeTabId);
+      set({ ...withParsed(st, parsed), tabs, request: { ...st.request, options: kv } });
+    } else {
+      set(withParsed(st, parsed));
+    }
   },
 
   setMetaField: (field, value) => {
@@ -3048,6 +3124,7 @@ export const useStore = create<PlayStore>((set, get) => ({
       headers: entry.headers,
       bodies: entry.bodies,
       response: entry.response,
+      options: entry.options ?? {},
       originHistoryId: entry.id,
       isPreview: !pin,
     };

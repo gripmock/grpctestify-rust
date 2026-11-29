@@ -167,6 +167,13 @@ fn family_of(name: &str) -> String {
     apif_ast::Family::of(name).ext().to_string()
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestStepResult {
+    pub address: Option<String>,
+    pub duration_ms: u64,
+    pub passed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TestResult {
     pub name: String,
@@ -186,6 +193,8 @@ pub struct TestResult {
     pub retried: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub document_durations_ms: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<TestStepResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_params: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "ConfigSummary::is_empty")]
@@ -212,6 +221,7 @@ impl TestResult {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         }
@@ -237,6 +247,7 @@ impl TestResult {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         }
@@ -262,6 +273,7 @@ impl TestResult {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         }
@@ -288,6 +300,7 @@ impl TestResult {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         }
@@ -314,6 +327,12 @@ impl TestResult {
     #[must_use]
     pub fn with_document_durations(mut self, document_durations_ms: Vec<u64>) -> Self {
         self.document_durations_ms = document_durations_ms;
+        self
+    }
+
+    #[must_use]
+    pub fn with_steps(mut self, steps: Vec<TestStepResult>) -> Self {
+        self.steps = steps;
         self
     }
 

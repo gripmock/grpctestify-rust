@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import { useStore } from '../../lib/store';
 import { familyOf } from '../../lib/tree';
 import { useToast } from 'luvo/ui/useToast';
-import { bytesToBase64, protoKindOf, refusalFor } from '../../lib/proto-files';
+import { protoKindOf, refusalFor, uploadProto } from '../../lib/proto-files';
 import { summariseDrop, type DropOutcome } from '../../lib/drop-summary';
+import { importRequestFile, isRequestFileName } from '../../lib/request-file-import';
 
 export function FileDrop() {
   const [over, setOver] = useState(false);
@@ -15,23 +16,29 @@ export function FileDrop() {
     for (const file of files) {
       const kind = protoKindOf(file.name);
       if (kind) {
-        const body = kind === 'descriptor'
-          ? {
-              filename: file.name,
-              encoding: 'base64',
-              content: bytesToBase64(new Uint8Array(await file.arrayBuffer())),
-            }
-          : { filename: file.name, content: await file.text() };
-        const res = await fetch('/api/proto-upload', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
+        const res = await uploadProto(file, kind);
         if (res.ok) {
           outcomes.push({ kind: 'schema', name: file.name });
           refreshCollections();
         } else {
           outcomes.push({ kind: 'refused', name: file.name, reason: (await res.text()).trim() });
+        }
+        continue;
+      }
+
+      if (isRequestFileName(file.name)) {
+        try {
+          const imported = await importRequestFile(file);
+          outcomes.push({ kind: 'opened', name: file.name });
+          if (imported.warnings.length > 0) {
+            toast.info(`${file.name}: ${imported.warnings.join(' · ')}`);
+          }
+        } catch (error) {
+          outcomes.push({
+            kind: 'refused',
+            name: file.name,
+            reason: error instanceof Error ? error.message : String(error),
+          });
         }
         continue;
       }
@@ -86,8 +93,8 @@ export function FileDrop() {
   return (
     <div className="file-drop">
       <div className="drop">
-        <span>drop a .gctf, a .httf, a .proto or a descriptor set here</span>
-        <span className="muted">a test file opens as a tab · a schema joins the collections</span>
+        <span>drop a .gctf, .httf, .http, .rest, .proto or descriptor set here</span>
+        <span className="muted">request files open as editable tabs · schemas join the collections</span>
       </div>
     </div>
   );

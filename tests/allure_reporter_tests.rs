@@ -23,6 +23,7 @@ fn allure_reporter_passing_test() {
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     };
@@ -117,6 +118,7 @@ fn allure_reporter_mixed_results() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -140,6 +142,7 @@ fn allure_reporter_mixed_results() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -180,6 +183,7 @@ fn allure_reporter_labels_present() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -229,6 +233,7 @@ fn allure_reporter_test_name_from_path() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -270,6 +275,7 @@ fn allure_reporter_timestamps() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -314,6 +320,7 @@ fn allure_reporter_tags_and_owner_labels() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -364,7 +371,6 @@ tasktracker.TaskService/GetTask
 "#,
     )
     .expect("write gctf");
-
     reporter.on_test_end(
         test_file.to_string_lossy().as_ref(),
         &TestResult {
@@ -380,6 +386,7 @@ tasktracker.TaskService/GetTask
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -426,8 +433,8 @@ fn allure_reporter_runtime_parameters_present() {
         r#"--- OPTIONS ---
 timeout: 15
 retry: 2
-retry-delay: 0.3
-no-retry: false
+retry_delay: 0.3
+no_retry: false
 compression: gzip
 
 --- ENDPOINT ---
@@ -441,6 +448,7 @@ tasktracker.TaskService/GetTask
 "#,
     )
     .expect("write gctf");
+    grpctestify::parser::parse_gctf(&test_file).expect("runtime-parameter fixture parses");
 
     reporter.on_test_end(
         test_file.to_string_lossy().as_ref(),
@@ -457,6 +465,7 @@ tasktracker.TaskService/GetTask
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -517,6 +526,7 @@ fn allure_reporter_row_params_present() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: vec![
                 ("id".to_string(), "1".to_string()),
                 ("user".to_string(), "alice".to_string()),
@@ -571,6 +581,7 @@ fn allure_reporter_display_name_from_meta() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -612,6 +623,7 @@ fn allure_reporter_description_and_links_from_meta() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -639,7 +651,7 @@ fn allure_reporter_description_and_links_from_meta() {
 }
 
 #[test]
-fn allure_reporter_no_description_or_links_when_meta_empty() {
+fn allure_reporter_omits_optional_fields_without_meta_or_exchange() {
     let temp_dir = tempfile::TempDir::new().expect("Failed to create temp dir");
     let reporter = AllureReporter::new(temp_dir.path().to_path_buf());
 
@@ -658,6 +670,7 @@ fn allure_reporter_no_description_or_links_when_meta_empty() {
             exchange: None,
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -666,11 +679,19 @@ fn allure_reporter_no_description_or_links_when_meta_empty() {
     let mut found = false;
     for entry in std::fs::read_dir(temp_dir.path()).unwrap() {
         let entry = entry.unwrap();
-        if entry.path().extension().is_some_and(|ext| ext == "json") {
-            let content = std::fs::read_to_string(entry.path()).unwrap();
+        let path = entry.path();
+        assert!(
+            !path
+                .to_string_lossy()
+                .ends_with("-exchange-attachment.json"),
+            "no attachment file should be written when exchange is None"
+        );
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let content = std::fs::read_to_string(path).unwrap();
             let json: serde_json::Value = serde_json::from_str(&content).unwrap();
             assert!(json.get("description").is_none());
             assert!(json.get("links").is_none());
+            assert!(json.get("attachments").is_none());
             found = true;
         }
     }
@@ -705,6 +726,7 @@ fn allure_reporter_writes_exchange_attachment() {
             exchange: Some(exchange),
             retried: false,
             document_durations_ms: Vec::new(),
+            steps: Vec::new(),
             row_params: Vec::new(),
             config_summary: ConfigSummary::default(),
         },
@@ -759,50 +781,6 @@ fn allure_reporter_writes_exchange_attachment() {
     assert_eq!(attachment_content["truncated"], false);
 }
 
-#[test]
-fn allure_reporter_no_attachment_when_exchange_absent() {
-    let temp_dir = tempfile::TempDir::new().expect("Failed to create temp dir");
-    let reporter = AllureReporter::new(temp_dir.path().to_path_buf());
-
-    reporter.on_test_end(
-        "test.gctf",
-        &TestResult {
-            name: "test.gctf".to_string(),
-            family: "gctf".to_string(),
-            status: TestStatus::Pass,
-            duration_ms: 10,
-            call_duration_ms: None,
-            error_message: None,
-            execution_time: 1700000000,
-            meta: TestMeta::default(),
-            assertions: Vec::new(),
-            exchange: None,
-            retried: false,
-            document_durations_ms: Vec::new(),
-            row_params: Vec::new(),
-            config_summary: ConfigSummary::default(),
-        },
-    );
-
-    let mut found = false;
-    for entry in std::fs::read_dir(temp_dir.path()).unwrap() {
-        let path = entry.unwrap().path();
-        assert!(
-            !path
-                .to_string_lossy()
-                .ends_with("-exchange-attachment.json"),
-            "no attachment file should be written when exchange is None"
-        );
-        if path.to_string_lossy().ends_with("-result.json") {
-            let json: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert!(json.get("attachments").is_none());
-            found = true;
-        }
-    }
-    assert!(found, "expected a result json file to be written");
-}
-
 /// The step this report shows for a call is named after the call the file
 /// made: a suite with `.httf` files in it named every one of them `gRPC call`.
 #[test]
@@ -823,6 +801,7 @@ fn an_http_test_reports_an_http_call_step() {
         exchange: None,
         retried: false,
         document_durations_ms: Vec::new(),
+        steps: Vec::new(),
         row_params: Vec::new(),
         config_summary: ConfigSummary::default(),
     };

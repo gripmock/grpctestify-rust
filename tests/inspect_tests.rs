@@ -49,6 +49,65 @@ fn inspect_json_does_not_duplicate_diagnostics_across_a_chain() {
     assert!(messages.iter().any(|m| m.contains("totally_made_up2")));
 }
 
+#[test]
+fn inspect_and_explain_report_the_same_resolved_bench_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bench.gctf");
+    std::fs::write(
+        &file,
+        "--- BENCH ---\nmode: fixed\nconcurrency: 4\nrequests: 10\n\n--- ENDPOINT ---\ntest.Service/Method\n\n--- REQUEST ---\n{}\n\n--- RESPONSE ---\n{}\n",
+    )
+    .unwrap();
+
+    let inspect = support::cli_command()
+        .args(["inspect", &file.to_string_lossy(), "--format", "json"])
+        .output()
+        .expect("failed to run inspect");
+    let inspect_json = support::parse_json_stdout(&inspect);
+
+    let explain = support::cli_command()
+        .args(["explain", &file.to_string_lossy(), "--format", "json"])
+        .output()
+        .expect("failed to run explain");
+    let explain_json = support::parse_json_stdout(&explain);
+
+    assert_eq!(
+        inspect_json["bench_resolved"], explain_json["bench_resolved"],
+        "inspect and explain must expose the same resolved bench options"
+    );
+    assert_eq!(
+        inspect_json["bench_resolved"][0],
+        serde_json::json!({"key": "concurrency", "value": "4", "source": "bench_section"})
+    );
+}
+
+#[test]
+fn inspect_and_check_reject_deprecated_headers_consistently() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("deprecated.gctf");
+    std::fs::write(
+        &file,
+        "--- ENDPOINT ---\ntest.Service/Method\n\n--- HEADERS ---\nx-test: value\n\n--- REQUEST ---\n{}\n\n--- RESPONSE ---\n{}\n",
+    )
+    .unwrap();
+
+    let check = support::cli_command()
+        .args(["check", "--format", "json", &file.to_string_lossy()])
+        .output()
+        .expect("failed to run check");
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stdout).contains("Unknown section type: HEADERS"));
+
+    let inspect = support::cli_command()
+        .args(["inspect", &file.to_string_lossy(), "--format", "json"])
+        .output()
+        .expect("failed to run inspect");
+    assert!(
+        String::from_utf8_lossy(&inspect.stderr)
+            .contains("HEADERS is no longer accepted; use REQUEST_HEADERS")
+    );
+}
+
 /// Test inspect returns correct section count
 #[test]
 fn inspect_section_count() {

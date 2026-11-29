@@ -1,5 +1,5 @@
 use super::Reporter;
-use crate::{tool_name, tool_version};
+use crate::{ReportView, tool_name, tool_version};
 use anyhow::{Context, Result};
 use apif_state::TestResults;
 use serde::Serialize;
@@ -26,13 +26,13 @@ struct YamlReportContext {
 #[derive(Serialize)]
 struct YamlReport<'a> {
     #[serde(flatten)]
-    results: &'a TestResults,
+    report: ReportView<'a>,
     report_context: YamlReportContext,
 }
 
 impl Reporter for YamlReporter {
     fn on_suite_end(&self, results: &TestResults) -> Result<()> {
-        let file = File::create(&self.output_path).with_context(|| {
+        let mut file = File::create(&self.output_path).with_context(|| {
             format!(
                 "Failed to create YAML report file: {}",
                 self.output_path.display()
@@ -40,7 +40,7 @@ impl Reporter for YamlReporter {
         })?;
 
         let report = YamlReport {
-            results,
+            report: ReportView::from_results(results),
             report_context: YamlReportContext {
                 tool: tool_name().to_string(),
                 version: tool_version().to_string(),
@@ -48,7 +48,7 @@ impl Reporter for YamlReporter {
             },
         };
 
-        serde_yaml_ng::to_writer(file, &report)
+        yaml_serde::to_writer(&mut file, &report)
             .context("Failed to serialize test results to YAML")?;
 
         Ok(())
@@ -78,5 +78,39 @@ mod tests {
         reporter.on_test_end("test1", &pass);
         let results = apif_state::TestResults::new();
         assert!(reporter.on_suite_end(&results).is_ok());
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn yaml_report_declares_its_schema_and_serializes_shared_details() {
+        use apif_state::{TestMeta, TestResult};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.yaml");
+        let reporter = YamlReporter::new(path.clone());
+        let mut results = TestResults::new();
+        results.add(TestResult::pass_with_meta(
+            "sample.gctf",
+            10,
+            None,
+            TestMeta {
+                name: Some("sample".into()),
+                ..Default::default()
+            },
+        ));
+        reporter.on_suite_end(&results).unwrap();
+
+        let content = std::fs::read_to_string(path).unwrap();
+        let report: serde_json::Value = yaml_serde::from_str(&content).unwrap();
+        assert_eq!(report["format"].as_str(), Some(crate::REPORT_FORMAT));
+        assert_eq!(
+            report["schema_version"].as_u64(),
+            Some(crate::REPORT_SCHEMA_VERSION.into())
+        );
+        assert_eq!(report["summary"]["total"].as_u64(), Some(1));
+        assert_eq!(
+            report["tests"][0]["metadata"]["name"].as_str(),
+            Some("sample")
+        );
     }
 }

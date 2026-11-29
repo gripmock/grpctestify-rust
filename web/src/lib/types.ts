@@ -39,6 +39,7 @@ export interface RequestConfig {
   endpoint: string;
   headers: Record<string, string>;
   bodies: string[];
+  options?: Record<string, string>;
 }
 
 export interface BenchMetricRow {
@@ -102,6 +103,7 @@ export interface HistoryEntry {
   checks?: { passed: number; total: number };
   collectionPath?: string;
   datasetRow?: number;
+  options?: Record<string, string>;
 }
 
 export interface Connection {
@@ -162,11 +164,6 @@ export interface ReflectionMethod {
 
 export interface ReflectResponse {
   services?: ServiceInfo[];
-  error?: string | null;
-}
-
-export interface ProtoSourceResponse {
-  source?: string | null;
   error?: string | null;
 }
 
@@ -335,6 +332,7 @@ export interface Tab {
   addressTouched?: boolean;
   address?: string;
   runMode?: RunMode;
+  options?: Record<string, string>;
 }
 
 export interface GctfDiagnosticPosition {
@@ -361,6 +359,7 @@ export interface StoredTab {
   r?: string;
   m?: 'run';
   d?: string;
+  o?: Record<string, string>;
 }
 
 export interface TabsStorage {
@@ -628,6 +627,7 @@ export interface PlayStore {
   refreshCollections: () => Promise<void>;
 
   addTab: (config?: Partial<Omit<Tab, 'id'>>) => string | null;
+  addTabs: (configs: Partial<Omit<Tab, 'id'>>[]) => boolean;
   moveTab: (from: number, to: number) => void;
   removeTab: (id: string) => void;
   setActiveTab: (id: string) => void;

@@ -12,8 +12,12 @@
 //! `.gctf` in the repo, a section that the strict parser accepts must come out
 //! of the recovering parser with the same content.
 
+use grpctestify::parser::ast::SectionType;
 use grpctestify::parser::ast::{GctfDocument, SectionContent};
 use grpctestify::parser::{parse_content_with_recovery, parse_gctf_from_str};
+
+#[path = "support/mod.rs"]
+mod support;
 
 fn corpus() -> Vec<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -71,6 +75,97 @@ fn flatten(doc: &GctfDocument) -> Vec<(String, SectionContent)> {
         current = d.next_document.as_deref();
     }
     out
+}
+
+fn parser_outcome(source: &str, label: &str) -> String {
+    let strict = if parse_gctf_from_str(source, label).is_ok() {
+        "ok"
+    } else {
+        "error"
+    };
+    let recovery = parse_content_with_recovery(source, label);
+    let diagnostics = recovery
+        .diagnostics
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let severity = match diagnostic.severity {
+                grpctestify::diagnostics::DiagnosticSeverity::Error => "error",
+                grpctestify::diagnostics::DiagnosticSeverity::Warning => "warning",
+                grpctestify::diagnostics::DiagnosticSeverity::Information => "info",
+                grpctestify::diagnostics::DiagnosticSeverity::Hint => "hint",
+            };
+            format!("{severity}:{}", diagnostic.code.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let recovery = if diagnostics.is_empty() {
+        "ok".to_string()
+    } else {
+        diagnostics
+    };
+    format!("strict={strict}; recovery={recovery}")
+}
+
+#[test]
+fn parser_entrypoints_are_characterized_for_every_section_type() {
+    let cases = [
+        (SectionType::Address, "localhost:4770", "#[broken(]"),
+        (SectionType::Endpoint, "demo.Service/Call", "#[broken(]"),
+        (SectionType::Request, "{\"name\":\"Ada\"}", "{"),
+        (SectionType::Response, "{\"ok\":true}", "{\"ok\":"),
+        (
+            SectionType::Error,
+            "{\"code\":5,\"message\":\"missing\"}",
+            "{",
+        ),
+        (
+            SectionType::RequestHeaders,
+            "x-test: value",
+            "x-test: one\nx-test: two",
+        ),
+        (SectionType::Asserts, "@is_empty(.name)", "#[broken(]"),
+        (
+            SectionType::Proto,
+            "files: proto/service.proto",
+            "files: one.proto\nfiles: two.proto",
+        ),
+        (SectionType::Tls, "ca: ca.pem", "ca: one.pem\nca: two.pem"),
+        (
+            SectionType::Options,
+            "timeout: 5",
+            "timeout: 5\ntimeout: 10",
+        ),
+        (
+            SectionType::Extract,
+            "user_id = .id",
+            "user_id = .id\nuser_id = .other",
+        ),
+        (SectionType::Meta, "name: Example", "name: ["),
+        (SectionType::Bench, "duration: 1s", "#[broken(]"),
+        (SectionType::Dataset, "- id: 1", "- 1"),
+    ];
+    let mut output = String::new();
+
+    for (section, valid, malformed) in cases {
+        for (label, body, malformed_attribute) in [
+            ("valid", valid, false),
+            ("malformed", malformed, malformed == "#[broken(]"),
+        ] {
+            let prefix = if malformed_attribute {
+                "#[broken(]\n"
+            } else {
+                ""
+            };
+            let body = if malformed_attribute { valid } else { body };
+            let source = format!("{prefix}--- {} ---\n{body}\n", section.as_str());
+            let name = format!("{}.gctf", section.as_str().to_lowercase());
+            let result = parser_outcome(&source, &name);
+            output.push_str(&format!("{} {label}: {result}\n", section.as_str()));
+        }
+    }
+
+    support::assert_golden("parser_entrypoints.golden", &output);
 }
 
 #[test]

@@ -229,7 +229,7 @@ mod tests {
 {"region":"{{regions.name}}","rid":"{{pvz.region_id}}"}
 "#,
         );
-        let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(
+        let defs: Vec<SourceDefinition> = yaml_serde::from_str(
             r#"
 - name: pvz
   file: data/pvz.csv

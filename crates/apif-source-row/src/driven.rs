@@ -31,7 +31,9 @@ fn resolve_dimension_budget() -> u64 {
         return bytes;
     }
 
-    let mut sys = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
+    let Ok(mut sys) = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing()) else {
+        return MIN_DIMENSION_MEMORY_BUDGET;
+    };
     sys.refresh_memory();
     let available = sys.available_memory();
 
@@ -867,7 +869,7 @@ fn load_or_build_index_with_key(
         .with_context(|| format!("failed to open source for indexing: {}", def.file))?;
 
     let mut index = SourceIndex::new(key_col);
-    let header_line = read_first_line(&source_path)?;
+    let header_line = crate::read_first_line(&source_path)?;
     let mut byte_offset = header_line.len() as u64;
     let mut row_count = 0u64;
 
@@ -906,15 +908,6 @@ fn is_corruption_error(e: &anyhow::Error) -> bool {
         || msg.contains("invalid index file")
 }
 
-fn read_first_line(path: &Path) -> Result<String> {
-    use std::io::{BufRead, BufReader};
-    let file = std::fs::File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    Ok(line)
-}
-
 fn estimate_row_size(row: &SourceRow) -> u32 {
     let mut size = 0u32;
     for val in row.values() {
@@ -940,6 +933,37 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     #[cfg(not(miri))]
+    fn indexed_dimension_handles_empty_and_crlf_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        create_temp_csv(dir, "empty.csv", "");
+        create_temp_csv(dir, "crlf.csv", "id,name\r\nR01,Moscow\r\n");
+        let doc_path = dir.join("test.gctf");
+        std::fs::write(&doc_path, "").unwrap();
+
+        let empty_def: SourceDefinition =
+            yaml_serde::from_str("file: empty.csv\nname: empty\nindexed_by: [id]\n").unwrap();
+        let empty_path = FileUtils::resolve_relative_path(&doc_path, &empty_def.file);
+        assert!(
+            load_dimension_source(&empty_def, &doc_path, &empty_path, "id")
+                .err()
+                .is_some_and(|error| format!("{error:#}").contains("header required"))
+        );
+
+        let crlf_def: SourceDefinition =
+            yaml_serde::from_str("file: crlf.csv\nname: crlf\nindexed_by: [id]\n").unwrap();
+        let crlf_path = FileUtils::resolve_relative_path(&doc_path, &crlf_def.file);
+        let crlf = load_dimension_source(&crlf_def, &doc_path, &crlf_path, "id").unwrap();
+        let row = crlf
+            .lookup_row("R01")
+            .unwrap()
+            .expect("row should be indexed");
+        assert_eq!(row.get("name"), Some("Moscow"));
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    #[cfg(not(miri))]
     fn an_indexed_dimension_applies_its_filter_like_an_in_memory_one() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -948,7 +972,7 @@ mod tests {
             "pvz.csv",
             "id,status\nP1,active\nP2,closed\nP3,active\n",
         );
-        let def: SourceDefinition = serde_yaml_ng::from_str(
+        let def: SourceDefinition = yaml_serde::from_str(
             "file: pvz.csv\nname: pvz\nindexed_by: [id]\nfilter:\n  - field: status\n    equals: active\n",
         )
         .unwrap();
@@ -975,8 +999,7 @@ mod tests {
         let dir = tmp.path();
         create_temp_csv(dir, "regions.tsv", "id\tname\nR01\tMoscow, RU\n");
         let def: SourceDefinition =
-            serde_yaml_ng::from_str("file: regions.tsv\nname: regions\nindexed_by: [id]\n")
-                .unwrap();
+            yaml_serde::from_str("file: regions.tsv\nname: regions\nindexed_by: [id]\n").unwrap();
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
         let resolved = FileUtils::resolve_relative_path(&doc_path, &def.file);
@@ -1003,7 +1026,7 @@ mod tests {
             "{\"id\": \"R01\", \"name\": \"Moscow\", \"pop\": 13}\n",
         );
         let def: SourceDefinition =
-            serde_yaml_ng::from_str("file: regions.ndjson\nname: regions\nindexed_by: [id]\n")
+            yaml_serde::from_str("file: regions.ndjson\nname: regions\nindexed_by: [id]\n")
                 .unwrap();
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
@@ -1026,7 +1049,7 @@ mod tests {
             "prices.csv",
             "order_id,product_id,price\nO1,P1,10\nO1,P2,99\n",
         );
-        let def: SourceDefinition = serde_yaml_ng::from_str(
+        let def: SourceDefinition = yaml_serde::from_str(
             "file: prices.csv\nname: prices\nindexed_by: [order_id, product_id]\n",
         )
         .unwrap();
@@ -1069,7 +1092,7 @@ mod tests {
         let dir = tmp.path();
         create_temp_csv(dir, "q.csv", "id,name\nR01,\"Moscow, RU\"\n");
         let def: SourceDefinition =
-            serde_yaml_ng::from_str("file: q.csv\nname: q\nindexed_by: [id]\n").unwrap();
+            yaml_serde::from_str("file: q.csv\nname: q\nindexed_by: [id]\n").unwrap();
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
         let resolved = FileUtils::resolve_relative_path(&doc_path, &def.file);
@@ -1091,7 +1114,7 @@ mod tests {
             "region_id,region_name\nR01,Moscow\nR02,Saint Petersburg\n",
         );
         let def: SourceDefinition =
-            serde_yaml_ng::from_str("file: regions.csv\nname: regions\nindexed_by: [region_id]\n")
+            yaml_serde::from_str("file: regions.csv\nname: regions\nindexed_by: [region_id]\n")
                 .unwrap();
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
@@ -1151,14 +1174,14 @@ mod tests {
         std::fs::write(&doc_path, "").unwrap();
 
         let dim_def: SourceDefinition =
-            serde_yaml_ng::from_str("file: regions.csv\nname: regions\nindexed_by: [region_id]\n")
+            yaml_serde::from_str("file: regions.csv\nname: regions\nindexed_by: [region_id]\n")
                 .unwrap();
         let resolved = FileUtils::resolve_relative_path(&doc_path, &dim_def.file);
         let indexed = load_dimension_source(&dim_def, &doc_path, &resolved, "region_id").unwrap();
         assert!(matches!(indexed, DimensionSource::Indexed(_)));
 
         let primary_def: SourceDefinition =
-            serde_yaml_ng::from_str("file: orders.csv\nname: orders\n").unwrap();
+            yaml_serde::from_str("file: orders.csv\nname: orders\n").unwrap();
         let primary_reader = open_source_reader(&primary_def, &doc_path).unwrap();
 
         let mut dimensions = HashMap::new();
@@ -1215,8 +1238,7 @@ mod tests {
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
 
-        let def: SourceDefinition =
-            serde_yaml_ng::from_str("file: rows.csv\nname: rows\n").unwrap();
+        let def: SourceDefinition = yaml_serde::from_str("file: rows.csv\nname: rows\n").unwrap();
         let config = Arc::new(
             SourceDrivenConfig::prepare(&[def], &doc_path)
                 .unwrap()
@@ -1292,13 +1314,13 @@ mod tests {
         std::fs::write(&doc_path, "").unwrap();
 
         let dim_def: SourceDefinition =
-            serde_yaml_ng::from_str("file: regions.csv\nname: regions\nindexed_by: [region_id]\n")
+            yaml_serde::from_str("file: regions.csv\nname: regions\nindexed_by: [region_id]\n")
                 .unwrap();
         let resolved = FileUtils::resolve_relative_path(&doc_path, &dim_def.file);
         let dimension = load_dimension_source(&dim_def, &doc_path, &resolved, "region_id").unwrap();
 
         let primary_def: SourceDefinition =
-            serde_yaml_ng::from_str("file: orders.csv\nname: orders\n").unwrap();
+            yaml_serde::from_str("file: orders.csv\nname: orders\n").unwrap();
         let primary_reader = open_source_reader(&primary_def, &doc_path).unwrap();
 
         let mut dimensions = HashMap::new();
@@ -1370,7 +1392,7 @@ mod tests {
         );
         create_temp_csv(dir, "regions.csv", "region_id,region_name\nR01,Moscow\n");
 
-        let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(
+        let defs: Vec<SourceDefinition> = yaml_serde::from_str(
             "- file: orders.jsonl\n  name: orders\n- file: regions.csv\n  name: regions\n  indexed_by: [region_id]\n  join_type: inner\n",
         )
         .unwrap();
@@ -1397,7 +1419,7 @@ mod tests {
         );
         create_temp_csv(dir, "regions.csv", "region_id,region_name\nR01,Moscow\n");
 
-        let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(
+        let defs: Vec<SourceDefinition> = yaml_serde::from_str(
             "- file: orders.csv\n  name: orders\n- file: regions.csv\n  name: regions\n  indexed_by: [region_id]\n  join_type: inner\n",
         )
         .unwrap();
@@ -1425,7 +1447,7 @@ mod tests {
         create_temp_csv(dir, "orders.csv", "order_id,region_id\nO1,R01\n");
         create_temp_csv(dir, "regions.csv", "region_id,region_name\nR01,Moscow\n");
 
-        let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(
+        let defs: Vec<SourceDefinition> = yaml_serde::from_str(
             "- file: orders.csv\n  name: orders\n- file: regions.csv\n  name: regions\n  indexed_by: [region_id]\n  join_type: inner\n",
         )
         .unwrap();
@@ -1464,7 +1486,7 @@ mod tests {
             "order_id,product_id,price\nO1,P1,10\nO1,P2,99\n",
         );
 
-        let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(
+        let defs: Vec<SourceDefinition> = yaml_serde::from_str(
             "- file: lines.csv\n  name: lines\n- file: prices.csv\n  name: prices\n  indexed_by: [order_id, product_id]\n",
         )
         .unwrap();
@@ -1494,8 +1516,7 @@ mod tests {
 
     #[test]
     fn a_source_may_override_the_run_wide_memory_budget() {
-        let mut def: SourceDefinition =
-            serde_yaml_ng::from_str("file: pvz.csv\nname: pvz\n").unwrap();
+        let mut def: SourceDefinition = yaml_serde::from_str("file: pvz.csv\nname: pvz\n").unwrap();
         assert_eq!(task_budget(&def, 4096), 4096);
 
         def.memory_budget = Some("1kb".into());
@@ -1536,7 +1557,7 @@ mod tests {
         create_temp_csv(dir, "users.csv", "id,name,age\n1,Alice,30\n2,Bob,25\n");
 
         let defs: Vec<SourceDefinition> =
-            serde_yaml_ng::from_str("- file: users.csv\n  name: users\n").unwrap();
+            yaml_serde::from_str("- file: users.csv\n  name: users\n").unwrap();
 
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
@@ -1568,7 +1589,7 @@ mod tests {
         create_temp_csv(dir, "users.csv", "id,name\n1,Alice\n2,Bob\n");
 
         let defs: Vec<SourceDefinition> =
-            serde_yaml_ng::from_str("- file: users.csv\n  name: users\n").unwrap();
+            yaml_serde::from_str("- file: users.csv\n  name: users\n").unwrap();
         let doc_path = dir.join("test.gctf");
         std::fs::write(&doc_path, "").unwrap();
 
@@ -1621,7 +1642,7 @@ mod tests {
             "region_id,region_name\nR01,Moscow\nR02,Saint Petersburg\n",
         );
 
-        let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(
+        let defs: Vec<SourceDefinition> = yaml_serde::from_str(
             "- file: pvz.csv\n  name: pvz\n- file: regions.csv\n  name: regions\n  indexed_by: [region_id]\n"
         ).unwrap();
 
@@ -1676,7 +1697,7 @@ mod tests {
         create_temp_csv(dir, "data.csv", "id,ref_id,val\n1,MISSING,hello\n");
         create_temp_csv(dir, "ref.csv", "ref_id,label\nOK,Found\n");
 
-        let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(
+        let defs: Vec<SourceDefinition> = yaml_serde::from_str(
             "- file: data.csv\n  name: data\n- file: ref.csv\n  name: ref\n  indexed_by: [ref_id]\n",
         )
         .unwrap();
@@ -1706,7 +1727,7 @@ mod tests {
             "pvz_id,status,name\n1,inactive,Old\n2,active,New\n",
         );
 
-        let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(
+        let defs: Vec<SourceDefinition> = yaml_serde::from_str(
             "- file: pvz.csv\n  name: pvz\n  filter:\n    - field: status\n      equals: active\n",
         )
         .unwrap();

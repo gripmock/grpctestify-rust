@@ -455,7 +455,7 @@ impl CoverageCollector {
             .expect("invalid built-in coverage HTML template");
         env.get_template("coverage.html")
             .unwrap()
-            .render(&ctx)
+            .render(minijinja::value::Serde(&ctx))
             .expect("failed to render coverage HTML report")
     }
 }

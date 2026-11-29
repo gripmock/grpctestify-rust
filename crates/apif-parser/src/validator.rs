@@ -383,6 +383,15 @@ pub fn validate_document_chain(document: &GctfDocument) -> Result<Vec<Validation
 }
 
 fn validate_required_sections(document: &GctfDocument, errors: &mut Vec<ValidationError>) {
+    let env_addr = std::env::var("GRPCTESTIFY_ADDRESS").ok();
+    validate_required_sections_with_env(document, env_addr.as_deref(), errors);
+}
+
+fn validate_required_sections_with_env(
+    document: &GctfDocument,
+    env_address: Option<&str>,
+    errors: &mut Vec<ValidationError>,
+) {
     if document.get_endpoint().is_none() {
         errors.push(ValidationError {
             message: "ENDPOINT section is required".to_string(),
@@ -391,12 +400,12 @@ fn validate_required_sections(document: &GctfDocument, errors: &mut Vec<Validati
         });
     }
 
-    let env_addr = std::env::var("GRPCTESTIFY_ADDRESS").ok();
+    let env_addr = document.environment_address_for_transport(env_address);
     let aimed_by_endpoint = document.transport() == crate::ast::Transport::Http
         && document
             .parse_http_endpoint()
             .is_some_and(|(_, path)| path.starts_with("http://") || path.starts_with("https://"));
-    if !aimed_by_endpoint && document.get_address(env_addr.as_deref()).is_none() {
+    if !aimed_by_endpoint && document.get_address(env_addr).is_none() {
         errors.push(ValidationError {
 
             message: if document.transport() == crate::ast::Transport::Http {
@@ -784,7 +793,7 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
                                     });
                                 }
                             }
-                            "no_retry" | "no-retry" => {
+                            "no_retry" => {
                                 let normalized = value.trim().to_ascii_lowercase();
                                 let is_bool = matches!(
                                     normalized.as_str(),
@@ -806,6 +815,27 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
                                     ));
                                 }
                             }
+                            "follow_redirects"
+                                if document.transport() == apif_ast::Transport::Http =>
+                            {
+                                let normalized = value.trim().to_ascii_lowercase();
+                                if !matches!(
+                                    normalized.as_str(),
+                                    "true" | "1" | "yes" | "on" | "false" | "0" | "no" | "off"
+                                ) {
+                                    errors.push(ValidationError {
+                                        message: format!(
+                                            "OPTIONS.follow_redirects must be a boolean, got '{value}'"
+                                        ),
+                                        line: Some(key_line(
+                                            &section.raw_content,
+                                            section.start_line,
+                                            key,
+                                        )),
+                                        severity: ErrorSeverity::Error,
+                                    });
+                                }
+                            }
                             "retry" => {
                                 if value.trim().parse::<u32>().is_err() {
                                     errors.push(ValidationError {
@@ -820,7 +850,7 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
                                     parsed_retry = value.trim().parse::<u32>().ok();
                                 }
                             }
-                            "retry_delay" | "retry-delay" => {
+                            "retry_delay" => {
                                 if value.trim().parse::<f64>().ok().is_none_or(|v| v < 0.0) {
                                     errors.push(ValidationError {
                                         message: format!(
@@ -866,16 +896,27 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
                                 }
                             }
                             _ => {
+                                let deprecated = crate::ast::canonical_key_spelling(key);
                                 errors.push(ValidationError {
                                     message: format!(
-                                        "Unknown OPTIONS key '{}'. Supported keys: timeout, retry, retry_delay, no_retry, compression, protocol.{}",
+                                        "{} OPTIONS key '{}'. Supported keys: timeout, retry, retry_delay, no_retry, compression, protocol{}.{}",
+                                        if deprecated != key { "Deprecated" } else { "Unknown" },
                                         key,
+                                        if document.transport() == apif_ast::Transport::Http {
+                                            ", follow_redirects"
+                                        } else {
+                                            ""
+                                        },
                                         suggest_options_key(key)
                                             .map(|meant| format!(" Hint: did you mean '{meant}'?"))
                                             .unwrap_or_default(),
                                     ),
                                     line: Some(key_line(&section.raw_content, section.start_line, key)),
-                                    severity: ErrorSeverity::Warning,
+                                    severity: if deprecated != key {
+                                        ErrorSeverity::Error
+                                    } else {
+                                        ErrorSeverity::Warning
+                                    },
                                 });
                             }
                         }
@@ -936,7 +977,7 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
                         });
                     }
                 }
-                "retry_delay" | "retry-delay" => {
+                "retry_delay" => {
                     if attr.parse_f64().is_none_or(|v| v < 0.0) {
                         errors.push(ValidationError {
                             message: format!(
@@ -948,7 +989,14 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
                         });
                     }
                 }
-                "no_retry" | "no-retry" => {
+                "retry-delay" | "no-retry" => {
+                    errors.push(ValidationError {
+                        message: format!("Deprecated attribute '#[{}]' is not accepted", attr.name),
+                        line: Some(section.start_line),
+                        severity: ErrorSeverity::Error,
+                    });
+                }
+                "no_retry" => {
                     if attr.parse_bool().is_none() {
                         errors.push(ValidationError {
                             message: format!(
@@ -1018,7 +1066,7 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
         let no_retry_attr = section
             .attributes
             .iter()
-            .find(|a| a.name == "no_retry" || a.name == "no-retry")
+            .find(|a| a.name == "no_retry")
             .and_then(|a| a.parse_bool());
         let retry_attr = section
             .attributes
@@ -1099,9 +1147,16 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
         SectionType::Tls,
         SectionType::Proto,
         SectionType::Options,
+        SectionType::Bench,
     ] {
         for section in document.sections_by_type(section_type) {
             for (offset, line) in section.raw_content.lines().enumerate() {
+                warn_if_hash_suffix_is_value(
+                    section_type.as_str(),
+                    line,
+                    section.start_line + 1 + offset,
+                    errors,
+                );
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
                     continue;
@@ -1122,6 +1177,7 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
 
     for section in document.sections_by_type(SectionType::Extract) {
         for (offset, line) in section.raw_content.lines().enumerate() {
+            warn_if_hash_suffix_is_value("EXTRACT", line, section.start_line + 1 + offset, errors);
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
                 continue;
@@ -1181,6 +1237,42 @@ fn validate_content(document: &GctfDocument, errors: &mut Vec<ValidationError>) 
                 }
             }
         }
+    }
+}
+
+fn warn_if_hash_suffix_is_value(
+    section: &str,
+    line: &str,
+    line_number: usize,
+    errors: &mut Vec<ValidationError>,
+) {
+    use apif_ast::text_scanner::{CommentRules, TextScanner, TextState};
+
+    let inline_hash = TextScanner::new(
+        line,
+        CommentRules {
+            hash: true,
+            ..CommentRules::default()
+        },
+    )
+    .find(|item| {
+        item.ch == '#'
+            && item.state == TextState::InComment
+            && !line[..item.position].trim().is_empty()
+            && line[..item.position]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+    });
+
+    if inline_hash.is_some() {
+        errors.push(ValidationError {
+            message: format!(
+                "{section} inline `#` is part of the value; comments must occupy their own line"
+            ),
+            line: Some(line_number),
+            severity: ErrorSeverity::Warning,
+        });
     }
 }
 
@@ -1757,7 +1849,7 @@ fn bench_source_definitions(section: &Section) -> Option<Vec<SourceConfig>> {
     let SectionContent::KeyValues(kv) = &section.content else {
         return None;
     };
-    serde_yaml_ng::from_str::<Vec<SourceConfig>>(kv.get("sources")?).ok()
+    yaml_serde::from_str::<Vec<SourceConfig>>(kv.get("sources")?).ok()
 }
 
 pub fn missing_bench_source_files(document: &GctfDocument) -> Vec<ValidationError> {
@@ -2026,6 +2118,33 @@ mod tests {
                     && m.contains("an HTTP call has no default target")),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn an_apif_environment_address_must_match_the_step_transport() {
+        let grpc = crate::parse_gctf_from_str(
+            "--- ENDPOINT ---\norders.Service/Get\n\n--- REQUEST ---\n{}\n\n--- ASSERTS ---\n.ok == true\n",
+            "checkout.apif",
+        )
+        .expect("parses");
+        let http = crate::parse_gctf_from_str(
+            "--- ENDPOINT ---\nGET /orders\n\n--- ASSERTS ---\n@status() == 200\n",
+            "checkout.apif",
+        )
+        .expect("parses");
+
+        let address_missing = |document: &crate::ast::GctfDocument, env: Option<&str>| {
+            let mut errors = Vec::new();
+            validate_required_sections_with_env(document, env, &mut errors);
+            errors
+                .iter()
+                .any(|error| error.message.starts_with("ADDRESS section missing"))
+        };
+
+        assert!(address_missing(&grpc, Some("https://api.example.com")));
+        assert!(!address_missing(&grpc, Some("localhost:4770")));
+        assert!(address_missing(&http, Some("localhost:4770")));
+        assert!(!address_missing(&http, Some("https://api.example.com")));
     }
 
     #[test]
@@ -2807,42 +2926,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_document_address_from_env() {
-        unsafe {
-            std::env::set_var("GRPCTESTIFY_ADDRESS", "env:5000");
-        }
-
-        let mut doc = GctfDocument::new("test.gctf".to_string());
-        doc.sections.push(Section {
-            section_type: SectionType::Endpoint,
-            content: SectionContent::Single("Service/Method".to_string()),
-            inline_options: InlineOptions::default(),
-            raw_content: "Service/Method".to_string(),
-            start_line: 1,
-            end_line: 1,
-            attributes: Vec::new(),
-            span: SectionSpan::default(),
-        });
-        doc.sections.push(Section {
-            section_type: SectionType::Response,
-            content: SectionContent::Json(serde_json::json!({"result": "ok"})),
-            inline_options: InlineOptions::default(),
-            raw_content: "{\"result\": \"ok\"}".to_string(),
-            start_line: 2,
-            end_line: 3,
-            attributes: Vec::new(),
-            span: SectionSpan::default(),
-        });
-
-        let result = validate_document(&doc);
-        result.expect("document must validate");
-
-        unsafe {
-            std::env::remove_var("GRPCTESTIFY_ADDRESS");
-        }
-    }
-
-    #[test]
     fn validate_options_unknown_key_warning() {
         let mut doc = create_test_document();
         let mut options = crate::ast::OrderedStringMap::new();
@@ -3133,13 +3216,13 @@ mod tests {
     fn validate_options_kebab_case_keys_accepted_without_error() {
         let mut doc = create_test_document();
         let mut options = crate::ast::OrderedStringMap::new();
-        options.insert("retry-delay".to_string(), "0.3".to_string());
-        options.insert("no-retry".to_string(), "false".to_string());
+        options.insert("retry_delay".to_string(), "0.3".to_string());
+        options.insert("no_retry".to_string(), "false".to_string());
         doc.sections.push(Section {
             section_type: SectionType::Options,
             content: SectionContent::KeyValues(options),
             inline_options: InlineOptions::default(),
-            raw_content: "retry-delay: 0.3\nno-retry: false".to_string(),
+            raw_content: "retry_delay: 0.3\nno_retry: false".to_string(),
             start_line: 5,
             end_line: 7,
             attributes: Vec::new(),
@@ -3206,7 +3289,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_kebab_case_attributes_accepted_without_error() {
+    fn validate_kebab_case_attributes_are_errors() {
         let mut doc = create_test_document();
         doc.sections.push(Section {
             section_type: SectionType::Request,
@@ -3234,7 +3317,7 @@ mod tests {
 
         let diagnostics = validate_document_diagnostics(&doc);
         assert!(
-            !diagnostics
+            diagnostics
                 .iter()
                 .any(|d| d.severity == ErrorSeverity::Error)
         );
@@ -3652,6 +3735,18 @@ mod tests {
                 .any(|m| m.contains("is not a `key: value` pair")),
             "{fine:?}"
         );
+    }
+
+    #[test]
+    fn inline_hash_in_value_sections_warns_that_it_is_retained() {
+        let content = "--- ENDPOINT ---\npkg.Svc/M\n\n--- REQUEST_HEADERS ---\nx-note: value # note\n\n--- TLS ---\ncert: file.pem # note\n\n--- EXTRACT ---\nname = .name # note\n";
+        let doc = crate::parse_gctf_from_str(content, "t.gctf").expect("parses");
+        let warnings = validate_document_diagnostics(&doc)
+            .into_iter()
+            .filter(|error| error.severity == ErrorSeverity::Warning)
+            .filter(|error| error.message.contains("inline `#` is part of the value"))
+            .collect::<Vec<_>>();
+        assert_eq!(warnings.len(), 3);
     }
 
     #[test]

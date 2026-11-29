@@ -1,8 +1,10 @@
+pub mod bench;
 pub mod console;
 pub mod diagnostics;
 pub mod html;
 pub mod json;
 pub mod junit;
+pub mod model;
 pub mod streaming;
 pub mod style;
 pub mod yaml;
@@ -38,6 +40,7 @@ pub use diagnostics::{
 pub use html::HtmlReporter;
 pub use json::JsonReporter;
 pub use junit::JunitReporter;
+pub use model::{REPORT_FORMAT, REPORT_SCHEMA_VERSION, ReportSummary, ReportTest, ReportView};
 pub use streaming::StreamingJsonReporter;
 pub use yaml::YamlReporter;
 

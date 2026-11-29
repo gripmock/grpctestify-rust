@@ -107,27 +107,6 @@ fn validation_hint(message: &str) -> Option<&'static str> {
     None
 }
 
-pub fn rhai_plugin_names() -> std::collections::HashSet<String> {
-    crate::plugins::rhai_plugin::load_all_configured_plugins()
-        .iter()
-        .map(|p| p.name().to_string())
-        .collect()
-}
-
-pub fn rhai_boolean_plugin_names() -> std::collections::HashSet<String> {
-    crate::plugins::rhai_plugin::load_all_configured_plugins()
-        .iter()
-        .filter(|p| {
-            let sig = p.signature();
-            sig.return_type == crate::plugins::TypeInfo::Bool
-                && sig.safe_for_rewrite
-                && sig.deterministic
-                && sig.idempotent
-        })
-        .map(|p| p.name().to_string())
-        .collect()
-}
-
 pub async fn handle_check(args: &CheckArgs, cli: &Cli) -> Result<()> {
     let mut files = Vec::new();
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
@@ -137,11 +116,10 @@ pub async fn handle_check(args: &CheckArgs, cli: &Cli) -> Result<()> {
     let mut grpc_docs_in_suite = 0usize;
     let mut docs_with_error_section = 0usize;
     let mut docs_with_asserts_section = 0usize;
-    let rhai_plugin_names = rhai_plugin_names();
-    apif_optimizer::register_extra_boolean_plugins(rhai_boolean_plugin_names());
-    crate::parser::register_extra_inline_option_keys(
-        crate::plugins::rhai_plugin::load_all_inline_option_keys(),
-    );
+    let plugin_metadata = crate::plugins::rhai_plugin::configured_plugin_metadata();
+    let rhai_plugin_names = plugin_metadata.plugin_names;
+    apif_optimizer::register_extra_boolean_plugins(plugin_metadata.optimizer_safe_boolean_names);
+    crate::parser::register_extra_inline_option_keys(plugin_metadata.inline_option_keys);
 
     for path in &args.files {
         if path.is_dir() {
@@ -188,31 +166,11 @@ pub async fn handle_check(args: &CheckArgs, cli: &Cli) -> Result<()> {
         let mut file_has_error = false;
         match parser::parse_gctf(file) {
             Ok(doc) => {
-                if let Some(source) = doc.metadata.source.as_deref() {
-                    for dep in parser::detect_deprecations(&parser::tokenize_gctf(source)) {
-                        let line = dep.range.start.line + 1;
-                        let (code, hint) = if dep.message.contains("HEADERS") {
-                            (
-                                "DEPRECATED_SECTION",
-                                Some("Replace --- HEADERS --- with --- REQUEST_HEADERS ---"),
-                            )
-                        } else {
-                            ("DEPRECATED_KEY_SPELLING", None)
-                        };
-                        let mut d = Diagnostic::warning(&file_str, code, &dep.message, line);
-                        if let Some(h) = hint {
-                            d = d.with_hint(h);
-                        }
-                        diagnostics.push(d);
-                    }
-                }
-
-                for (line, msg, hint) in semantics::preamble_section_order(&doc) {
-                    diagnostics.push(
-                        Diagnostic::warning(&file_str, "SECTION_ORDER", &msg, line)
-                            .with_hint(&hint),
-                    );
-                }
+                diagnostics.extend(
+                    crate::application::test_workflow::common_check_lint_diagnostics(
+                        &file_str, &doc,
+                    ),
+                );
 
                 diagnostics.extend(bench_source_diagnostics(&file_str, &doc));
 
@@ -268,66 +226,6 @@ pub async fn handle_check(args: &CheckArgs, cli: &Cli) -> Result<()> {
                         .with_hint(&format!("Assertion: {}", unknown.expression)),
                     );
                     file_has_error = true;
-                }
-
-                let deprecated_plugins = semantics::collect_deprecated_plugin_calls(&doc);
-                for dep in deprecated_plugins {
-                    diagnostics.push(
-                        Diagnostic::warning(&file_str, &dep.rule_id, &dep.message, dep.line)
-                            .with_hint(&format!(
-                                "`fmt --write` auto-fixes this to `{}`",
-                                dep.replacement
-                            )),
-                    );
-                }
-
-                for constant in semantics::collect_constant_assertions(&doc) {
-                    diagnostics.push(
-                        Diagnostic::warning(
-                            &file_str,
-                            &constant.rule_id,
-                            &constant.message,
-                            constant.line,
-                        )
-                        .with_hint(&format!(
-                            "Replace with a real check against the response, e.g. `.field {} \"{}\"`",
-                            if constant.always { "==" } else { "!=" },
-                            "expected_value"
-                        )),
-                    );
-                }
-
-                for dup in semantics::collect_duplicate_assertions(&doc) {
-                    diagnostics.push(
-                        Diagnostic::warning(&file_str, &dup.rule_id, &dup.message, dup.line)
-                            .with_hint("Remove the duplicate or change it to check something else"),
-                    );
-                }
-
-                for redundant in semantics::collect_redundant_response_assertions(&doc) {
-                    diagnostics.push(
-                        Diagnostic::warning(
-                            &file_str,
-                            &redundant.rule_id,
-                            &redundant.message,
-                            redundant.line,
-                        )
-                        .with_hint("Remove this ASSERTS line, or move the field out of RESPONSE if you want ASSERTS to be its only check"),
-                    );
-                }
-
-                for unused in semantics::collect_unused_variables(&doc) {
-                    diagnostics.push(
-                        Diagnostic::warning(
-                            &file_str,
-                            "UNUSED_VARIABLE",
-                            &semantics::unused_variable_message(&unused),
-                            unused.line + 1,
-                        )
-                        .with_hint(
-                            "Remove the unused EXTRACT entry, or reference it via {{var_name}}",
-                        ),
-                    );
                 }
 
                 for diag in doc
@@ -463,26 +361,6 @@ pub async fn handle_check(args: &CheckArgs, cli: &Cli) -> Result<()> {
                             .map(|s| s.section_type.as_str().to_string())
                             .collect(),
                     });
-
-                    for section in &chain_doc.sections {
-                        if section.section_type == parser::ast::SectionType::Asserts
-                            && let parser::ast::SectionContent::Assertions(assertions) =
-                                &section.content
-                            && assertions.is_empty()
-                        {
-                            diagnostics.push(
-                                Diagnostic::warning(
-                                    &file_str,
-                                    "EMPTY_ASSERTS",
-                                    "ASSERTS section has no assertions",
-                                    section.start_line + 1,
-                                )
-                                .with_hint(
-                                    "Add assertion expressions or remove the empty ASSERTS section",
-                                ),
-                            );
-                        }
-                    }
 
                     if let Some(section) =
                         chain_doc.first_section(parser::ast::SectionType::Dataset)

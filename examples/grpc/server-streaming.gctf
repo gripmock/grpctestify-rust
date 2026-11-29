@@ -1,0 +1,33 @@
+--- ADDRESS ---
+127.0.0.1:50051
+
+--- ENDPOINT ---
+echo.EchoService/ServerStream
+
+--- PROTO ---
+files: echo.proto
+import_paths: .
+
+--- REQUEST ---
+{
+  "prefix": "item",
+  "count": 3
+}
+
+--- RESPONSE ---
+{
+  "index": 0,
+  "message": "item #0"
+}
+
+--- RESPONSE ---
+{
+  "index": 1,
+  "message": "item #1"
+}
+
+--- RESPONSE ---
+{
+  "index": 2,
+  "message": "item #2"
+}

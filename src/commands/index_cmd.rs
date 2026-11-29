@@ -538,7 +538,7 @@ fn parse_sources_from_bench_file(path: &Path) -> Result<Option<Vec<SourceDefinit
         return Ok(None);
     }
 
-    let defs: Vec<SourceDefinition> = serde_yaml_ng::from_str(raw).with_context(|| {
+    let defs: Vec<SourceDefinition> = yaml_serde::from_str(raw).with_context(|| {
         format!(
             "failed to parse BENCH.sources as YAML array in {}",
             path.display()

@@ -2,7 +2,7 @@ import { defineConfig } from 'vitepress'
 
 export default defineConfig({
   title: 'gRPC Testify',
-  description: 'Automate gRPC testing with simple .gctf files',
+  description: 'Write and run repeatable gRPC integration tests with grpctestify.',
   ignoreDeadLinks: false,
 
   base: '/grpctestify-rust/',
@@ -24,65 +24,80 @@ export default defineConfig({
 
     nav: [
       { text: 'Home', link: '/' },
-      { text: 'Get Started', link: '/guides/getting-started/installation' },
-      { text: 'Features', link: '/guides/query' },
-      { text: 'CLI', link: '/guides/reference/api/command-line' },
-      { text: 'Playground', link: '/guides/playground' }
+      { text: 'Overview', link: '/guides/why' },
+      { text: 'Guides', link: '/guides/' },
+      { text: 'Install', link: '/guides/getting-started/installation' },
+      { text: 'Start', link: '/guides/getting-started/first-test' },
+      { text: 'Scenarios', link: '/guides/scenarios/' },
+      { text: 'Reference', link: '/guides/reference/api/' }
     ],
 
     sidebar: {
       '/guides/': [
         {
-          text: 'Getting Started',
+          text: 'Overview',
           items: [
-            { text: 'Overview', link: '/guides/' },
+            { text: 'Guides', link: '/guides/' },
             { text: 'Why grpctestify', link: '/guides/why' },
+            { text: 'Choose a scenario', link: '/guides/scenarios/' }
+          ]
+        },
+        {
+          text: 'Install and start',
+          items: [
             { text: 'Installation', link: '/guides/getting-started/installation' },
             { text: 'First Test', link: '/guides/getting-started/first-test' },
-            { text: 'Basic Concepts', link: '/guides/getting-started/basic-concepts' },
-            { text: 'Troubleshooting', link: '/guides/troubleshooting' }
+            { text: 'Basic Concepts', link: '/guides/getting-started/basic-concepts' }
           ]
         },
         {
-          text: 'Core Concepts',
+          text: 'Scenario guides',
           items: [
-            { text: 'Test Files', link: '/guides/reference/api/test-files' },
-            { text: 'Assertions', link: '/guides/reference/api/assertions' },
-            { text: 'Plugin System', link: '/guides/plugins/' },
-            { text: 'Custom Assertion Plugins', link: '/guides/plugins/custom-scripts' },
-            { text: 'Installing From a Git Host', link: '/guides/plugins/installing' },
-            { text: 'Reporter Plugins', link: '/guides/plugins/reporters' },
-            { text: 'Script Stdlib', link: '/guides/plugins/stdlib' }
-          ]
-        },
-        {
-          text: 'Features',
-          items: [
+            { text: 'Scenario selection', link: '/guides/scenarios/' },
+            { text: 'Scenario cookbook', link: '/guides/scenarios/cookbook' },
             { text: 'Streaming', link: '/guides/features/streaming' },
             { text: 'TLS and mTLS', link: '/guides/features/tls' },
-            { text: 'Data Sources', link: '/guides/bench-sources' },
-            { text: 'Query', link: '/guides/query' },
-            { text: 'Playground', link: '/guides/playground' },
-            { text: 'Indexes', link: '/guides/features/indexes' },
-            { text: 'LSP Support', link: '/guides/features/lsp' }
-          ]
-        },
-        {
-          text: 'CLI Reference',
-          items: [
-            { text: 'Command Line', link: '/guides/reference/api/command-line' },
-            { text: 'Output Forms', link: '/guides/reference/api/output-forms' },
-            { text: 'Report Formats', link: '/guides/reference/api/report-formats' },
-            { text: 'Coverage', link: '/guides/reference/api/coverage' },
             { text: 'HTTP files (.httf)', link: '/guides/reference/http-files' },
             { text: 'Mixed files (.apif)', link: '/guides/reference/apif-files' }
           ]
         },
         {
-          text: 'Section Reference',
-          collapsed: true,
+          text: 'Feature how-tos',
           items: [
-            { text: 'Overview', link: '/guides/reference/sections/' },
+            { text: 'Playground', link: '/guides/playground' },
+            { text: 'Data sources', link: '/guides/bench-sources' },
+            { text: 'Benchmark tuning', link: '/guides/bench-tuning' },
+            { text: 'Query', link: '/guides/query' },
+            { text: 'Indexes', link: '/guides/features/indexes' },
+            { text: 'Failure replay', link: '/guides/features/failure-replay' },
+            { text: 'Mutation testing', link: '/guides/features/mutation-testing' },
+            { text: 'MCP', link: '/guides/features/mcp' },
+            { text: 'LSP', link: '/guides/features/lsp' },
+            { text: 'Plugin system', link: '/guides/plugins/' },
+            { text: 'Custom scripts', link: '/guides/plugins/custom-scripts' },
+            { text: 'Installing plugins', link: '/guides/plugins/installing' },
+            { text: 'Reporter plugins', link: '/guides/plugins/reporters' },
+            { text: 'Script standard library', link: '/guides/plugins/stdlib' },
+            { text: 'Troubleshooting', link: '/guides/troubleshooting' }
+          ]
+        },
+        {
+          text: 'Reference',
+          items: [
+            { text: 'API reference', link: '/guides/reference/api/' },
+            { text: 'Test files', link: '/guides/reference/api/test-files' },
+            { text: 'Assertions', link: '/guides/reference/api/assertions' },
+            { text: 'Command Line', link: '/guides/reference/api/command-line' },
+            { text: 'Output Forms', link: '/guides/reference/api/output-forms' },
+            { text: 'Report Formats', link: '/guides/reference/api/report-formats' },
+            { text: 'Coverage', link: '/guides/reference/api/coverage' },
+            { text: 'HTTP request files', link: '/guides/reference/http-files' },
+            {
+              text: 'HTTP Client CLI compatibility',
+              link: '/guides/reference/http-client-cli-compatibility'
+            },
+            { text: 'Mixed files (.apif)', link: '/guides/reference/apif-files' },
+            { text: 'Section reference', link: '/guides/reference/sections/' },
             { text: 'META', link: '/guides/reference/sections/meta' },
             { text: 'ADDRESS', link: '/guides/reference/sections/address' },
             { text: 'ENDPOINT', link: '/guides/reference/sections/endpoint' },
@@ -100,7 +115,7 @@ export default defineConfig({
             { text: 'Attributes', link: '/guides/reference/sections/attributes' }
           ]
         }
-      ],
+      ]
     },
 
     socialLinks: [
@@ -173,6 +188,11 @@ export default defineConfig({
       dark: 'github-dark'
     },
     lineNumbers: true,
+    languageAlias: {
+      rhai: 'plaintext',
+      apif: 'plaintext',
+      httf: 'plaintext'
+    },
     config: (md) => {
       const defaultFence = md.renderer.rules.fence
       md.renderer.rules.fence = (tokens, idx, options, env, slf) => {

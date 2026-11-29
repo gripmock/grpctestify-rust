@@ -227,13 +227,108 @@ pub fn infer_type_from_tokens(
     TypeInfo::Any
 }
 
-fn detect_type_mismatch(
+fn detect_type_mismatches(
     expr: &str,
     signatures: &HashMap<String, PluginSignature>,
     var_types: &HashMap<String, TypeInfo>,
-) -> Option<AssertionTypeMismatch> {
+) -> Vec<AssertionTypeMismatch> {
     let tokens = tokenize_assertion(expr);
-    let (op, op_idx, op_len) = operator_from_tokens(&tokens)?;
+    if !tokens
+        .iter()
+        .any(|token| matches!(&token.kind, TokenKind::Ident(name) if name == "if"))
+    {
+        return detect_type_mismatch_from_tokens(expr, &tokens, signatures, var_types)
+            .into_iter()
+            .collect();
+    }
+
+    use parser::assertion_ast::AssertionExpr;
+
+    fn conditional_mismatches(
+        ast: &AssertionExpr,
+        expression: &str,
+        signatures: &HashMap<String, PluginSignature>,
+        var_types: &HashMap<String, TypeInfo>,
+    ) -> Vec<AssertionTypeMismatch> {
+        match ast {
+            AssertionExpr::Binary {
+                op, left, right, ..
+            } => {
+                let lhs = parser::assertion_ast::assertion_to_string(left);
+                let rhs = parser::assertion_ast::assertion_to_string(right);
+                let rendered = format!("{lhs} {} {rhs}", op.as_str());
+                let mismatch = detect_type_mismatch_for_parts(
+                    &rendered,
+                    &lhs,
+                    op.as_str(),
+                    &rhs,
+                    signatures,
+                    var_types,
+                )
+                .map(|mut mismatch| {
+                    mismatch.expression = expression.to_string();
+                    mismatch
+                });
+                let mut mismatches = mismatch.into_iter().collect::<Vec<_>>();
+                mismatches.extend(conditional_mismatches(
+                    left, expression, signatures, var_types,
+                ));
+                mismatches.extend(conditional_mismatches(
+                    right, expression, signatures, var_types,
+                ));
+                mismatches
+            }
+            AssertionExpr::And { left, right }
+            | AssertionExpr::Or { left, right }
+            | AssertionExpr::Xor { left, right } => {
+                let mut mismatches =
+                    conditional_mismatches(left, expression, signatures, var_types);
+                mismatches.extend(conditional_mismatches(
+                    right, expression, signatures, var_types,
+                ));
+                mismatches
+            }
+            AssertionExpr::IfThenElse {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let mut mismatches =
+                    conditional_mismatches(condition, expression, signatures, var_types);
+                mismatches.extend(conditional_mismatches(
+                    then_branch,
+                    expression,
+                    signatures,
+                    var_types,
+                ));
+                mismatches.extend(conditional_mismatches(
+                    else_branch,
+                    expression,
+                    signatures,
+                    var_types,
+                ));
+                mismatches
+            }
+            AssertionExpr::Not(inner)
+            | AssertionExpr::NotNot(inner)
+            | AssertionExpr::Paren(inner) => {
+                conditional_mismatches(inner, expression, signatures, var_types)
+            }
+            AssertionExpr::Atom(_) | AssertionExpr::Raw(_) => Vec::new(),
+        }
+    }
+
+    let ast = parser::assertion_ast::parse_assertion(expr);
+    conditional_mismatches(&ast, expr, signatures, var_types)
+}
+
+fn detect_type_mismatch_from_tokens(
+    expr: &str,
+    tokens: &[parser::tokenizer::Token],
+    signatures: &HashMap<String, PluginSignature>,
+    var_types: &HashMap<String, TypeInfo>,
+) -> Option<AssertionTypeMismatch> {
+    let (op, op_idx, op_len) = operator_from_tokens(tokens)?;
     let char_to_byte = |char_idx: usize| -> usize {
         expr.char_indices()
             .nth(char_idx)
@@ -241,6 +336,17 @@ fn detect_type_mismatch(
     };
     let lhs = expr[..char_to_byte(op_idx)].trim();
     let rhs = expr[char_to_byte(op_idx + op_len)..].trim();
+    detect_type_mismatch_for_parts(expr, lhs, op, rhs, signatures, var_types)
+}
+
+fn detect_type_mismatch_for_parts(
+    expr: &str,
+    lhs: &str,
+    op: &str,
+    rhs: &str,
+    signatures: &HashMap<String, PluginSignature>,
+    var_types: &HashMap<String, TypeInfo>,
+) -> Option<AssertionTypeMismatch> {
     if lhs.is_empty() || rhs.is_empty() {
         return None;
     }
@@ -348,60 +454,6 @@ fn types_compatible(a: TypeInfo, b: TypeInfo) -> bool {
         return true;
     }
     false
-}
-
-const DEPRECATED_PLUGINS: &[(&str, &str)] = &[
-    ("uuid", "is_uuid"),
-    ("email", "is_email"),
-    ("ip", "is_ip"),
-    ("url", "is_url"),
-    ("timestamp", "is_timestamp"),
-    ("empty", "is_empty"),
-    ("scope_message_count", "scope.message_count"),
-    ("scope_index", "scope.index"),
-];
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeprecatedPluginCall {
-    pub rule_id: String,
-    pub line: usize,
-    pub expression: String,
-    pub plugin_name: String,
-    pub message: String,
-    pub replacement: String,
-}
-
-pub fn collect_deprecated_plugin_calls(doc: &parser::GctfDocument) -> Vec<DeprecatedPluginCall> {
-    let mut deprecated = Vec::new();
-    for section in doc.iter_chain().flat_map(|d| d.sections.iter()) {
-        if section.section_type != parser::ast::SectionType::Asserts {
-            continue;
-        }
-        for (idx, line) in section.raw_content.lines().enumerate() {
-            let trimmed = match parser::assertions::strip_assertion_comments(line) {
-                Some(t) => t,
-                None => continue,
-            };
-            for (old_name, new_name) in DEPRECATED_PLUGINS {
-                let old_call = format!("@{}(", old_name);
-                if trimmed.contains(&old_call) {
-                    deprecated.push(DeprecatedPluginCall {
-                        rule_id: "SEM_D001".to_string(),
-                        line: section_content_line(section.start_line, idx),
-                        expression: trimmed.to_string(),
-                        plugin_name: old_name.to_string(),
-                        message: format!(
-                            "'@{}' is deprecated, use '@{}' instead",
-                            old_name, new_name
-                        ),
-                        replacement: format!("@{}", new_name),
-                    });
-                    break;
-                }
-            }
-        }
-    }
-    deprecated
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -573,7 +625,10 @@ fn flatten_scalar_paths(value: &JsonValue, prefix: String, out: &mut HashMap<Str
 
 fn redundant_equality_path(expr: &str, pinned: &HashMap<String, JsonValue>) -> Option<String> {
     let ast = parser::parse_assertion(expr);
-    let parser::AssertionExpr::Binary { op, left, right } = ast else {
+    let parser::AssertionExpr::Binary {
+        op, left, right, ..
+    } = ast
+    else {
         return None;
     };
     if op != parser::BinaryOp::Eq {
@@ -621,7 +676,10 @@ fn literal_matches_json(lit: &parser::Literal, value: &JsonValue) -> bool {
 
 fn constant_eq_result(expr: &str) -> Option<bool> {
     let ast = parser::parse_assertion(expr);
-    let parser::AssertionExpr::Binary { op, left, right } = ast else {
+    let parser::AssertionExpr::Binary {
+        op, left, right, ..
+    } = ast
+    else {
         return None;
     };
     if !matches!(op, parser::BinaryOp::Eq | parser::BinaryOp::Ne) {
@@ -671,7 +729,7 @@ pub fn collect_assertion_type_mismatches(doc: &parser::GctfDocument) -> Vec<Asse
                 None => continue,
             };
 
-            if let Some(mut mismatch) = detect_type_mismatch(&trimmed, signatures, &var_types) {
+            for mut mismatch in detect_type_mismatches(&trimmed, signatures, &var_types) {
                 mismatch.line = section_content_line(section.start_line, idx);
                 mismatches.push(mismatch);
             }
@@ -762,15 +820,71 @@ test.Service/Method
     }
 
     #[test]
+    fn semantics_checks_type_mismatches_in_conditional_else_branch() {
+        let content = r#"--- ENDPOINT ---
+test.Service/Method
+
+--- ASSERTS ---
+if .active then .count:number > 1 else .name:string > 1 end
+"#;
+
+        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
+        let mismatches = collect_assertion_type_mismatches(&doc);
+
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].rule_id, "SEM_T005");
+        assert_eq!(
+            mismatches[0].expression,
+            "if .active then .count:number > 1 else .name:string > 1 end"
+        );
+    }
+
+    #[test]
+    fn semantics_checks_every_comparison_in_conditional_branches() {
+        let content = r#"--- ENDPOINT ---
+test.Service/Method
+
+--- ASSERTS ---
+if .active then .count:number > 1 else .name:string > 1 and .tag:string > 2 end
+"#;
+
+        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
+        let mismatches = collect_assertion_type_mismatches(&doc);
+
+        assert_eq!(mismatches.len(), 2);
+        assert!(
+            mismatches
+                .iter()
+                .all(|mismatch| mismatch.rule_id == "SEM_T005")
+        );
+    }
+
+    #[test]
+    fn semantics_reports_chained_conditional_comparison_once_per_operator() {
+        let content = r#"--- ENDPOINT ---
+test.Service/Method
+
+--- ASSERTS ---
+if .active then .name:string > 1 > 2 else true end
+"#;
+
+        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
+        let mismatches = collect_assertion_type_mismatches(&doc);
+
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].rule_id, "SEM_T005");
+    }
+
+    #[test]
     fn semantics_multibyte_expression_no_panic() {
         let content = "--- ENDPOINT ---\ntest.Service/Method\n\n--- ASSERTS ---\n\u{ef}\u{ef} == 1\n.na\u{ef}ve == \"x\"\n";
 
         let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
         let _ = collect_assertion_type_mismatches(&doc);
 
-        let mismatch =
-            detect_type_mismatch(".na\u{ef}ve == \"x\"", plugin_signatures(), &HashMap::new());
-        assert!(mismatch.is_none(), "got: {:?}", mismatch);
+        let mismatches =
+            detect_type_mismatches(".na\u{ef}ve == \"x\"", plugin_signatures(), &HashMap::new());
+        assert!(mismatches.is_empty(), "got: {:?}", mismatches);
     }
 
     #[test]
@@ -1323,71 +1437,6 @@ test.Service/Method
     }
 
     #[test]
-    fn collect_deprecated_plugin_uuid() {
-        let content = r#"--- ENDPOINT ---
-test.Service/Method
-
---- ASSERTS ---
-@uuid(.id) == true
-"#;
-        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
-        let deprecated = collect_deprecated_plugin_calls(&doc);
-        assert_eq!(deprecated.len(), 1);
-        assert_eq!(deprecated[0].rule_id, "SEM_D001");
-        assert_eq!(deprecated[0].plugin_name, "uuid");
-        assert!(deprecated[0].message.contains("is_uuid"));
-    }
-
-    #[test]
-    fn collect_deprecated_plugin_email() {
-        let content = r#"--- ENDPOINT ---
-test.Service/Method
-
---- ASSERTS ---
-@email(.addr) == true
-"#;
-        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
-        let deprecated = collect_deprecated_plugin_calls(&doc);
-        assert_eq!(deprecated.len(), 1);
-        assert_eq!(deprecated[0].plugin_name, "email");
-    }
-
-    #[test]
-    fn collect_deprecated_plugin_empty() {
-        let content = r#"--- ENDPOINT ---
-test.Service/Method
-
---- ASSERTS ---
-@empty(.name)
-"#;
-        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
-        let deprecated = collect_deprecated_plugin_calls(&doc);
-        assert_eq!(deprecated.len(), 1);
-        assert_eq!(deprecated[0].plugin_name, "empty");
-    }
-
-    #[test]
-    fn collect_deprecated_plugin_finds_second_document_in_chain() {
-        let content = r#"--- ENDPOINT ---
-test.Service/Method
-
---- ASSERTS ---
-.ok == true
-
---- ENDPOINT ---
-test.Service/Method2
-
---- ASSERTS ---
-@uuid(.id) == true
-"#;
-        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
-        assert!(!doc.is_single_document(), "fixture must actually chain");
-        let deprecated = collect_deprecated_plugin_calls(&doc);
-        assert_eq!(deprecated.len(), 1);
-        assert_eq!(deprecated[0].plugin_name, "uuid");
-    }
-
-    #[test]
     fn collect_unknown_plugin_calls_finds_second_document_in_chain() {
         let content = r#"--- ENDPOINT ---
 test.Service/Method
@@ -1409,6 +1458,18 @@ test.Service/Method2
     }
 
     #[test]
+    fn deprecated_plugin_alias_is_unknown() {
+        let content = r#"--- ENDPOINT ---
+test.Service/Method
+
+--- ASSERTS ---
+@uuid(.id) == true
+"#;
+        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
+        assert_eq!(collect_unknown_plugin_calls(&doc).len(), 1);
+    }
+
+    #[test]
     fn collect_assertion_type_mismatches_finds_second_document_in_chain() {
         let content = r#"--- ENDPOINT ---
 test.Service/Method
@@ -1427,25 +1488,6 @@ test.Service/Method2
         let mismatches = collect_assertion_type_mismatches(&doc);
         assert_eq!(mismatches.len(), 1, "{mismatches:?}");
         assert_eq!(mismatches[0].rule_id, "SEM_T005");
-    }
-
-    #[test]
-    fn collect_deprecated_plugin_skips_canonical() {
-        let content = r#"--- ENDPOINT ---
-test.Service/Method
-
---- ASSERTS ---
-@is_uuid(.id) == true
-@is_empty(.name)
-@is_email(.addr)
-"#;
-        let doc = parser::parse_gctf_from_str(content, "test.gctf").unwrap();
-        let deprecated = collect_deprecated_plugin_calls(&doc);
-        assert!(
-            deprecated.is_empty(),
-            "Canonical names should not be flagged, got: {:?}",
-            deprecated
-        );
     }
 
     #[test]

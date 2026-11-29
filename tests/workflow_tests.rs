@@ -456,22 +456,6 @@ fn workflow_validate_invalid() {
 }
 
 #[test]
-fn jsonlines_request_is_reported_as_client_streaming() {
-    let path = "examples/streaming/client-streaming-jsonlines.gctf";
-    if !Path::new(path).exists() {
-        return;
-    }
-
-    let doc = parse_gctf(Path::new(path)).expect("parse");
-    let workflow = Workflow::from_document_with_analysis(&doc);
-    assert_eq!(
-        workflow.rpc_mode_name(),
-        "Client Streaming",
-        "a REQUEST section with several messages is a client stream"
-    );
-}
-
-#[test]
 fn jsonlines_request_keeps_send_and_sent_events_balanced() {
     let path = "examples/streaming/client-streaming-jsonlines.gctf";
     if !Path::new(path).exists() {

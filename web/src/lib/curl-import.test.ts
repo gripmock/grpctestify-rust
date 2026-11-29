@@ -26,6 +26,7 @@ describe('a curl command', () => {
     expect(c.path).toBe('/v1/users');
     expect(c.headers).toEqual({ 'content-type': 'application/json', authorization: 'Bearer t0ken' });
     expect(c.body).toBe('{"name":"Ada"}');
+    expect(c.options).toEqual({ follow_redirects: 'true' });
   });
 
   it('is a POST when it has a body and nobody said otherwise', () => {
@@ -52,6 +53,26 @@ describe('a curl command', () => {
     expect(c.ignored).toContain('-u');
     expect(c.ignored).toContain('--max-time 5');
     expect(c.ignored).not.toContain('--compressed');
+  });
+
+  it('reports each resolve mapping as unapplied without exposing credentials', () => {
+    const c = of("curl --resolve api.example.com:443:192.0.2.10 --resolve cdn.example.com:443:192.0.2.11 --oauth2-bearer private-token https://api.example.com/v1");
+
+    expect(c.ignored).toEqual([
+      '--oauth2-bearer',
+      '--resolve api.example.com:443:192.0.2.10 (mapping is not applied)',
+      '--resolve cdn.example.com:443:192.0.2.11 (mapping is not applied)',
+    ]);
+    expect(c.ignored.join(' ')).not.toContain('private-token');
+    expect(c.address).toBe('https://api.example.com');
+  });
+
+  it('defaults redirect following to false', () => {
+    expect(of('curl https://x.test/f').options).toEqual({});
+  });
+
+  it('preserves long-form redirect following', () => {
+    expect(of('curl --location https://x.test/f').options).toEqual({ follow_redirects: 'true' });
   });
 
   it('says when the command turned certificate checks off', () => {
@@ -94,12 +115,13 @@ describe('the curl a request writes out', () => {
       url: 'https://api.example.com/v1/users',
       headers: { 'content-type': 'application/json' },
       body: '{"name":"Ada"}',
+      options: { follow_redirects: 'true' },
     })).toBe(`curl -L -X POST 'https://api.example.com/v1/users' -H 'content-type: application/json' -d '{"name":"Ada"}'`);
   });
 
   it('leaves out what curl already assumes', () => {
     expect(toCurl({ method: 'GET', url: 'https://x.test/f', headers: {}, body: '' }))
-      .toBe(`curl -L 'https://x.test/f'`);
+      .toBe(`curl 'https://x.test/f'`);
   });
 
   it('quotes a value that would otherwise end the argument', () => {
@@ -113,6 +135,7 @@ describe('the curl a request writes out', () => {
       url: 'https://api.example.com/v1/users/7?full=true',
       headers: { authorization: 'Bearer t0ken' },
       body: '{"name":"Grace"}',
+      options: { follow_redirects: 'true' },
     });
     const back = parseCurl(parseShell(line));
     expect(back.method).toBe('PUT');
@@ -132,7 +155,7 @@ describe('a recorded HTTP call as a command line', () => {
       headers: { authorization: 'Bearer t' },
       body: '{"name":"Ada"}',
     });
-    expect(line).toContain("curl -L -X POST 'http://127.0.0.1:8899/v1/users'");
+    expect(line).toContain("curl -X POST 'http://127.0.0.1:8899/v1/users'");
     expect(line).toContain("-H 'authorization: Bearer t'");
     expect(line).toContain('{"name":"Ada"}');
   });
@@ -156,7 +179,7 @@ describe('which command was pasted', () => {
 describe('a curl line that names its binary by path', () => {
   it('is parsed like any other', () => {
     const bare = parseCurl(parseShell("curl -L -X POST 'http://127.0.0.1:8899/echo' -d '{\"a\":1}'"));
-    const pathy = parseCurl(parseShell("/usr/bin/curl -X POST 'http://127.0.0.1:8899/echo' -d '{\"a\":1}'"));
+    const pathy = parseCurl(parseShell("/usr/bin/curl -L -X POST 'http://127.0.0.1:8899/echo' -d '{\"a\":1}'"));
     expect(pathy).toEqual(bare);
     expect(pathy.address).toBe('http://127.0.0.1:8899');
     expect(pathy.path).toBe('/echo');
@@ -252,9 +275,15 @@ describe('flags that eat the word after them', () => {
 });
 
 describe('a copied curl and the call it stands for', () => {
-  it('follows redirects, because the workbench did', () => {
+  it('does not follow redirects when the workbench did not', () => {
     const line = toCurl({ method: 'GET', url: 'https://x.test/old', headers: {}, body: '' });
-    expect(line.startsWith('curl -L ')).toBe(true);
+    expect(line).toBe("curl 'https://x.test/old'");
+  });
+
+  it('follows redirects only when the workbench did', () => {
+    const line = toCurl({ method: 'GET', url: 'https://x.test/old', headers: {}, body: '', options: { follow_redirects: 'true' } });
+    expect(line).toBe("curl -L 'https://x.test/old'");
+    expect(parseCurl(parseShell(line)).options).toEqual({ follow_redirects: 'true' });
   });
 
   it('round-trips through the importer as the same request', () => {
@@ -263,7 +292,7 @@ describe('a copied curl and the call it stands for', () => {
     expect(back.method).toBe('GET');
     expect(back.address).toBe('https://x.test');
     expect(back.path).toBe('/old');
-    expect(back.ignored).toEqual([]);
+    expect(back.options).toEqual({});
   });
 });
 

@@ -1,3 +1,6 @@
+#[cfg(not(miri))]
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
 pub trait Clock {
     fn timestamp() -> i64;
     fn rfc3339() -> String;
@@ -11,14 +14,14 @@ impl Clock for SystemClock {
     fn timestamp() -> i64 {
         std::cfg_select! {
             miri => 0,
-            _ => chrono::Utc::now().timestamp(),
+            _ => OffsetDateTime::now_utc().unix_timestamp(),
         }
     }
 
     fn rfc3339() -> String {
         std::cfg_select! {
             miri => "1970-01-01T00:00:00+00:00".to_string(),
-            _ => chrono::Utc::now().to_rfc3339(),
+            _ => format_utc_rfc3339(OffsetDateTime::now_utc()),
         }
     }
 
@@ -45,6 +48,15 @@ impl Clock for SystemClock {
             },
         }
     }
+}
+
+#[allow(clippy::expect_used)]
+#[cfg(not(miri))]
+fn format_utc_rfc3339(timestamp: OffsetDateTime) -> String {
+    let formatted = timestamp
+        .format(&Rfc3339)
+        .expect("RFC3339 formatting a valid UTC timestamp cannot fail");
+    format!("{}+00:00", formatted.trim_end_matches('Z'))
 }
 
 pub fn now_timestamp() -> i64 {
@@ -77,6 +89,7 @@ pub const fn supports(_capability: Capability) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(not(miri))]
     #[test]
     fn system_clock_timestamp() {
         let ts = SystemClock::timestamp();
@@ -99,6 +112,7 @@ mod tests {
         assert!(rfc.contains('T'), "RFC3339 should contain T separator");
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn system_clock_unix_millis() {
         let ms = SystemClock::unix_millis();
@@ -109,6 +123,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn test_now_timestamp() {
         let ts = now_timestamp();
@@ -121,10 +136,21 @@ mod tests {
         assert!(rfc.contains('T'));
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn test_now_unix_millis() {
         let ms = now_unix_millis();
         assert!(ms > 1577836800000);
+    }
+
+    #[cfg(miri)]
+    #[test]
+    fn clock_uses_fixed_epoch_under_miri() {
+        assert_eq!(SystemClock::timestamp(), 0);
+        assert_eq!(SystemClock::unix_millis(), 0);
+        assert_eq!(now_timestamp(), 0);
+        assert_eq!(now_unix_millis(), 0);
+        assert!(!supports(Capability::RealtimeClock));
     }
 
     #[test]

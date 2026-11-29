@@ -70,6 +70,10 @@ pub fn build_grpcurl_command(
     if runner_helpers::parse_compression_option(&options) == Some(CompressionMode::Gzip) {
         parts.push("-gzip".to_string());
     }
+    if let Some(authority) = options.get("authority") {
+        parts.push("-authority".to_string());
+        parts.push(shell_quote(authority));
+    }
 
     if let Some(tls) = tls_config {
         if let Some(ca_cert) = tls.ca_cert_path {
@@ -220,6 +224,17 @@ pub async fn handle_grpcurl(args: &GrpcurlArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grpcurl_export_keeps_authority_separate_from_tls_server_name() {
+        let source = "--- ADDRESS ---\nhttps://localhost:443\n\n--- ENDPOINT ---\nsvc.Service/Call\n\n--- TLS ---\nserver_name: tls.example.test\n\n--- OPTIONS ---\nauthority: api.example.test\n";
+        let doc = parser::parse_gctf_from_str(source, "call.gctf").expect("parse document");
+        let output = build_grpcurl_command(&doc, Path::new("call.gctf"), Path::new("."), 1)
+            .expect("build grpcurl command");
+
+        assert!(output.command.contains("-authority 'api.example.test'"));
+        assert!(output.command.contains("-servername 'tls.example.test'"));
+    }
 
     #[test]
     fn test_grpcurl_address_parts() {

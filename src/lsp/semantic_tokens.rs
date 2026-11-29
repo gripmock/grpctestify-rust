@@ -36,8 +36,11 @@ pub fn build_semantic_tokens(content: &str) -> SemanticTokens {
                 let line = gctf_token.line as u32;
                 tokenize_line_as_assertion(text, line, &mut tokens);
             }
-            GctfTokenKind::Comment(_) | GctfTokenKind::Blank | GctfTokenKind::AttributeBlock(_) => {
-            }
+            GctfTokenKind::Comment(_)
+            | GctfTokenKind::CommentSpan
+            | GctfTokenKind::ContentSpan
+            | GctfTokenKind::Blank
+            | GctfTokenKind::AttributeBlock(_) => {}
         }
     }
 
@@ -127,6 +130,7 @@ fn tokenize_line_as_assertion(line: &str, line_num: u32, tokens: &mut Vec<SrcTok
             | TokenKind::Slash
             | TokenKind::Colon
             | TokenKind::VarDelim => continue,
+            TokenKind::TemplateVar(_) => VARIABLE,
             TokenKind::Ident(_) => VARIABLE,
         };
 

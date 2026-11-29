@@ -1,6 +1,6 @@
 pub mod analyzer;
-pub mod csv;
 pub mod definition;
+mod delimited;
 pub mod detect;
 pub mod driven;
 pub mod filter;
@@ -9,28 +9,33 @@ pub mod index_builder;
 pub mod memory;
 pub mod ndjson;
 pub mod schema;
-pub mod tsv;
 
 pub use analyzer::{
     IndexReason, IndexRequirement, SourceUsageAnalyzer, SourceUsagePlan, effective_source_name,
 };
 pub use apif_source_error::SourceError;
 pub use apif_twoq_cache::TwoQCache;
-pub use csv::CsvReader;
 pub use definition::{JoinType, SourceDefinition};
+pub use delimited::DelimitedReader;
 pub use detect::{SourceFormat, detect_format};
 pub use driven::SourceDrivenConfig;
 pub use filter::{FilterCondition, matches_all as matches_filter_all};
 pub use index::{IndexEntry, SourceIndex};
 pub use memory::InMemorySource;
 pub use ndjson::NdjsonReader;
-pub use tsv::TsvReader;
 
 use anyhow::Result;
 use apif_utils::FileUtils;
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
+
+pub(crate) fn read_first_line(path: &Path) -> Result<String> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    BufReader::new(std::fs::File::open(path)?).read_line(&mut line)?;
+    Ok(line)
+}
 
 pub trait SourceReader: Send {
     fn next_row(&mut self) -> Result<Option<SourceRow>>;
@@ -81,9 +86,9 @@ pub fn open_source_reader(
     match format {
         SourceFormat::Csv => {
             let delimiter = definition.delimiter.unwrap_or(b',');
-            Ok(Box::new(CsvReader::new_seekable(reader, delimiter)?))
+            Ok(Box::new(DelimitedReader::csv_seekable(reader, delimiter)?))
         }
-        SourceFormat::Tsv => Ok(Box::new(TsvReader::new_seekable(reader)?)),
+        SourceFormat::Tsv => Ok(Box::new(DelimitedReader::tsv_seekable(reader)?)),
         SourceFormat::Ndjson => Ok(Box::new(NdjsonReader::new_seekable(reader))),
     }
 }
@@ -114,6 +119,18 @@ pub fn row_to_template_variables(
 #[cfg(test)]
 mod tests {
     use crate::*;
+
+    #[test]
+    fn read_first_line_preserves_empty_input_and_line_ending() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        let crlf = dir.path().join("crlf");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::write(&crlf, "header\r\nrow\n").unwrap();
+
+        assert_eq!(read_first_line(&empty).unwrap(), "");
+        assert_eq!(read_first_line(&crlf).unwrap(), "header\r\n");
+    }
 
     #[test]
     fn row_to_template_variables_namespaced() {

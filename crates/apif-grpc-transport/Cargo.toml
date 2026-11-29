@@ -1,6 +1,6 @@
 [package]
 name = "apif-grpc-transport"
-version = "0.3.7"
+version = "0.3.12"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -26,10 +26,12 @@ tonic-reflection = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 prost-reflect = { workspace = true, features = ["serde"], optional = true }
 prost-types = { workspace = true, optional = true }
-protox = { version = "0.9", optional = true }
+protoc-bin-vendored = { version = "3", optional = true }
+tempfile = { version = "3", optional = true }
 tracing = { workspace = true, optional = true }
-rand = { version = "0.10", optional = true }
 rustls = { workspace = true, optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 
 [features]
 default = []
@@ -39,14 +41,22 @@ tonic-transport = [
   "dep:prost",
   "dep:prost-reflect",
   "dep:prost-types",
-  "dep:protox",
+  "dep:protoc-bin-vendored",
+  "dep:tempfile",
   "dep:tracing",
-  "dep:rand",
   "dep:rustls",
+  "dep:tower",
+  "dep:hyper-util",
 ]
+bench-internals = []
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+criterion = "0.8"
+
+[[bench]]
+name = "grpc_transform"
+harness = false
+required-features = ["tonic-transport", "bench-internals"]

@@ -1,48 +1,30 @@
 pub fn strip_assertion_comments(line: &str) -> Option<String> {
     let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    let mut in_string = false;
-    let mut quote_char = '\0';
-    let mut escaped = false;
     let mut saw_non_whitespace = false;
 
-    while let Some(ch) = chars.next() {
-        if in_string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == quote_char {
-                in_string = false;
-                quote_char = '\0';
-            }
-            continue;
-        }
-
-        if ch == '"' || ch == '\'' {
-            in_string = true;
-            quote_char = ch;
-            out.push(ch);
-            saw_non_whitespace = true;
-            continue;
-        }
-
-        if ch == '#' {
+    for item in apif_ast::text_scanner::TextScanner::new(
+        line,
+        apif_ast::text_scanner::CommentRules {
+            hash: true,
+            ..apif_ast::text_scanner::CommentRules::default()
+        },
+    ) {
+        if item.state == apif_ast::text_scanner::TextState::InComment {
             break;
         }
 
-        if ch == '/' && chars.next_if_eq(&'/').is_some() {
+        if item.state == apif_ast::text_scanner::TextState::InCode
+            && item.ch == '/'
+            && line[item.position..].starts_with("//")
+        {
             if !saw_non_whitespace {
                 break;
             }
             let prev_is_whitespace = out.chars().last().is_none_or(char::is_whitespace);
             if prev_is_whitespace {
-                let next = chars.clone().find(|c| !c.is_whitespace());
+                let next = line[item.position + 2..]
+                    .chars()
+                    .find(|c| !c.is_whitespace());
                 let looks_like_jq_operand = next.is_some_and(|c| {
                     c.is_ascii_digit()
                         || matches!(c, '.' | '$' | '"' | '\'' | '(' | '[' | '{' | '@')
@@ -52,14 +34,21 @@ pub fn strip_assertion_comments(line: &str) -> Option<String> {
                 }
             }
             out.push('/');
-            out.push('/');
             continue;
         }
 
-        if !ch.is_whitespace() {
+        if item.state == apif_ast::text_scanner::TextState::InString {
+            if item.ch == '"' || item.ch == '\'' {
+                saw_non_whitespace = true;
+            }
+            out.push(item.ch);
+            continue;
+        }
+
+        if !item.ch.is_whitespace() {
             saw_non_whitespace = true;
         }
-        out.push(ch);
+        out.push(item.ch);
     }
 
     let trimmed = out.trim();

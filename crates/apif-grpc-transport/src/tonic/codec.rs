@@ -1,29 +1,24 @@
-use prost::Message;
 use prost_reflect::{DynamicMessage, MessageDescriptor};
 use tonic::Status;
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 
-pub struct DynamicCodec {
-    _input_desc: MessageDescriptor,
+pub struct BytesCodec {
     output_desc: MessageDescriptor,
 }
 
-impl DynamicCodec {
-    pub fn new(input_desc: MessageDescriptor, output_desc: MessageDescriptor) -> Self {
-        Self {
-            _input_desc: input_desc,
-            output_desc,
-        }
+impl BytesCodec {
+    pub fn new(output_desc: MessageDescriptor) -> Self {
+        Self { output_desc }
     }
 }
 
-impl Codec for DynamicCodec {
-    type Encode = DynamicMessage;
+impl Codec for BytesCodec {
+    type Encode = prost::bytes::Bytes;
     type Decode = DynamicMessage;
-    type Encoder = DynamicEncoder;
+    type Encoder = BytesEncoder;
     type Decoder = DynamicDecoder;
     fn encoder(&mut self) -> Self::Encoder {
-        DynamicEncoder::new(self._input_desc.clone())
+        BytesEncoder
     }
     fn decoder(&mut self) -> Self::Decoder {
         DynamicDecoder {
@@ -32,20 +27,14 @@ impl Codec for DynamicCodec {
     }
 }
 
-pub struct DynamicEncoder {
-    _desc: MessageDescriptor,
-}
-impl DynamicEncoder {
-    pub fn new(desc: MessageDescriptor) -> Self {
-        Self { _desc: desc }
-    }
-}
-impl Encoder for DynamicEncoder {
-    type Item = DynamicMessage;
+pub struct BytesEncoder;
+impl Encoder for BytesEncoder {
+    type Item = prost::bytes::Bytes;
     type Error = Status;
     fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
-        item.encode(dst)
-            .map_err(|e| Status::internal(format!("Encoding error: {}", e)))
+        use prost::bytes::BufMut;
+        dst.put_slice(&item);
+        Ok(())
     }
 }
 

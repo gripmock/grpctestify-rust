@@ -10,18 +10,13 @@ const ITEMS = [
 ];
 
 describe('a tab strip', () => {
-  it('says which tab is the current one', () => {
+  it('marks the current tab and keeps one tab stop', () => {
     const ui = mount(<Tabs items={ITEMS} value="b" onChange={() => {}} />);
     const tabs = ui.all('[role="tab"]');
     expect(tabs).toHaveLength(3);
     expect(tabs.map(t => t.getAttribute('aria-selected'))).toEqual(['false', 'true', 'false']);
+    expect(tabs.map(t => t.tabIndex)).toEqual([-1, 0, -1]);
     expect(ui.get('[role="tablist"]')).toBeTruthy();
-    ui.unmount();
-  });
-
-  it('keeps one tab stop for the strip', () => {
-    const ui = mount(<Tabs items={ITEMS} value="b" onChange={() => {}} />);
-    expect(ui.all('[role="tab"]').map(t => t.tabIndex)).toEqual([-1, 0, -1]);
     ui.unmount();
   });
 

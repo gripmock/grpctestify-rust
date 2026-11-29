@@ -38,10 +38,43 @@ impl EchoService for EchoServiceImpl {
 
     async fn echo(&self, request: Request<EchoRequest>) -> Result<Response<EchoResponse>, Status> {
         let inner = request.into_inner();
-        Ok(Response::new(EchoResponse {
+        if inner.text == "metadata-trailers" {
+            let mut status = Status::internal("metadata trailers");
+            let metadata = status.metadata_mut();
+            metadata.append(
+                "x-repeat",
+                tonic::metadata::MetadataValue::from_static("one"),
+            );
+            metadata.append(
+                "x-repeat",
+                tonic::metadata::MetadataValue::from_static("two"),
+            );
+            metadata.append_bin(
+                tonic::metadata::MetadataKey::from_static("x-payload-bin"),
+                tonic::metadata::MetadataValue::from_bytes(&[0, 255]),
+            );
+            return Err(status);
+        }
+        let mut response = Response::new(EchoResponse {
             text: inner.text,
             count: inner.count,
-        }))
+        });
+        if response.get_ref().text == "metadata" {
+            let metadata = response.metadata_mut();
+            metadata.append(
+                "x-repeat",
+                tonic::metadata::MetadataValue::from_static("one"),
+            );
+            metadata.append(
+                "x-repeat",
+                tonic::metadata::MetadataValue::from_static("two"),
+            );
+            metadata.append_bin(
+                tonic::metadata::MetadataKey::from_static("x-payload-bin"),
+                tonic::metadata::MetadataValue::from_bytes(&[0, 255]),
+            );
+        }
+        Ok(response)
     }
 
     async fn repeat(

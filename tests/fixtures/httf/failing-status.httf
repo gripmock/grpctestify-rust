@@ -1,0 +1,8 @@
+--- ADDRESS ---
+http://localhost:8080
+
+--- ENDPOINT ---
+GET /missing
+
+--- ASSERTS ---
+@status() == 200

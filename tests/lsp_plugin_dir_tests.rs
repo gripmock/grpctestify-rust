@@ -63,10 +63,9 @@ fn lsp_recognizes_a_convention_directory_plugin() {
     // Diagnostics: registering the convention dir's plugin names (the same
     // call `initialize()` makes) must suppress the false-positive
     // "unknown plugin" error for @is_even...
-    apif_semantics::register_extra_plugin_names(grpctestify::commands::check::rhai_plugin_names());
-    apif_optimizer::register_extra_boolean_plugins(
-        grpctestify::commands::check::rhai_boolean_plugin_names(),
-    );
+    let plugin_metadata = grpctestify::plugins::rhai_plugin::configured_plugin_metadata();
+    apif_semantics::register_extra_plugin_names(plugin_metadata.plugin_names);
+    apif_optimizer::register_extra_boolean_plugins(plugin_metadata.optimizer_safe_boolean_names);
     let diagnostics = handlers::collect_semantic_diagnostics(&doc, content);
     assert!(
         !diagnostics

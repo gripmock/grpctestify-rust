@@ -7,7 +7,11 @@ use apif_plugins::marketplace::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use crate::cli::args::{PluginsInstallArgs, PluginsListArgs, PluginsRemoveArgs, PluginsUpdateArgs};
+use crate::cli::args::{
+    PluginsInfoArgs, PluginsInstallArgs, PluginsListArgs, PluginsRemoveArgs, PluginsSearchArgs,
+    PluginsUpgradeArgs,
+};
+use std::io::Write;
 
 fn target_plugins_dir(global: bool) -> Result<PathBuf> {
     if global {
@@ -16,6 +20,114 @@ fn target_plugins_dir(global: bool) -> Result<PathBuf> {
     } else {
         Ok(apif_plugins::rhai_plugin::project_plugin_dir())
     }
+}
+
+fn catalog_cache_path() -> Result<PathBuf> {
+    apif_plugins::rhai_plugin::user_plugin_dir()
+        .map(|dir| dir.join("catalog.yaml"))
+        .context("cannot resolve the official plugin catalogue cache ($HOME/%USERPROFILE% not set)")
+}
+
+fn write_catalog_cache(path: &Path, yaml: &str) -> Result<marketplace::PluginCatalog> {
+    let catalog = marketplace::parse_catalog(yaml).map_err(anyhow::Error::msg)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("catalog cache path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(yaml.as_bytes())?;
+    staged.persist(path).map_err(|e| e.error)?;
+    Ok(catalog)
+}
+
+fn read_catalog_cache() -> Result<marketplace::PluginCatalog> {
+    let path = catalog_cache_path()?;
+    let yaml = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "official catalogue cache is missing at {}; run `grpctestify plugins update`",
+            path.display()
+        )
+    })?;
+    marketplace::parse_catalog(&yaml).map_err(anyhow::Error::msg)
+}
+
+fn matching_catalog_plugins<'a>(
+    catalog: &'a marketplace::PluginCatalog,
+    query: &str,
+) -> Vec<&'a marketplace::CatalogPlugin> {
+    let query = query.to_lowercase();
+    catalog
+        .plugins
+        .iter()
+        .filter(|plugin| {
+            plugin.name.to_lowercase().contains(&query)
+                || plugin.description.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+fn find_catalog_plugin(name: &str) -> Result<marketplace::CatalogPlugin> {
+    let path = catalog_cache_path()?;
+    if !path.exists() {
+        handle_plugins_update()?;
+    }
+    let catalog = read_catalog_cache()?;
+    catalog
+        .plugins
+        .into_iter()
+        .find(|plugin| plugin.name == name)
+        .ok_or_else(|| anyhow::anyhow!("{name:?} is not in the official plugin catalogue"))
+}
+
+pub fn handle_plugins_update() -> Result<()> {
+    const CATALOG_URL: &str = "https://github.com/gripmock/grpctestify-plugins.git";
+    let temp = tempfile::tempdir()?;
+    let repo = clone_shallow(CATALOG_URL, temp.path(), None)?;
+    let work_dir = repo
+        .workdir()
+        .ok_or_else(|| anyhow::anyhow!("clone of official plugin catalogue has no working tree"))?;
+    let yaml = std::fs::read_to_string(work_dir.join("catalog.yaml"))
+        .context("official catalogue is missing catalog.yaml")?;
+    let path = catalog_cache_path()?;
+    let catalog = write_catalog_cache(&path, &yaml)?;
+    println!(
+        "updated official plugin catalogue ({} plugins)",
+        catalog.plugins.len()
+    );
+    Ok(())
+}
+
+pub fn handle_plugins_search(args: &PluginsSearchArgs) -> Result<()> {
+    let catalog = read_catalog_cache()?;
+    let matches = matching_catalog_plugins(&catalog, &args.query);
+    if matches.is_empty() {
+        println!("No official plugins found for {:?}.", args.query);
+    } else {
+        for plugin in matches {
+            println!("{} — {}", plugin.name, plugin.description);
+        }
+    }
+    Ok(())
+}
+
+pub fn handle_plugins_info(args: &PluginsInfoArgs) -> Result<()> {
+    let catalog = read_catalog_cache()?;
+    let plugin = catalog
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == args.name)
+        .ok_or_else(|| {
+            anyhow::anyhow!("{:?} is not in the official plugin catalogue", args.name)
+        })?;
+    println!("{} — {}", plugin.name, plugin.description);
+    println!("  source: {} @{}", plugin.repository, plugin.version);
+    println!("  commit: {}", plugin.commit);
+    println!("  files:");
+    for file in &plugin.files {
+        println!("    {} ({})", file.path, file.sha256);
+    }
+    println!("  origin: official catalogue (unsigned)");
+    Ok(())
 }
 
 fn list_remote_tags(url: &str) -> Result<Vec<String>> {
@@ -77,9 +189,16 @@ struct Installed {
     resolved_version: Option<String>,
     files: Vec<LockedFile>,
     description: Option<String>,
+    _staging: tempfile::TempDir,
+    staged_plugin: PathBuf,
+    destination: PathBuf,
 }
 
-fn install_source(source: &InstallSource, plugins_dir: &Path) -> Result<Installed> {
+fn install_source(
+    source: &InstallSource,
+    plugins_dir: &Path,
+    official: Option<&marketplace::CatalogPlugin>,
+) -> Result<Installed> {
     let (ref_name, resolved_version) = resolve_ref(source)?;
     let tmp = tempfile::tempdir()?;
     let repo = clone_shallow(&source.clone_url(), tmp.path(), ref_name.as_deref())?;
@@ -101,12 +220,18 @@ fn install_source(source: &InstallSource, plugins_dir: &Path) -> Result<Installe
     }
 
     let (rhai_files, manifest) = resolve_install_files(&source_dir, &source.key())?;
+    if let Some(plugin) = official {
+        validate_catalog_files(plugin, &resolved_commit, &source_dir, &rhai_files)?;
+    }
 
     let dest = marketplace::install_dir(plugins_dir, source);
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest)?;
-    }
-    std::fs::create_dir_all(&dest)?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("plugin install path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let staged_plugin = staging.path().join("plugin");
+    std::fs::create_dir(&staged_plugin)?;
 
     let mut files = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
@@ -120,14 +245,14 @@ fn install_source(source: &InstallSource, plugins_dir: &Path) -> Result<Installe
         }
         let bytes = std::fs::read(path)?;
         let sha256 = marketplace::sha256_hex(&bytes);
-        std::fs::write(dest.join(&name), &bytes)?;
+        std::fs::write(staged_plugin.join(&name), &bytes)?;
         files.push(LockedFile { path: name, sha256 });
     }
 
     if manifest.is_some() {
         let manifest_src = source_dir.join(marketplace::MANIFEST_FILE_NAME);
         if let Ok(bytes) = std::fs::read(&manifest_src) {
-            let _ = std::fs::write(dest.join(marketplace::MANIFEST_FILE_NAME), bytes);
+            let _ = std::fs::write(staged_plugin.join(marketplace::MANIFEST_FILE_NAME), bytes);
         }
     }
 
@@ -136,7 +261,140 @@ fn install_source(source: &InstallSource, plugins_dir: &Path) -> Result<Installe
         resolved_version,
         files,
         description: manifest.and_then(|m| m.description),
+        _staging: staging,
+        staged_plugin,
+        destination: dest,
     })
+}
+
+fn commit_staged_plugin(
+    staged_plugin: &Path,
+    destination: &Path,
+    lock_path: &Path,
+    lock: &Lockfile,
+) -> Result<()> {
+    let lock_yaml = yaml_serde::to_string(lock)?;
+    let lock_parent = lock_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("plugin lockfile path has no parent"))?;
+    std::fs::create_dir_all(lock_parent)?;
+    let mut staged_lock = tempfile::NamedTempFile::new_in(lock_parent)?;
+    staged_lock.write_all(lock_yaml.as_bytes())?;
+
+    let parent = destination
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("plugin install path has no parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let backup = tempfile::tempdir_in(parent)?;
+    let backup_plugin = backup.path().join("previous");
+    let had_previous = destination.exists();
+    if had_previous {
+        std::fs::rename(destination, &backup_plugin)?;
+    }
+
+    if let Err(error) = std::fs::rename(staged_plugin, destination) {
+        if had_previous && let Err(restore_error) = std::fs::rename(&backup_plugin, destination) {
+            let backup_path = backup_plugin.display().to_string();
+            std::mem::forget(backup);
+            bail!(
+                "replacing plugin failed ({error}) and restoring the previous plugin failed ({restore_error}); previous files remain at {backup_path}"
+            );
+        }
+        return Err(error).context("replacing staged plugin");
+    }
+
+    if let Err(error) = staged_lock.persist(lock_path) {
+        if let Err(rollback_error) = std::fs::remove_dir_all(destination) {
+            let backup_path = backup_plugin.display().to_string();
+            std::mem::forget(backup);
+            bail!(
+                "committing plugin lockfile failed ({}), and removing the new plugin failed ({rollback_error}); previous files remain at {backup_path}",
+                error.error
+            );
+        }
+        if had_previous && let Err(restore_error) = std::fs::rename(&backup_plugin, destination) {
+            let backup_path = backup_plugin.display().to_string();
+            std::mem::forget(backup);
+            bail!(
+                "committing plugin lockfile failed ({}), and restoring the previous plugin failed ({restore_error}); previous files remain at {backup_path}",
+                error.error
+            );
+        }
+        return Err(error.error).context("committing plugin lockfile");
+    }
+    Ok(())
+}
+
+fn commit_upgrade(
+    lock: &mut Lockfile,
+    entry: LockedPlugin,
+    staged_plugin: &Path,
+    destination: &Path,
+    lock_path: &Path,
+) -> Result<()> {
+    let mut updated_lock = lock.clone();
+    updated_lock.upsert(entry);
+    commit_staged_plugin(staged_plugin, destination, lock_path, &updated_lock)?;
+    *lock = updated_lock;
+    Ok(())
+}
+
+fn upgrade_each(
+    entries: &[LockedPlugin],
+    mut upgrade: impl FnMut(&LockedPlugin) -> Result<()>,
+) -> Vec<(String, anyhow::Error)> {
+    entries
+        .iter()
+        .filter_map(|entry| upgrade(entry).err().map(|error| (entry.key.clone(), error)))
+        .collect()
+}
+
+fn validate_catalog_files(
+    plugin: &marketplace::CatalogPlugin,
+    resolved_commit: &str,
+    source_dir: &Path,
+    files: &[PathBuf],
+) -> Result<()> {
+    if !resolved_commit.eq_ignore_ascii_case(&plugin.commit) {
+        bail!(
+            "{}: commit mismatch (catalogue {}, fetched {})",
+            plugin.name,
+            plugin.commit,
+            resolved_commit
+        );
+    }
+
+    let expected: std::collections::HashMap<_, _> = plugin
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.sha256.as_str()))
+        .collect();
+    let mut actual = std::collections::HashMap::new();
+    for path in files {
+        let relative = path.strip_prefix(source_dir)?;
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let bytes = std::fs::read(path)?;
+        let sha256 = marketplace::sha256_hex(&bytes);
+        if !expected.contains_key(relative.as_str()) {
+            bail!("{}: unexpected Rhai file {relative:?}", plugin.name);
+        }
+        if actual.insert(relative.clone(), sha256.clone()).is_some() {
+            bail!("{}: duplicate Rhai file {relative:?}", plugin.name);
+        }
+        if expected[relative.as_str()] != sha256 {
+            bail!(
+                "{}: SHA-256 mismatch for {relative:?} (expected {}, found {sha256})",
+                plugin.name,
+                expected[relative.as_str()]
+            );
+        }
+    }
+    for file in &plugin.files {
+        if !actual.contains_key(&file.path) {
+            bail!("{}: missing catalogue file {:?}", plugin.name, file.path);
+        }
+    }
+    Ok(())
 }
 
 fn escapes_source(path: &Path, root: &Path) -> bool {
@@ -254,9 +512,26 @@ fn print_summary(action: &str, source: &InstallSource, installed: &Installed) {
 }
 
 pub fn handle_plugins_install(args: &PluginsInstallArgs) -> Result<()> {
-    let source = marketplace::parse_source(&args.source).map_err(anyhow::Error::msg)?;
+    let (source, official) = match marketplace::parse_source(&args.source) {
+        Ok(source) => (source, None),
+        Err(_) if !args.source.contains('/') => {
+            let plugin = find_catalog_plugin(&args.source)?;
+            let mut source = plugin.repository.clone();
+            if let Some(subpath) = &plugin.subpath {
+                source.push('/');
+                source.push_str(subpath);
+            }
+            source.push('@');
+            source.push_str(&plugin.version);
+            (
+                marketplace::parse_source(&source).map_err(anyhow::Error::msg)?,
+                Some(plugin),
+            )
+        }
+        Err(error) => return Err(anyhow::Error::msg(error)),
+    };
     let plugins_dir = target_plugins_dir(args.global)?;
-    let installed = install_source(&source, &plugins_dir)?;
+    let installed = install_source(&source, &plugins_dir, official.as_ref())?;
 
     let lock_path = marketplace::lockfile_path(&plugins_dir);
     let mut lock = Lockfile::read(&lock_path);
@@ -265,14 +540,28 @@ pub fn handle_plugins_install(args: &PluginsInstallArgs) -> Result<()> {
         host: source.host.clone(),
         owner: source.owner.clone(),
         repo: source.repo.clone(),
+        catalog_name: official.as_ref().map(|plugin| plugin.name.clone()),
+        origin: Some(if official.is_some() {
+            marketplace::PluginOrigin::Official
+        } else {
+            marketplace::PluginOrigin::ThirdParty
+        }),
         subpath: source.subpath.clone(),
-        requested: raw_spec(&args.source),
+        requested: official
+            .as_ref()
+            .map(|plugin| plugin.version.clone())
+            .or_else(|| raw_spec(&args.source)),
         resolved_version: installed.resolved_version.clone(),
         resolved_commit: installed.resolved_commit.clone(),
-        installed_at: chrono::Utc::now().to_rfc3339(),
+        installed_at: apif_cfg_runtime::now_rfc3339(),
         files: installed.files.clone(),
     });
-    lock.write(&lock_path)?;
+    commit_staged_plugin(
+        &installed.staged_plugin,
+        &installed.destination,
+        &lock_path,
+        &lock,
+    )?;
 
     print_summary("installed", &source, &installed);
     Ok(())
@@ -306,9 +595,15 @@ pub fn handle_plugins_list(args: &PluginsListArgs) -> Result<()> {
         println!("{label} ({}):", dir.display());
         for p in &lock.plugins {
             let version = p.resolved_version.as_deref().unwrap_or("-");
+            let name = p.catalog_name.as_deref().unwrap_or(&p.key);
+            let origin = match p.origin.unwrap_or(marketplace::PluginOrigin::ThirdParty) {
+                marketplace::PluginOrigin::Official => "official",
+                marketplace::PluginOrigin::ThirdParty => "third-party",
+            };
             println!(
-                "  {}  {}  {}  ({} files)",
-                p.key,
+                "  {}  {}  {}  {}  ({} files)",
+                name,
+                origin,
                 version,
                 &p.resolved_commit[..12.min(p.resolved_commit.len())],
                 p.files.len()
@@ -365,66 +660,367 @@ pub fn handle_plugins_remove(args: &PluginsRemoveArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_plugins_update(args: &PluginsUpdateArgs) -> Result<()> {
+pub fn handle_plugins_upgrade(args: &PluginsUpgradeArgs) -> Result<()> {
     let plugins_dir = target_plugins_dir(args.global)?;
     let lock_path = marketplace::lockfile_path(&plugins_dir);
     let mut lock = Lockfile::read(&lock_path);
 
-    let keys: Vec<String> = match &args.name {
-        Some(name) => vec![name.clone()],
-        None => lock.plugins.iter().map(|p| p.key.clone()).collect(),
+    let entries = match &args.name {
+        Some(name) => vec![
+            lock.get(name)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("{name} is not installed"))?,
+        ],
+        None => lock.plugins.clone(),
     };
-    if keys.is_empty() {
+    if entries.is_empty() {
         println!("No installed plugins.");
         return Ok(());
     }
 
-    for key in keys {
-        let Some(entry) = lock.get(&key).cloned() else {
-            bail!("{key} is not installed");
+    let failures = upgrade_each(&entries, |entry| {
+        let key = entry.key.clone();
+        let (source, official) = if entry.origin == Some(marketplace::PluginOrigin::Official) {
+            let catalog = read_catalog_cache()?;
+            let name = entry
+                .catalog_name
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("{key} is official but has no catalogue name"))?;
+            let (source, plugin) = source_for_installed_official(entry, &catalog, name)?;
+            (source, Some(plugin))
+        } else {
+            let mut source_str = format!("{}/{}/{}", entry.host, entry.owner, entry.repo);
+            if let Some(sub) = &entry.subpath {
+                source_str.push('/');
+                source_str.push_str(sub);
+            }
+            if let Some(spec) = &entry.requested {
+                source_str.push('@');
+                source_str.push_str(spec);
+            }
+            (
+                marketplace::parse_source(&source_str).map_err(anyhow::Error::msg)?,
+                None,
+            )
         };
-        let mut source_str = format!("{}/{}/{}", entry.host, entry.owner, entry.repo);
-        if let Some(sub) = &entry.subpath {
-            source_str.push('/');
-            source_str.push_str(sub);
-        }
-        if let Some(spec) = &entry.requested {
-            source_str.push('@');
-            source_str.push_str(spec);
-        }
-        let source = marketplace::parse_source(&source_str).map_err(anyhow::Error::msg)?;
-        let installed = install_source(&source, &plugins_dir)?;
+        let installed = install_source(&source, &plugins_dir, official.as_ref())?;
 
         if installed.resolved_commit == entry.resolved_commit {
             println!(
                 "{key} already up to date ({})",
                 &entry.resolved_commit[..12.min(entry.resolved_commit.len())]
             );
-            continue;
+            return Ok(());
         }
 
-        lock.upsert(LockedPlugin {
-            key: source.key(),
+        let updated_entry = LockedPlugin {
+            key: entry.key.clone(),
             host: source.host.clone(),
             owner: source.owner.clone(),
             repo: source.repo.clone(),
+            catalog_name: entry.catalog_name.clone(),
+            origin: entry.origin,
             subpath: source.subpath.clone(),
-            requested: entry.requested.clone(),
-            resolved_version: installed.resolved_version.clone(),
+            requested: official
+                .as_ref()
+                .map(|plugin| plugin.version.clone())
+                .or_else(|| entry.requested.clone()),
+            resolved_version: official
+                .as_ref()
+                .map(|plugin| plugin.version.clone())
+                .or_else(|| installed.resolved_version.clone()),
             resolved_commit: installed.resolved_commit.clone(),
-            installed_at: chrono::Utc::now().to_rfc3339(),
+            installed_at: apif_cfg_runtime::now_rfc3339(),
             files: installed.files.clone(),
-        });
+        };
+        commit_upgrade(
+            &mut lock,
+            updated_entry,
+            &installed.staged_plugin,
+            &installed.destination,
+            &lock_path,
+        )?;
         print_summary("updated", &source, &installed);
-    }
+        Ok(())
+    });
 
-    lock.write(&lock_path)?;
-    Ok(())
+    if failures.is_empty() {
+        return Ok(());
+    }
+    for (key, error) in &failures {
+        eprintln!("failed to upgrade {key}: {error:#}");
+    }
+    bail!("{} plugin upgrade(s) failed", failures.len())
+}
+
+fn source_for_catalog_plugin(plugin: &marketplace::CatalogPlugin) -> Result<InstallSource> {
+    let mut source = plugin.repository.clone();
+    if let Some(subpath) = &plugin.subpath {
+        source.push('/');
+        source.push_str(subpath);
+    }
+    source.push('@');
+    source.push_str(&plugin.version);
+    marketplace::parse_source(&source).map_err(anyhow::Error::msg)
+}
+
+fn source_for_installed_official(
+    installed: &LockedPlugin,
+    catalog: &marketplace::PluginCatalog,
+    name: &str,
+) -> Result<(InstallSource, marketplace::CatalogPlugin)> {
+    let plugin = catalog
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == name)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("official plugin {name:?} is no longer in the catalogue"))?;
+    let source = source_for_catalog_plugin(&plugin)?;
+    if source.key() != installed.key || source.subpath != installed.subpath {
+        bail!(
+            "{name}: official source identity changed; install the renamed source as a new plugin"
+        );
+    }
+    Ok((source, plugin))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(miri))]
+    fn test_catalog_plugin(commit: &str, path: &str, sha256: String) -> marketplace::CatalogPlugin {
+        marketplace::CatalogPlugin {
+            name: "example".to_string(),
+            description: "Example plugin".to_string(),
+            repository: "github.com/gripmock/example".to_string(),
+            subpath: None,
+            version: "v1.0.0".to_string(),
+            commit: commit.to_string(),
+            files: vec![marketplace::CatalogFile {
+                path: path.to_string(),
+                sha256,
+            }],
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn invalid_catalog_refresh_keeps_the_last_valid_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.yaml");
+        let previous = "schema_version: 1\nplugins: []\n";
+        std::fs::write(&path, previous).unwrap();
+
+        assert!(write_catalog_cache(&path, "not valid yaml: [").is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), previous);
+    }
+
+    #[test]
+    fn catalog_search_matches_names_and_descriptions_without_case_sensitivity() {
+        let catalog = marketplace::parse_catalog(include_str!(
+            "../../crates/apif-plugins/tests/fixtures/catalog.yaml"
+        ))
+        .unwrap();
+        assert_eq!(matching_catalog_plugins(&catalog, "JSON").len(), 1);
+        assert_eq!(matching_catalog_plugins(&catalog, "value").len(), 1);
+        assert!(matching_catalog_plugins(&catalog, "missing").is_empty());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn official_release_requires_the_catalogued_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("check.rhai");
+        std::fs::write(&file, "true").unwrap();
+        let entry = test_catalog_plugin(
+            "0123456789abcdef0123456789abcdef01234567",
+            "check.rhai",
+            marketplace::sha256_hex(b"true"),
+        );
+        let err = validate_catalog_files(
+            &entry,
+            "1123456789abcdef0123456789abcdef01234567",
+            dir.path(),
+            &[file],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("commit mismatch"));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn official_release_requires_exact_files_and_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("check.rhai");
+        std::fs::write(&file, "false").unwrap();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let entry = test_catalog_plugin(commit, "check.rhai", marketplace::sha256_hex(b"true"));
+        let err = validate_catalog_files(&entry, commit, dir.path(), &[file]).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn official_upgrade_uses_catalogue_release_for_the_locked_name() {
+        let catalog = marketplace::parse_catalog(include_str!(
+            "../../crates/apif-plugins/tests/fixtures/catalog.yaml"
+        ))
+        .unwrap();
+        let installed = LockedPlugin {
+            key: "github.com/gripmock/json-key".to_string(),
+            host: "github.com".to_string(),
+            owner: "gripmock".to_string(),
+            repo: "json-key".to_string(),
+            catalog_name: Some("json-key".to_string()),
+            origin: Some(marketplace::PluginOrigin::Official),
+            subpath: Some("plugins".to_string()),
+            requested: Some("v1.0.0".to_string()),
+            resolved_version: Some("v1.0.0".to_string()),
+            resolved_commit: "1123456789abcdef0123456789abcdef01234567".to_string(),
+            installed_at: "2026-01-01T00:00:00Z".to_string(),
+            files: vec![],
+        };
+
+        let (source, release) =
+            source_for_installed_official(&installed, &catalog, "json-key").unwrap();
+        assert_eq!(release.commit, catalog.plugins[0].commit);
+        assert_eq!(source.version, VersionSpec::Exact("v1.2.3".to_string()));
+    }
+
+    #[test]
+    fn upgrading_all_plugins_continues_after_an_entry_fails() {
+        let entries = vec![
+            LockedPlugin {
+                key: "first".to_string(),
+                host: "github.com".to_string(),
+                owner: "owner".to_string(),
+                repo: "first".to_string(),
+                catalog_name: None,
+                origin: None,
+                subpath: None,
+                requested: None,
+                resolved_version: None,
+                resolved_commit: "one".to_string(),
+                installed_at: String::new(),
+                files: vec![],
+            },
+            LockedPlugin {
+                key: "second".to_string(),
+                host: "github.com".to_string(),
+                owner: "owner".to_string(),
+                repo: "second".to_string(),
+                catalog_name: None,
+                origin: None,
+                subpath: None,
+                requested: None,
+                resolved_version: None,
+                resolved_commit: "two".to_string(),
+                installed_at: String::new(),
+                files: vec![],
+            },
+        ];
+        let mut attempted = Vec::new();
+
+        let failures = upgrade_each(&entries, |entry| {
+            attempted.push(entry.key.clone());
+            if entry.key == "first" {
+                bail!("fetch failed");
+            }
+            Ok(())
+        });
+
+        assert_eq!(attempted, ["first", "second"]);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, "first");
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn failed_upgrade_commit_does_not_change_the_in_memory_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lock = Lockfile::default();
+        let mut entry = LockedPlugin {
+            key: "github.com/owner/repo".to_string(),
+            host: "github.com".to_string(),
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            catalog_name: None,
+            origin: None,
+            subpath: None,
+            requested: Some("main".to_string()),
+            resolved_version: None,
+            resolved_commit: "old".to_string(),
+            installed_at: String::new(),
+            files: vec![],
+        };
+        lock.upsert(entry.clone());
+        entry.resolved_commit = "new".to_string();
+
+        assert!(
+            commit_upgrade(
+                &mut lock,
+                entry,
+                &dir.path().join("missing-stage"),
+                &dir.path().join("installed/plugin"),
+                &dir.path().join("plugins.lock.yaml"),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            lock.get("github.com/owner/repo").unwrap().resolved_commit,
+            "old"
+        );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn failed_staged_replacement_preserves_plugin_and_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("installed/plugin");
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(destination.join("check.rhai"), "old").unwrap();
+        let lock_path = dir.path().join("plugins.lock.yaml");
+        std::fs::write(&lock_path, "old-lock-state").unwrap();
+
+        assert!(
+            commit_staged_plugin(
+                &dir.path().join("missing-stage"),
+                &destination,
+                &lock_path,
+                &Lockfile::default(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("check.rhai")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lock_path).unwrap(),
+            "old-lock-state"
+        );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn staged_replacement_commits_plugin_and_lockfile_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("installed/plugin");
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(destination.join("check.rhai"), "old").unwrap();
+        let staged = dir.path().join("staging/plugin");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("check.rhai"), "new").unwrap();
+        let lock_path = dir.path().join("plugins.lock.yaml");
+
+        commit_staged_plugin(&staged, &destination, &lock_path, &Lockfile::default()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(destination.join("check.rhai")).unwrap(),
+            "new"
+        );
+        assert!(!std::fs::read_to_string(lock_path).unwrap().is_empty());
+    }
 
     #[cfg_attr(miri, ignore)]
     #[cfg(unix)]

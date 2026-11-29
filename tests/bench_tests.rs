@@ -201,6 +201,240 @@ async fn bench_emits_each_report_format_in_the_expected_shape() {
     }
 }
 
+/// The detail-collection flag is opt-in: a JSON report carries details only when asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collect_details_flag_fills_json_report_details() {
+    let address = spawn_health_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("collect-details.gctf");
+    std::fs::write(
+        &file,
+        format!(
+            "--- ADDRESS ---\n{address}\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- BENCH ---\nmode: fixed\nrequests: 3\nconcurrency: 1\n\n--- REQUEST ---\n{{}}\n\n--- RESPONSE partial ---\n{{}}\n"
+        ),
+    )
+    .unwrap();
+
+    let without = cli_command()
+        .args(["bench", &file.to_string_lossy(), "--log-format", "json"])
+        .output()
+        .expect("failed to run bench");
+    assert!(without.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&without.stdout).expect("json report");
+    assert_eq!(report["details"].as_array().map(Vec::len), Some(0));
+
+    let with = cli_command()
+        .args([
+            "bench",
+            &file.to_string_lossy(),
+            "--log-format",
+            "json",
+            "--collect-details",
+        ])
+        .output()
+        .expect("failed to run bench");
+    assert!(
+        with.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&with.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&with.stdout).expect("json report");
+    let details = report["details"].as_array().expect("details array");
+    assert_eq!(details.len(), 3, "one detail per request");
+    assert_eq!(details[0]["endpoint"], "grpc.health.v1.Health/Check");
+
+    let without_report: serde_json::Value =
+        serde_json::from_slice(&without.stdout).expect("json report");
+    assert_eq!(
+        report["summary"]["count"],
+        without_report["summary"]["count"]
+    );
+    assert_eq!(report["summary"]["ok"], without_report["summary"]["ok"]);
+    assert_eq!(
+        report["summary"]["passed"],
+        without_report["summary"]["passed"]
+    );
+}
+
+/// The report states whether latency statistics exclude failed requests, so a
+/// mostly-failing level cannot be read as a healthy percentile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_states_that_latency_excludes_errors_by_default() {
+    let address = spawn_health_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("latency-excludes.gctf");
+    std::fs::write(
+        &file,
+        format!(
+            "--- ADDRESS ---\n{address}\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- BENCH ---\nmode: fixed\nrequests: 3\nconcurrency: 1\n\n--- REQUEST ---\n{{}}\n\n--- RESPONSE partial ---\n{{}}\n"
+        ),
+    )
+    .unwrap();
+
+    let default_run = cli_command()
+        .args(["bench", &file.to_string_lossy(), "--log-format", "json"])
+        .output()
+        .expect("failed to run bench");
+    assert!(default_run.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&default_run.stdout).expect("json report");
+    assert_eq!(report["latency_excludes_errors"], true);
+
+    let counted_run = cli_command()
+        .args([
+            "bench",
+            &file.to_string_lossy(),
+            "--log-format",
+            "json",
+            "--count-errors-in-latency",
+            "true",
+        ])
+        .output()
+        .expect("failed to run bench");
+    assert!(counted_run.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&counted_run.stdout).expect("json report");
+    assert_eq!(report["latency_excludes_errors"], false);
+}
+
+/// Detail collection is measurement-neutral: the same run with and without the flag reports the same counts per
+/// endpoint and the same threshold verdicts. Latency values are not compared; they vary run to run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collect_details_does_not_change_counts_or_verdicts() {
+    let address = spawn_health_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("neutral.gctf");
+    std::fs::write(
+        &file,
+        format!(
+            "--- ADDRESS ---\n{address}\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- BENCH ---\nmode: fixed\nrequests: 5\nconcurrency: 2\nthresholds.latency_ms.p(50): <100000\n\n--- REQUEST ---\n{{}}\n\n--- RESPONSE partial ---\n{{}}\n"
+        ),
+    )
+    .unwrap();
+
+    let file_str = file.to_string_lossy().into_owned();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["bench", file_str.as_str(), "--log-format", "json"];
+        args.extend_from_slice(extra);
+        let out = cli_command()
+            .args(&args)
+            .output()
+            .expect("failed to run bench");
+        assert!(
+            out.status.success(),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("json report")
+    };
+    let without = run(&[]);
+    let with = run(&["--collect-details"]);
+
+    for field in ["count", "ok", "errors", "passed", "failed"] {
+        assert_eq!(
+            with["summary"][field], without["summary"][field],
+            "summary.{field}"
+        );
+    }
+    let per_endpoint = |report: &serde_json::Value| -> Vec<(String, u64, u64)> {
+        report["per_endpoint"]
+            .as_array()
+            .expect("per_endpoint array")
+            .iter()
+            .map(|e| {
+                (
+                    e["endpoint"].as_str().unwrap().to_string(),
+                    e["count"].as_u64().unwrap(),
+                    e["errors"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(per_endpoint(&with), per_endpoint(&without));
+    assert_eq!(
+        with["threshold_evaluation"][0]["metric"],
+        without["threshold_evaluation"][0]["metric"]
+    );
+    assert_eq!(
+        with["threshold_evaluation"][0]["passed"],
+        without["threshold_evaluation"][0]["passed"]
+    );
+}
+
+/// Each detail row records the concurrency level that produced it, so a sweep row can be placed on its level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detail_rows_record_their_concurrency_level() {
+    let address = spawn_health_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("detail-concurrency.gctf");
+    std::fs::write(
+        &file,
+        format!(
+            "--- ADDRESS ---\n{address}\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- BENCH ---\nmode: fixed\nrequests: 4\nconcurrency: 2\n\n--- REQUEST ---\n{{}}\n\n--- RESPONSE partial ---\n{{}}\n"
+        ),
+    )
+    .unwrap();
+
+    let output = cli_command()
+        .args([
+            "bench",
+            &file.to_string_lossy(),
+            "--log-format",
+            "json",
+            "--collect-details",
+        ])
+        .output()
+        .expect("failed to run bench");
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json report");
+    let details = report["details"].as_array().expect("details array");
+    assert_eq!(details.len(), 4);
+    for detail in details {
+        assert_eq!(detail["concurrency"], 2, "{detail}");
+    }
+}
+
+/// Each detail row names the RPC that produced it, so a failing row in a mixed
+/// directory can be attributed without a second run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detail_rows_name_their_endpoint() {
+    let address = spawn_health_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("detail-endpoint.gctf");
+    std::fs::write(
+        &file,
+        format!(
+            "--- ADDRESS ---\n{address}\n\n--- ENDPOINT ---\ngrpc.health.v1.Health/Check\n\n--- BENCH ---\nmode: fixed\nrequests: 3\nconcurrency: 1\n\n--- REQUEST ---\n{{}}\n\n--- RESPONSE partial ---\n{{}}\n"
+        ),
+    )
+    .unwrap();
+
+    let output = cli_command()
+        .args(["bench", &file.to_string_lossy(), "--log-format", "ndjson"])
+        .output()
+        .expect("failed to run bench");
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("each detail line is JSON"))
+        .collect();
+    assert_eq!(rows.len(), 3, "one detail row per request: {stdout}");
+    for row in &rows {
+        assert_eq!(row["endpoint"], "grpc.health.v1.Health/Check", "{row}");
+    }
+}
+
 /// §2.3: `bench --allure-output-dir` must emit the shared allure-results
 /// contract (per-endpoint `*-result.json` + suite sidecars), not just the raw
 /// `benchmark-report.json` — so a benchmark shows up in the same Allure

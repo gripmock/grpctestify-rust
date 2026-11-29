@@ -332,6 +332,44 @@ pub struct ImportGrpcurlResponse {
     pub options: std::collections::HashMap<String, String>,
 }
 
+#[derive(Deserialize)]
+pub struct ImportRequestFileRequest {
+    pub filename: String,
+    pub source: String,
+}
+
+#[derive(Serialize)]
+pub struct ImportRequestFileResponse {
+    pub filename: String,
+    pub requests: Vec<ImportedRequest>,
+    pub diagnostics: Vec<RequestFileDiagnostic>,
+}
+
+#[derive(Serialize)]
+pub struct ImportedRequest {
+    pub name: Option<String>,
+    pub kind: &'static str,
+    pub method: Option<String>,
+    pub target: String,
+    pub headers: Vec<ImportedRequestHeader>,
+    pub body: Option<String>,
+    pub body_is_file: bool,
+    pub has_scripts: bool,
+}
+
+#[derive(Serialize)]
+pub struct ImportedRequestHeader {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Serialize)]
+pub struct RequestFileDiagnostic {
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
+
 #[derive(Serialize)]
 pub struct CollectionItem {
     pub path: String,
@@ -998,6 +1036,10 @@ pub struct CallRequest {
     pub session_id: Option<String>,
     pub timeout_seconds: Option<u64>,
     #[serde(default)]
+    pub options: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub follow_redirects: Option<bool>,
+    #[serde(default)]
     pub dataset_row: Option<usize>,
     #[serde(default)]
     pub document_index: usize,
@@ -1045,15 +1087,6 @@ fn cap_messages(messages: Vec<serde_json::Value>) -> (Vec<serde_json::Value>, us
     }
     let truncated = kept.len() < total;
     (kept, total, truncated)
-}
-
-fn shape_name(client_streaming: bool, server_streaming: bool) -> &'static str {
-    match (client_streaming, server_streaming) {
-        (true, true) => "duplex",
-        (true, false) => "client",
-        (false, true) => "server",
-        (false, false) => "unary",
-    }
 }
 
 fn file_mtime_ms(path: &std::path::Path) -> Option<u64> {
@@ -2227,13 +2260,6 @@ fn data_format(name: &str) -> Option<&'static str> {
     }
 }
 
-fn sends_one_stream(client_streaming: Option<bool>, messages: usize) -> bool {
-    match client_streaming {
-        Some(known) => known,
-        None => messages > 1,
-    }
-}
-
 #[derive(Serialize)]
 pub struct BenchProfileInfo {
     pub name: String,
@@ -2388,15 +2414,17 @@ pub async fn reflect_server(
     let wait = dial_timeout(req.timeout_seconds);
     let config = crate::grpc::GrpcClientConfig {
         address: req.address.clone(),
+        authority: None,
         timeout_seconds: wait,
-        tls_config,
-        proto_config,
+        tls_config: tls_config.map(std::sync::Arc::new),
+        proto_config: proto_config.map(std::sync::Arc::new),
         metadata: None,
         target_service: None,
         compression: Default::default(),
         connection_id: 0,
         protocol: parse_protocol(req.protocol.as_deref()),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        resolved_addresses: None,
     };
 
     let client = match tokio::time::timeout(
@@ -2566,6 +2594,63 @@ pub async fn import_grpcurl(
     }
 }
 
+pub async fn import_request_file(
+    Json(req): Json<ImportRequestFileRequest>,
+) -> Json<ImportRequestFileResponse> {
+    use apif_request_file::{BodyKind, RequestKind};
+
+    let parsed = apif_request_file::parse(&req.source);
+    let requests = parsed
+        .requests
+        .into_iter()
+        .map(|request| ImportedRequest {
+            name: request.name,
+            kind: match request.kind {
+                RequestKind::Http => "http",
+                RequestKind::Grpc => "grpc",
+                RequestKind::Graphql => "graphql",
+                RequestKind::WebSocket => "websocket",
+            },
+            method: request.method,
+            target: request.target,
+            headers: request
+                .headers
+                .into_iter()
+                .map(|header| ImportedRequestHeader {
+                    name: header.name,
+                    value: header.value,
+                })
+                .collect(),
+            body: request.body.as_ref().map(|body| body.source.clone()),
+            body_is_file: request.body.is_some_and(|body| body.kind == BodyKind::File),
+            has_scripts: !request.scripts.is_empty(),
+        })
+        .collect();
+    let diagnostics = parsed
+        .diagnostics
+        .into_iter()
+        .map(|diagnostic| {
+            let prefix = req
+                .source
+                .get(..diagnostic.span.start)
+                .unwrap_or(&req.source);
+            let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+            let column = prefix.rsplit('\n').next().unwrap_or(prefix).chars().count() + 1;
+            RequestFileDiagnostic {
+                line,
+                column,
+                message: diagnostic.message,
+            }
+        })
+        .collect();
+
+    Json(ImportRequestFileResponse {
+        filename: req.filename,
+        requests,
+        diagnostics,
+    })
+}
+
 #[derive(Serialize)]
 pub struct SchemaFillResponse {
     pub schema: Option<serde_json::Value>,
@@ -2616,15 +2701,17 @@ async fn resolve_endpoint_descriptors(
     let wait = dial_timeout(req.timeout_seconds);
     let grpc_config = crate::grpc::GrpcClientConfig {
         address: req.address.clone(),
+        authority: None,
         timeout_seconds: wait,
-        tls_config,
-        proto_config,
+        tls_config: tls_config.map(std::sync::Arc::new),
+        proto_config: proto_config.map(std::sync::Arc::new),
         metadata: None,
         target_service: Some(full_service.to_string()),
         compression: Default::default(),
         connection_id: 0,
         protocol: parse_protocol(req.protocol.as_deref()),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        resolved_addresses: None,
     };
 
     let client = tokio::time::timeout(
@@ -3069,13 +3156,6 @@ pub(super) fn names_unknown_symbol(message: &str) -> bool {
         && (m.contains("service") || m.contains("method") || m.contains("symbol"))
 }
 
-fn rebased_offsets(call_base: u64, elapsed: u64, offsets: &[u64], messages: usize) -> Vec<u64> {
-    if offsets.len() != messages {
-        return vec![elapsed; messages];
-    }
-    offsets.iter().map(|o| call_base + o).collect()
-}
-
 fn messages_of(req: &CallRequest) -> Result<Vec<serde_json::Value>, (StatusCode, String)> {
     let Some(raw_bodies) = &req.bodies_raw else {
         return Ok(match &req.body {
@@ -3248,6 +3328,18 @@ fn follow_redirects_for_file(doc: &crate::parser::ast::GctfDocument) -> bool {
         .unwrap_or(false)
 }
 
+fn follow_redirects_for_call(
+    options: &std::collections::HashMap<String, String>,
+    legacy: Option<bool>,
+    file: bool,
+) -> bool {
+    options
+        .get(apif_http_transport::FOLLOW_REDIRECTS_OPTION)
+        .and_then(|value| apif_http_transport::parse_follow_redirects(value))
+        .or(legacy)
+        .unwrap_or(file)
+}
+
 async fn http_file_connection(
     state: &Arc<PlayState>,
     path: &str,
@@ -3287,10 +3379,12 @@ async fn execute_http_call(
         ));
     };
 
-    let (file_address, file_timeout, follow_redirects) = match req.collection_path.as_deref() {
+    let (file_address, file_timeout, file_follow_redirects) = match req.collection_path.as_deref() {
         Some(path) => http_file_connection(&state, path, req.document_index).await?,
         None => (None, None, false),
     };
+    let follow_redirects =
+        follow_redirects_for_call(&req.options, req.follow_redirects, file_follow_redirects);
 
     let address = file_address
         .or_else(|| req.address.clone())
@@ -3327,48 +3421,51 @@ async fn execute_http_call(
     let timeout =
         std::time::Duration::from_secs(timeout_for_call(file_timeout, req.timeout_seconds));
     let started = std::time::Instant::now();
-    let answer = apif_http_transport::send(apif_http_transport::HttpCall {
-        method: method.clone(),
-        url: url.clone(),
-        headers: headers
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
-        body: body.clone(),
-        timeout,
+    let answer = crate::application::call::execute_call(crate::application::call::CallInput {
+        endpoint: path,
+        address: address.clone(),
+        protocol: crate::application::call::CallProtocol::Http { method },
+        headers: headers.clone().into_iter().collect(),
+        body: None,
+        http_raw_body: body,
+        http_raw_body_bytes: None,
         follow_redirects,
+        grpc_options: None,
+        network_policy: None,
+        timeout,
     })
     .await;
 
     let response = match answer {
-        Ok(answer) => CallResponse {
+        crate::application::call::CallOutcome::Http(answer) => CallResponse {
             success: true,
             messages: vec![answer.body.clone()],
             message_offsets_ms: vec![answer.duration_ms],
             grpc_status: Some(answer.status as u32),
-            headers: answer.headers.clone(),
+            headers: answer.headers,
             trailers: Default::default(),
             error: None,
             shape: Some("unary".to_string()),
             messages_total: 1,
             messages_truncated: false,
-            messages_raw: vec![answer.raw_body.clone()],
+            messages_raw: vec![answer.raw_body],
             extracted: extracted_by_call(&state, &req, Some(&answer.body)),
         },
-        Err(message) => CallResponse {
+        crate::application::call::CallOutcome::Failure(failure) => CallResponse {
             success: false,
             messages: vec![],
             message_offsets_ms: vec![],
             grpc_status: None,
             headers: Default::default(),
             trailers: Default::default(),
-            error: Some(message),
+            error: Some(failure.message),
             shape: Some("unary".to_string()),
             messages_total: 0,
             messages_truncated: false,
             messages_raw: vec![],
             extracted: Vec::new(),
         },
+        crate::application::call::CallOutcome::Grpc(_) => unreachable!("HTTP call outcome"),
     };
 
     let took_ms = started.elapsed().as_millis() as u64;
@@ -3536,60 +3633,70 @@ pub async fn execute_call(
         Option<crate::grpc::WireProtocol>,
         Option<u64>,
         apif_grpc_transport::CompressionMode,
+        Option<String>,
     );
-    let (proto_config, file_address, file_tls, file_protocol, file_timeout, compression) =
-        if let Some(ref coll_path) = req.collection_path {
-            if reject_traversal(coll_path).is_err() {
-                return Err((StatusCode::NOT_FOUND, "Invalid collection_path".to_string()));
-            }
-            let state = state.clone();
-            let path = coll_path.clone();
-            let step_index = req.document_index;
-            let result = tokio::task::spawn_blocking(
-                move || -> Result<FileConnection, (StatusCode, String)> {
-                    let file_path = resolve_file(&state, &path)
-                        .unwrap_or_else(|| primary_dir(&state).join(&path));
-                    if file_path.exists() {
-                        let parse_result = crate::parser::parse_with_recovery(&file_path);
-                        let (doc, address) = step_of_file(&parse_result.document, step_index);
-                        let options = doc.get_options();
-                        Ok((
-                            crate::execution::runner_helpers::build_proto_config(doc, &file_path),
-                            address,
-                            crate::execution::runner_helpers::build_tls_config(doc, &file_path),
-                            options
-                                .as_ref()
-                                .and_then(|o| o.get("protocol").cloned())
-                                .and_then(|p| p.parse::<crate::grpc::WireProtocol>().ok()),
-                            timeout_for_file(doc),
-                            compression_for_call(doc, crate::config::compression_from_env())
-                                .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
-                        ))
-                    } else {
-                        Ok((
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            crate::config::compression_from_env(),
-                        ))
-                    }
-                },
-            )
+    let (
+        proto_config,
+        file_address,
+        file_tls,
+        file_protocol,
+        file_timeout,
+        compression,
+        file_authority,
+    ) = if let Some(ref coll_path) = req.collection_path {
+        if reject_traversal(coll_path).is_err() {
+            return Err((StatusCode::NOT_FOUND, "Invalid collection_path".to_string()));
+        }
+        let state = state.clone();
+        let path = coll_path.clone();
+        let step_index = req.document_index;
+        let result =
+            tokio::task::spawn_blocking(move || -> Result<FileConnection, (StatusCode, String)> {
+                let file_path =
+                    resolve_file(&state, &path).unwrap_or_else(|| primary_dir(&state).join(&path));
+                if file_path.exists() {
+                    let parse_result = crate::parser::parse_with_recovery(&file_path);
+                    let (doc, address) = step_of_file(&parse_result.document, step_index);
+                    let options = doc.get_options();
+                    Ok((
+                        crate::execution::runner_helpers::build_proto_config(doc, &file_path),
+                        address,
+                        crate::execution::runner_helpers::build_tls_config(doc, &file_path),
+                        options
+                            .as_ref()
+                            .and_then(|o| o.get("protocol").cloned())
+                            .and_then(|p| p.parse::<crate::grpc::WireProtocol>().ok()),
+                        timeout_for_file(doc),
+                        compression_for_call(doc, crate::config::compression_from_env())
+                            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+                        options.and_then(|options| options.get("authority").cloned()),
+                    ))
+                } else {
+                    Ok((
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        crate::config::compression_from_env(),
+                        None,
+                    ))
+                }
+            })
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            result?
-        } else {
-            (
-                None,
-                None,
-                None,
-                None,
-                None,
-                crate::config::compression_from_env(),
-            )
-        };
+        result?
+    } else {
+        (
+            None,
+            None,
+            None,
+            None,
+            None,
+            crate::config::compression_from_env(),
+            None,
+        )
+    };
 
     let protocol = protocol_for_call(file_protocol, req.protocol.as_deref());
     let from_client = if file_tls.is_some() {
@@ -3626,7 +3733,7 @@ pub async fn execute_call(
     .unwrap_or(address);
 
     let call_variables = project_call_variables(&state);
-    let substituted_headers = req.headers.clone().map(|headers| {
+    let substituted_headers: Option<HashMap<String, String>> = req.headers.clone().map(|headers| {
         headers
             .into_iter()
             .map(|(k, v)| {
@@ -3638,40 +3745,50 @@ pub async fn execute_call(
             .collect()
     });
 
-    let grpc_config = crate::grpc::GrpcClientConfig {
-        address: address.to_string(),
-        timeout_seconds: timeout_for_call(file_timeout, req.timeout_seconds),
-        tls_config,
-        proto_config,
-        metadata: substituted_headers,
-        target_service: Some(full_service.clone()),
-        compression,
-        connection_id: 0,
-        protocol,
-        version: env!("CARGO_PKG_VERSION").to_string(),
+    let timeout_seconds = timeout_for_call(file_timeout, req.timeout_seconds);
+    let call_input = crate::application::call::CallInput {
+        endpoint: format!("{full_service}/{method_name}"),
+        address: Some(address.clone()),
+        protocol: crate::application::call::CallProtocol::Grpc,
+        headers: substituted_headers
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        body: None,
+        http_raw_body: None,
+        http_raw_body_bytes: None,
+        follow_redirects: false,
+        grpc_options: Some(crate::application::call::GrpcCallOptions {
+            protocol,
+            authority: req.options.get("authority").cloned().or(file_authority),
+            tls_config,
+            proto_config,
+            compression,
+            connection_id: 0,
+            messages,
+        }),
+        network_policy: None,
+        timeout: std::time::Duration::from_secs(timeout_seconds),
     };
-
-    let dial_deadline = std::time::Duration::from_secs(grpc_config.timeout_seconds);
-    let dialled = tokio::time::timeout(dial_deadline, async {
-        match crate::grpc::TransportRef::new(&grpc_config).await {
-            Err(e) if names_unknown_symbol(&e.to_string()) => {
-                super::jobs::forget_target_schema().await;
-                crate::grpc::TransportRef::new(&grpc_config).await
-            }
-            other => other,
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err(anyhow::anyhow!(
-            "No answer within {}s — the wait is set beside the address, and a file's OPTIONS timeout wins over it",
-            grpc_config.timeout_seconds
-        ))
-    });
-
-    let mut transport = match dialled {
-        Ok(t) => t,
-        Err(e) => {
+    let call_started = std::time::Instant::now();
+    let mut outcome = crate::application::call::execute_call(call_input.clone()).await;
+    if let crate::application::call::CallOutcome::Failure(failure) = &outcome
+        && names_unknown_symbol(&failure.message)
+    {
+        super::jobs::forget_target_schema().await;
+        outcome = crate::application::call::execute_call(call_input).await;
+    }
+    let result = match outcome {
+        crate::application::call::CallOutcome::Grpc(result) => result,
+        crate::application::call::CallOutcome::Failure(failure) => {
+            let error = if failure.kind == crate::application::call::CallFailureKind::Timeout {
+                format!(
+                    "No answer within {timeout_seconds}s — the wait is set beside the address, and a file's OPTIONS timeout wins over it"
+                )
+            } else {
+                failure.message
+            };
             return Ok(Json(CallResponse {
                 success: false,
                 messages: vec![],
@@ -3679,7 +3796,7 @@ pub async fn execute_call(
                 grpc_status: None,
                 headers: HashMap::new(),
                 trailers: HashMap::new(),
-                error: Some(e.to_string()),
+                error: Some(error),
                 shape: None,
                 messages_total: 0,
                 messages_truncated: false,
@@ -3687,67 +3804,33 @@ pub async fn execute_call(
                 extracted: Vec::new(),
             }));
         }
+        crate::application::call::CallOutcome::Http(_) => unreachable!("gRPC call outcome"),
     };
-
-    let mut response_messages = Vec::new();
-    let mut response_offsets_ms: Vec<u64> = Vec::new();
-    let mut grpc_status: Option<u32> = None;
-    let mut resp_headers = HashMap::new();
-    let mut response_trailers = HashMap::new();
-    let mut response_error = None;
-
-    let info = transport.method_info(&full_service, &method_name);
-    let shape = info
+    let response_messages = result.messages;
+    let mut response_offsets_ms = result.message_offsets_ms;
+    let grpc_status = result
+        .status
         .as_ref()
-        .map(|m| shape_name(m.client_streaming, m.server_streaming).to_string());
-    let streams_from_client =
-        sends_one_stream(info.as_ref().map(|m| m.client_streaming), messages.len());
-
-    let call_started = std::time::Instant::now();
-    let calls: Vec<Vec<serde_json::Value>> = if streams_from_client {
-        vec![messages]
-    } else {
-        messages.into_iter().map(|m| vec![m]).collect()
-    };
-
-    for bodies in calls {
-        let call_base = call_started.elapsed().as_millis() as u64;
-        let result = if streams_from_client {
-            transport
-                .execute_streaming(&grpc_config, &full_service, &method_name, bodies, None)
-                .await
-        } else {
-            let body = bodies.into_iter().next().unwrap_or(serde_json::Value::Null);
-            transport
-                .execute(&grpc_config, &full_service, &method_name, body, None)
-                .await
-        };
-        let elapsed = call_started.elapsed().as_millis() as u64;
-        response_offsets_ms.extend(rebased_offsets(
-            call_base,
-            elapsed,
-            &result.message_offsets_ms,
-            result.messages.len(),
-        ));
-        response_messages.extend(result.messages);
-        response_trailers.extend(result.trailers);
-        if resp_headers.is_empty() {
-            resp_headers = result.headers;
-        }
-        if let Some(e) = result.error {
-            grpc_status = Some(e.code());
-            response_error = Some(e.to_string());
-            break;
-        }
-    }
-
+        .and_then(|status| status.code)
+        .map(|code| code as u32)
+        .or_else(|| {
+            result
+                .trailers
+                .get("grpc-status")
+                .and_then(|status| status.parse().ok())
+        })
+        .or(Some(0));
+    let resp_headers = result.headers;
+    let response_trailers = result.trailers;
+    let response_error = result.status.map(|status| {
+        format!(
+            "gRPC error code={} message={}",
+            status.code.unwrap_or_default(),
+            status.message
+        )
+    });
+    let shape = result.shape;
     let success = response_error.is_none();
-    if grpc_status.is_none() {
-        grpc_status = response_trailers
-            .get("grpc-status")
-            .and_then(|s| s.parse::<u32>().ok())
-            .or(if success { Some(0) } else { None });
-    }
 
     if let Some(sid) = req.session_id.clone() {
         let hist_body = recorded_bodies(&req);
@@ -5243,6 +5326,18 @@ pub struct MoveResponse {
 mod tests {
     use super::*;
 
+    fn rebased_offsets(call_base: u64, elapsed: u64, offsets: &[u64], messages: usize) -> Vec<u64> {
+        if offsets.len() != messages {
+            return vec![elapsed; messages];
+        }
+        offsets.iter().map(|offset| call_base + offset).collect()
+    }
+
+    fn sends_one_stream(client_streaming: Option<bool>, messages: usize) -> bool {
+        client_streaming.unwrap_or(messages > 1)
+    }
+
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_folder_is_asked_about_as_a_whole() {
@@ -5301,6 +5396,7 @@ mod tests {
         assert!(probe_target("localhost").is_none());
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore)]
     fn the_rail_finds_a_file_by_the_tag_the_runner_selects_it_with() {
@@ -5322,6 +5418,7 @@ mod tests {
         assert_eq!(extract_tags(&both), vec!["api"]);
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn the_panels_run_refuses_what_the_command_line_refuses() {
@@ -5342,6 +5439,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let answered = execute_test(
@@ -5363,6 +5461,7 @@ mod tests {
         assert!(said.contains("tags"), "{said}");
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn versions_answer_for_the_files_that_are_asked_about() {
@@ -5380,6 +5479,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let answered = file_versions(
@@ -5558,11 +5658,11 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         };
         assert!(resolve_file(&state, "foo.gctf").is_none());
     }
 
-    #[cfg(not(miri))]
     #[cfg_attr(miri, ignore)]
     #[test]
     fn get_collection_returns_404_for_directory() {
@@ -5580,6 +5680,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -5591,7 +5692,6 @@ mod tests {
         assert_eq!(result.unwrap_err().0, StatusCode::NOT_FOUND);
     }
 
-    #[cfg(not(miri))]
     #[cfg_attr(miri, ignore)]
     #[test]
     fn get_collection_ok_for_gctf_file() {
@@ -5613,6 +5713,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -5621,7 +5722,6 @@ mod tests {
         assert!(resp.path.contains("test.gctf"));
     }
 
-    #[cfg(not(miri))]
     #[cfg_attr(miri, ignore)]
     #[test]
     fn only_a_missing_symbol_is_worth_re_dialling_for() {
@@ -5690,6 +5790,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -5705,7 +5806,6 @@ mod tests {
         assert!(!file_item.unwrap().is_dir, "file must have is_dir: false");
     }
 
-    #[cfg(not(miri))]
     #[cfg_attr(miri, ignore)]
     #[test]
     fn list_collections_empty_dir_with_gitkeep() {
@@ -5724,6 +5824,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -5838,6 +5939,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let started = std::time::Instant::now();
@@ -5900,6 +6002,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let started = std::time::Instant::now();
@@ -6139,6 +6242,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         };
 
         let carried = proto_ref_of(&state, "withproto.gctf").expect("a PROTO section is carried");
@@ -6147,6 +6251,15 @@ mod tests {
         assert!(carried.descriptor.is_none());
 
         assert!(proto_ref_of(&state, "plain.gctf").is_none());
+    }
+
+    #[test]
+    fn request_options_override_legacy_and_file_redirect_settings() {
+        let options = std::collections::HashMap::from([(
+            apif_http_transport::FOLLOW_REDIRECTS_OPTION.to_string(),
+            "true".to_string(),
+        )]);
+        assert!(follow_redirects_for_call(&options, Some(false), false));
     }
 
     #[test]
@@ -6174,6 +6287,8 @@ mod tests {
             collection_path: None,
             session_id: None,
             timeout_seconds: None,
+            options: std::collections::HashMap::new(),
+            follow_redirects: None,
             document_index: 0,
             dataset_row: None,
         }
@@ -6314,6 +6429,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         })
     }
 
@@ -6625,6 +6741,7 @@ mod tests {
         assert_eq!(timeout_for_call(Some(0), Some(5)), 5);
     }
 
+    #[cfg(not(miri))]
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn a_copied_line_carries_the_schema_the_file_names() {
@@ -6647,6 +6764,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let with_file = generate_grpcurl(
@@ -6853,6 +6971,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         })
     }
 
@@ -6933,6 +7052,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         };
         assert_eq!(reports_base(&with_project), dir.as_path());
         assert_eq!(
@@ -7021,6 +7141,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let editor = get_diagnostics(
@@ -7077,6 +7198,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
         let answer = check_files(State(state), Json(CheckRequest { paths: vec![] }))
             .await
@@ -7363,6 +7485,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "serializing the 1 MiB response fixture exceeds the Miri runtime budget"
+    )]
     fn a_heavy_stream_is_cut_by_size() {
         let heavy: Vec<serde_json::Value> = (0..40)
             .map(|_| serde_json::json!({ "blob": "x".repeat(64 * 1024) }))
@@ -7393,17 +7519,7 @@ mod tests {
         )
         .unwrap();
 
-        let state = Arc::new(PlayState {
-            collections_dir: dir.clone(),
-            collections_dirs: vec![dir.clone()],
-            shares_dir: dir.join("shares"),
-            project_root: None,
-            project_settings: None,
-            history_lock: tokio::sync::Mutex::new(()),
-            write_lock: tokio::sync::Mutex::new(()),
-            collections_mtime: Arc::new(AtomicU64::new(0)),
-            jobs: Default::default(),
-        });
+        let state = state_at(&dir);
         let req = SaveRequestStructured {
             path: "one.gctf".to_string(),
             endpoint: "a.A/One".to_string(),
@@ -7658,6 +7774,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
         let req = SaveRequestStructured {
             path: "one.gctf".to_string(),
@@ -7702,17 +7819,7 @@ mod tests {
         )
         .unwrap();
 
-        let state = Arc::new(PlayState {
-            collections_dir: dir.clone(),
-            collections_dirs: vec![dir.clone()],
-            shares_dir: dir.join("shares"),
-            project_root: None,
-            project_settings: None,
-            history_lock: tokio::sync::Mutex::new(()),
-            write_lock: tokio::sync::Mutex::new(()),
-            collections_mtime: Arc::new(AtomicU64::new(0)),
-            jobs: Default::default(),
-        });
+        let state = state_at(&dir);
         let req = SaveRequestStructured {
             path: "chain.gctf".to_string(),
             endpoint: "b.B/TwoEdited".to_string(),
@@ -7756,17 +7863,7 @@ mod tests {
         )
         .unwrap();
 
-        let state = Arc::new(PlayState {
-            collections_dir: dir.clone(),
-            collections_dirs: vec![dir.clone()],
-            shares_dir: dir.join("shares"),
-            project_root: None,
-            project_settings: None,
-            history_lock: tokio::sync::Mutex::new(()),
-            write_lock: tokio::sync::Mutex::new(()),
-            collections_mtime: Arc::new(AtomicU64::new(0)),
-            jobs: Default::default(),
-        });
+        let state = state_at(&dir);
         let req = SaveRequestStructured {
             path: "chain.gctf".to_string(),
             endpoint: "b.B/TwoEdited".to_string(),
@@ -7902,6 +7999,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
         let req = SaveRequestStructured {
             path: "chain.gctf".to_string(),
@@ -7953,6 +8051,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
         let mut req = SaveRequestStructured {
             path: "fmt.gctf".to_string(),
@@ -8002,6 +8101,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let req = SaveRequestStructured {
@@ -8125,6 +8225,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         })
     }
 
@@ -8618,6 +8719,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         };
         let info = project_info_inner(&state);
         assert_eq!(info.project_dir.as_deref(), Some(".grpctestify"));
@@ -8650,6 +8752,7 @@ mod tests {
             write_lock: tokio::sync::Mutex::new(()),
             collections_mtime: Arc::new(AtomicU64::new(0)),
             jobs: Default::default(),
+            watcher_state: Default::default(),
         });
 
         let file = project_env_get(State(state.clone()), Path("staging".to_string()))

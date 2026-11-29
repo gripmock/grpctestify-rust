@@ -2,24 +2,26 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use futures::stream::{Stream, StreamExt};
+use prost::Message;
 use prost_reflect::{DynamicMessage, Kind, MessageDescriptor, SerializeOptions};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tonic::codec::CompressionEncoding;
+use tonic::codegen::http::uri::PathAndQuery;
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
-use tonic::transport::Uri;
 use tonic::{Request, Status};
 
 use crate::client::GrpcClient;
 use crate::config::{CompressionMode, GrpcClientConfig};
 use crate::error::GrpcError;
 use crate::tonic::channel::create_channel;
-use crate::tonic::codec::DynamicCodec;
+use crate::tonic::codec::BytesCodec;
 use crate::tonic::descriptor;
-use crate::types::{EndpointMeta, MethodInfo, RpcMode, StreamItem};
+use crate::types::{EndpointMeta, MethodInfo, RequestPayload, RpcMode, StreamItem};
 
 #[derive(Debug)]
 pub struct TonicGrpcClient {
@@ -35,8 +37,8 @@ impl TonicGrpcClient {
             "tonic transport only supports gRPC protocol, not {:?}",
             config.protocol,
         );
-        let channel = create_channel(&config).await?;
         let descriptor_pool = descriptor::load_descriptors(&config).await?;
+        let channel = create_channel(&config).await?;
         let mut client = tonic::client::Grpc::new(channel);
         if config.compression == CompressionMode::Gzip {
             client = client.send_compressed(CompressionEncoding::Gzip);
@@ -51,6 +53,41 @@ impl TonicGrpcClient {
     pub fn descriptor_pool(&self) -> &prost_reflect::DescriptorPool {
         &self.descriptor_pool
     }
+
+    pub fn prepare_request_messages(
+        &self,
+        service_name: &str,
+        method_name: &str,
+        requests: Vec<Value>,
+    ) -> Result<Vec<Result<Arc<DynamicMessage>, GrpcError>>, GrpcError> {
+        prepare_request_messages_from_pool(
+            &self.descriptor_pool,
+            service_name,
+            method_name,
+            requests,
+        )
+    }
+}
+
+pub fn prepare_request_messages_from_pool(
+    descriptor_pool: &prost_reflect::DescriptorPool,
+    service_name: &str,
+    method_name: &str,
+    requests: Vec<Value>,
+) -> Result<Vec<Result<Arc<DynamicMessage>, GrpcError>>, GrpcError> {
+    let service = descriptor_pool
+        .get_service_by_name(service_name)
+        .ok_or_else(|| GrpcError::new(5, format!("Service '{}' not found", service_name)))?;
+    let method = service
+        .methods()
+        .find(|method| method.name() == method_name)
+        .ok_or_else(|| GrpcError::new(5, format!("Method '{}' not found", method_name)))?;
+
+    Ok(requests
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| convert_request_json(index, value, &method.input()).map(Arc::new))
+        .collect())
 }
 
 #[async_trait]
@@ -59,7 +96,7 @@ impl GrpcClient for TonicGrpcClient {
         &mut self,
         service_name: &str,
         method_name: &str,
-        requests: Pin<Box<dyn Stream<Item = Value> + Send>>,
+        requests: Pin<Box<dyn Stream<Item = RequestPayload> + Send>>,
     ) -> Result<
         (
             HashMap<String, String>,
@@ -76,15 +113,10 @@ impl GrpcClient for TonicGrpcClient {
             .find(|m| m.name() == method_name)
             .ok_or_else(|| GrpcError::new(5, format!("Method '{}' not found", method_name)))?;
         let input_desc = m.input();
-        let path = format!("/{}/{}", service_name, method_name)
-            .parse::<Uri>()
-            .map_err(|e| GrpcError::new(3, format!("Invalid path: {}", e)))?
-            .path_and_query()
-            .ok_or_else(|| GrpcError::new(3, "Invalid path"))?
-            .clone();
+        let path = method_path(service_name, method_name)?;
 
         let mut requests = requests;
-        let codec = DynamicCodec::new(m.input(), m.output());
+        let codec = BytesCodec::new(m.output());
         let mut client = self.client.clone();
         client
             .ready()
@@ -93,6 +125,8 @@ impl GrpcClient for TonicGrpcClient {
 
         let is_cs = m.is_client_streaming();
         let is_ss = m.is_server_streaming();
+        let request_bytes = Arc::new(AtomicU64::new(0));
+        let response_bytes = Arc::new(AtomicU64::new(0));
 
         let mut result: Result<
             (
@@ -105,13 +139,15 @@ impl GrpcClient for TonicGrpcClient {
         if is_cs {
             let input_clone = input_desc.clone();
             let conversion_error: ConversionErrorSlot = Arc::new(std::sync::Mutex::new(None));
+            let request_byte_count = Arc::clone(&request_bytes);
             let req_stream = Box::pin(requests.enumerate().scan(
                 conversion_error.clone(),
                 move |slot, (index, json)| {
                     let desc = input_clone.clone();
                     let slot = slot.clone();
+                    let request_byte_count = Arc::clone(&request_byte_count);
                     async move {
-                        match convert_request_json(index, json, &desc) {
+                        match convert_request_payload(index, json, &desc, &request_byte_count) {
                             Ok(msg) => Some(msg),
                             Err(e) => {
                                 *slot.lock().unwrap() = Some(e);
@@ -124,7 +160,7 @@ impl GrpcClient for TonicGrpcClient {
             let mut req = Request::new(req_stream);
             insert_metadata(
                 req.metadata_mut(),
-                self.config.metadata.as_ref(),
+                self.config.metadata.as_deref(),
                 &self.config.version,
             );
             result = if is_ss {
@@ -136,13 +172,14 @@ impl GrpcClient for TonicGrpcClient {
                         let s = streaming_response_to_items(
                             r.into_inner(),
                             Some(conversion_error.clone()),
+                            Arc::clone(&response_bytes),
                         );
                         (h, s)
                     })
                     .map_err(|s| tonic_status_to_grpc_error(&s))
             } else {
                 match client.streaming(req, path, codec).await {
-                    Ok(r) => single_response_to_items(r).await,
+                    Ok(r) => single_response_to_items(r, Arc::clone(&response_bytes)).await,
                     Err(s) => Err(tonic_status_to_grpc_error(&s)),
                 }
             };
@@ -154,12 +191,12 @@ impl GrpcClient for TonicGrpcClient {
                 .next()
                 .await
                 .ok_or_else(|| GrpcError::new(3, "Missing request message".to_string()))?;
-            let msg = convert_request_json(0, json_val, &input_desc)?;
+            let msg = convert_request_payload(0, json_val, &input_desc, &request_bytes)?;
             result = if is_ss {
                 let mut req = Request::new(msg);
                 insert_metadata(
                     req.metadata_mut(),
-                    self.config.metadata.as_ref(),
+                    self.config.metadata.as_deref(),
                     &self.config.version,
                 );
                 client
@@ -167,7 +204,11 @@ impl GrpcClient for TonicGrpcClient {
                     .await
                     .map(|r| {
                         let h = metadata_map_to_hashmap(r.metadata());
-                        let s = streaming_response_to_items(r.into_inner(), None);
+                        let s = streaming_response_to_items(
+                            r.into_inner(),
+                            None,
+                            Arc::clone(&response_bytes),
+                        );
                         (h, s)
                     })
                     .map_err(|s| tonic_status_to_grpc_error(&s))
@@ -175,17 +216,24 @@ impl GrpcClient for TonicGrpcClient {
                 let mut req = Request::new(futures::stream::iter(vec![msg]));
                 insert_metadata(
                     req.metadata_mut(),
-                    self.config.metadata.as_ref(),
+                    self.config.metadata.as_deref(),
                     &self.config.version,
                 );
                 match client.streaming(req, path, codec).await {
-                    Ok(r) => single_response_to_items(r).await,
+                    Ok(r) => single_response_to_items(r, Arc::clone(&response_bytes)).await,
                     Err(s) => Err(tonic_status_to_grpc_error(&s)),
                 }
             };
         }
 
-        result
+        let (headers, response_stream) = result?;
+        let metrics = futures::stream::once(async move {
+            Ok(StreamItem::PayloadMetrics {
+                request_bytes: request_bytes.load(Ordering::Relaxed),
+                response_bytes: response_bytes.load(Ordering::Relaxed),
+            })
+        });
+        Ok((headers, Box::pin(response_stream.chain(metrics))))
     }
 
     fn list_services(&self) -> Vec<String> {
@@ -257,41 +305,95 @@ fn convert_request_json(
     })
 }
 
+fn convert_request_payload(
+    index: usize,
+    payload: RequestPayload,
+    desc: &MessageDescriptor,
+    byte_count: &AtomicU64,
+) -> Result<prost::bytes::Bytes, GrpcError> {
+    let bytes = match payload {
+        RequestPayload::Json(value) => Ok(prost::bytes::Bytes::from(
+            convert_request_json(index, value, desc)?.encode_to_vec(),
+        )),
+        RequestPayload::Error(error) => Err(error),
+        RequestPayload::Dynamic(message) => Ok(prost::bytes::Bytes::from(message.encode_to_vec())),
+        RequestPayload::Bytes(bytes) => Ok(bytes),
+    }?;
+    byte_count.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    Ok(bytes)
+}
+
+fn method_path(service_name: &str, method_name: &str) -> Result<PathAndQuery, GrpcError> {
+    PathAndQuery::try_from(format!("/{service_name}/{method_name}"))
+        .map_err(|e| GrpcError::new(3, format!("Invalid path: {e}")))
+}
+
+#[cfg(feature = "bench-internals")]
+pub fn bench_method_path_current(
+    service_name: &str,
+    method_name: &str,
+) -> Result<PathAndQuery, GrpcError> {
+    method_path(service_name, method_name)
+}
+
+#[cfg(feature = "bench-internals")]
+pub fn bench_method_path_baseline(
+    service_name: &str,
+    method_name: &str,
+) -> Result<PathAndQuery, GrpcError> {
+    let uri = format!("/{service_name}/{method_name}")
+        .parse::<tonic::transport::Uri>()
+        .map_err(|e| GrpcError::new(3, format!("Invalid path: {e}")))?;
+    uri.path_and_query()
+        .cloned()
+        .ok_or_else(|| GrpcError::new(3, "Invalid path"))
+}
+
 fn streaming_response_to_items(
     body: tonic::Streaming<DynamicMessage>,
     conversion_error: Option<ConversionErrorSlot>,
+    byte_count: Arc<AtomicU64>,
 ) -> ItemStream {
     enum Phase {
         Messages(Box<tonic::Streaming<DynamicMessage>>),
         Done,
     }
-    let items = futures::stream::unfold(Phase::Messages(Box::new(body)), |phase| async move {
-        match phase {
-            Phase::Messages(mut body) => match body.message().await {
-                Ok(Some(msg)) => Some((
-                    Ok(StreamItem::Message(dynamic_message_to_json(&msg))),
-                    Phase::Messages(body),
-                )),
-                Ok(None) => match body.trailers().await {
-                    Ok(Some(trailers)) => {
-                        let map = metadata_map_to_hashmap(&trailers);
-                        if map.is_empty() {
-                            None
-                        } else {
-                            Some((Ok(StreamItem::Trailers(map)), Phase::Done))
-                        }
+    let items = futures::stream::unfold(
+        (Phase::Messages(Box::new(body)), byte_count),
+        |(phase, byte_count)| async move {
+            match phase {
+                Phase::Messages(mut body) => match body.message().await {
+                    Ok(Some(msg)) => {
+                        byte_count.fetch_add(msg.encoded_len() as u64, Ordering::Relaxed);
+                        Some((
+                            Ok(StreamItem::Message(dynamic_message_to_json(&msg))),
+                            (Phase::Messages(body), byte_count),
+                        ))
                     }
-                    Ok(None) => None,
-                    Err(status) => Some((Err(tonic_status_to_grpc_error(&status)), Phase::Done)),
+                    Ok(None) => match body.trailers().await {
+                        Ok(Some(trailers)) => {
+                            let map = metadata_map_to_hashmap(&trailers);
+                            if map.is_empty() {
+                                None
+                            } else {
+                                Some((Ok(StreamItem::Trailers(map)), (Phase::Done, byte_count)))
+                            }
+                        }
+                        Ok(None) => None,
+                        Err(status) => Some((
+                            Err(tonic_status_to_grpc_error(&status)),
+                            (Phase::Done, byte_count),
+                        )),
+                    },
+                    Err(status) => Some((
+                        Err(tonic_status_to_grpc_error(&status)),
+                        (Phase::Done, byte_count),
+                    )),
                 },
-                Err(status) => Some((
-                    Err(tonic_status_to_grpc_error(&status)),
-                    Phase::Messages(body),
-                )),
-            },
-            Phase::Done => None,
-        }
-    });
+                Phase::Done => None,
+            }
+        },
+    );
     match conversion_error {
         Some(slot) => {
             let tail = futures::stream::unfold(slot, |slot| async move {
@@ -306,12 +408,16 @@ fn streaming_response_to_items(
 
 async fn single_response_to_items(
     response: tonic::Response<tonic::Streaming<DynamicMessage>>,
+    byte_count: Arc<AtomicU64>,
 ) -> Result<(HashMap<String, String>, ItemStream), GrpcError> {
     let headers = metadata_map_to_hashmap(response.metadata());
     let mut body = response.into_inner();
     let first = match body.message().await {
         Ok(Some(msg)) => msg,
-        Ok(None) => return Err(GrpcError::new(13, "Missing response message.")),
+        Ok(None) => {
+            let _ = body.trailers().await;
+            return Err(GrpcError::new(13, "Missing response message."));
+        }
         Err(status) => {
             let mut err = tonic_status_to_grpc_error(&status);
             for (k, v) in &headers {
@@ -320,6 +426,7 @@ async fn single_response_to_items(
             return Err(err);
         }
     };
+    byte_count.fetch_add(first.encoded_len() as u64, Ordering::Relaxed);
     let val = dynamic_message_to_json(&first);
     let trailers = match body.trailers().await {
         Ok(Some(t)) => metadata_map_to_hashmap(&t),
@@ -416,6 +523,60 @@ fn transform_input_json_for_well_known(value: &mut Value, desc: &MessageDescript
     let Some(obj) = value.as_object_mut() else {
         return;
     };
+    for (key, fv) in obj.iter_mut() {
+        let Some(field) = desc
+            .get_field_by_json_name(key)
+            .or_else(|| desc.get_field_by_name(key))
+        else {
+            continue;
+        };
+        if let Kind::Message(md) = field.kind() {
+            if md.full_name() == "google.protobuf.FieldMask"
+                && let Some(paths) = fv
+                    .as_object()
+                    .and_then(|m| m.get("paths"))
+                    .and_then(|v| v.as_array())
+            {
+                *fv = Value::String(
+                    paths
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                );
+                continue;
+            }
+            if field.is_list() {
+                if let Some(arr) = fv.as_array_mut() {
+                    for item in arr {
+                        transform_input_json_for_well_known(item, &md);
+                    }
+                }
+            } else {
+                transform_input_json_for_well_known(fv, &md);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "bench-internals")]
+pub fn bench_transform_current(value: &mut Value, desc: &MessageDescriptor) {
+    transform_input_json_for_well_known(value, desc);
+}
+
+#[cfg(feature = "bench-internals")]
+pub fn bench_transform_baseline(value: &mut Value, desc: &MessageDescriptor) {
+    transform_input_json_for_well_known_baseline(value, desc);
+}
+
+#[cfg(feature = "bench-internals")]
+fn transform_input_json_for_well_known_baseline(value: &mut Value, desc: &MessageDescriptor) {
+    if !desc.fields().any(|f| matches!(f.kind(), Kind::Message(_))) {
+        return;
+    }
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
     for key in obj.keys().cloned().collect::<Vec<_>>() {
         let Some(field) = desc
             .get_field_by_json_name(&key)
@@ -445,11 +606,11 @@ fn transform_input_json_for_well_known(value: &mut Value, desc: &MessageDescript
             if field.is_list() {
                 if let Some(arr) = fv.as_array_mut() {
                     for item in arr {
-                        transform_input_json_for_well_known(item, &md);
+                        transform_input_json_for_well_known_baseline(item, &md);
                     }
                 }
             } else {
-                transform_input_json_for_well_known(fv, &md);
+                transform_input_json_for_well_known_baseline(fv, &md);
             }
         }
     }
@@ -490,6 +651,22 @@ mod tests {
             "valid timestamp should convert: {:?}",
             result.err()
         );
+    }
+
+    #[test]
+    fn request_payload_metrics_count_encoded_protobuf_bytes() {
+        use prost_reflect::ReflectMessage;
+        let desc = prost_types::Timestamp::default().descriptor();
+        let count = AtomicU64::new(0);
+        let bytes = convert_request_payload(
+            0,
+            RequestPayload::Json(serde_json::json!("2024-06-15T10:30:00Z")),
+            &desc,
+            &count,
+        )
+        .expect("timestamp encodes");
+
+        assert_eq!(count.load(Ordering::Relaxed), bytes.len() as u64);
     }
 
     #[test]

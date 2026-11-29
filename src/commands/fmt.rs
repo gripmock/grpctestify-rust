@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use anyhow::Result;
-use tracing::{debug, error, warn};
+use tracing::{error, warn};
 
 use crate::cli::args::{Cli, FmtArgs};
 use crate::optimizer;
@@ -18,36 +18,30 @@ fn normalize_assertion_lines(raw: &str) -> Vec<String> {
 
 fn collapse_layout_whitespace(expr: &str) -> String {
     let mut out = String::with_capacity(expr.len());
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
     let mut pending_space = false;
-    for c in expr.chars() {
-        if let Some(open) = quote {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == open {
-                quote = None;
-            }
+    let mut previous_state = parser::text_scanner::TextState::InCode;
+    for item in
+        parser::text_scanner::TextScanner::new(expr, parser::text_scanner::CommentRules::default())
+    {
+        let inside_string = item.state == parser::text_scanner::TextState::InString
+            && previous_state == parser::text_scanner::TextState::InString;
+        previous_state = item.state;
+        if inside_string {
+            out.push(item.ch);
             continue;
         }
-        if c.is_whitespace() {
+        if item.ch.is_whitespace() {
             pending_space = !out.is_empty() && !out.ends_with('(');
             continue;
         }
-        if c == ')' {
+        if item.ch == ')' {
             pending_space = false;
         }
         if pending_space {
             out.push(' ');
             pending_space = false;
         }
-        if c == '"' || c == '\'' {
-            quote = Some(c);
-        }
-        out.push(c);
+        out.push(item.ch);
     }
     out
 }
@@ -115,45 +109,20 @@ fn normalize_hash_comment_line(line: &str) -> Option<String> {
 
 fn normalize_numeric_literals(text: &str, group_integers: bool) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
+    let mut chars = parser::text_scanner::TextScanner::new(
+        text,
+        parser::text_scanner::CommentRules {
+            hash: true,
+            slash_slash: true,
+            block: true,
+        },
+    )
+    .peekable();
 
-    while let Some(c) = chars.next() {
-        if c == '"' || c == '\'' {
-            let quote = c;
+    while let Some(item) = chars.next() {
+        let c = item.ch;
+        if item.state != parser::text_scanner::TextState::InCode {
             out.push(c);
-            while let Some(next) = chars.next() {
-                out.push(next);
-                if next == '\\' {
-                    if let Some(escaped) = chars.next() {
-                        out.push(escaped);
-                    }
-                } else if next == quote {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        if c == '#' || (c == '/' && chars.peek() == Some(&'/')) {
-            out.push(c);
-            for next in chars.by_ref() {
-                out.push(next);
-                if next == '\n' {
-                    break;
-                }
-            }
-            continue;
-        }
-        if c == '/' && chars.peek() == Some(&'*') {
-            out.push(c);
-            let mut prev = '\0';
-            for next in chars.by_ref() {
-                out.push(next);
-                if prev == '*' && next == '/' {
-                    break;
-                }
-                prev = next;
-            }
             continue;
         }
 
@@ -166,37 +135,39 @@ fn normalize_numeric_literals(text: &str, group_integers: bool) -> String {
         if is_number_start {
             let mut int_part = String::new();
             int_part.push(c);
-            while let Some(&next) = chars.peek() {
-                if next.is_ascii_digit() || next == '_' {
-                    int_part.push(next);
-                    chars.next();
-                } else {
-                    break;
+            while chars
+                .peek()
+                .is_some_and(|next| next.ch.is_ascii_digit() || next.ch == '_')
+            {
+                if let Some(next) = chars.next() {
+                    int_part.push(next.ch);
                 }
             }
 
             let mut frac_part: Option<String> = None;
-            if chars.peek() == Some(&'.') {
-                let mut lookahead = chars.clone();
-                lookahead.next();
-                if lookahead.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    chars.next();
-                    let mut frac = String::new();
-                    while let Some(&next) = chars.peek() {
-                        if next.is_ascii_digit() || next == '_' {
-                            frac.push(next);
-                            chars.next();
-                        } else {
-                            break;
-                        }
+            if chars.peek().is_some_and(|dot| {
+                dot.ch == '.'
+                    && text[dot.position + 1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|next| next.is_ascii_digit())
+            }) {
+                chars.next();
+                let mut frac = String::new();
+                while chars
+                    .peek()
+                    .is_some_and(|next| next.ch.is_ascii_digit() || next.ch == '_')
+                {
+                    if let Some(next) = chars.next() {
+                        frac.push(next.ch);
                     }
-                    frac_part = Some(frac);
                 }
+                frac_part = Some(frac);
             }
 
-            let is_number_end = chars
-                .peek()
-                .is_none_or(|n| !(n.is_alphanumeric() || *n == '_' || *n == '-'));
+            let is_number_end = chars.peek().is_none_or(|next| {
+                !(next.ch.is_alphanumeric() || next.ch == '_' || next.ch == '-')
+            });
             if !is_number_end {
                 out.push_str(&int_part);
                 if let Some(frac) = frac_part {
@@ -268,11 +239,18 @@ fn format_json_with_comments(raw: &str) -> Vec<String> {
     }
 
     let mut out = String::new();
-    let mut chars = raw.chars().peekable();
+    let mut chars = parser::text_scanner::TextScanner::new(
+        raw,
+        parser::text_scanner::CommentRules {
+            hash: true,
+            slash_slash: true,
+            block: true,
+        },
+    )
+    .peekable();
     let mut indent = 0usize;
     let mut string_quote: Option<char> = None;
     let mut escaped = false;
-    let mut in_line_comment = false;
     let mut in_block_comment = false;
     let mut saw_newline_gap = false;
     let mut pending_break = false;
@@ -294,10 +272,47 @@ fn format_json_with_comments(raw: &str) -> Vec<String> {
         };
     }
 
-    while let Some(ch) = chars.next() {
-        if in_line_comment {
-            if ch == '\n' {
-                in_line_comment = false;
+    while let Some(item) = chars.next() {
+        let ch = item.ch;
+        if item.state == parser::text_scanner::TextState::InComment {
+            if in_block_comment {
+                out.push(ch);
+                if ch == '/' && raw[..item.position].ends_with('*') {
+                    in_block_comment = false;
+                    need_space = true;
+                }
+            } else if ch == '/' && raw[item.position..].starts_with("/*") {
+                if saw_newline_gap {
+                    if dangling_comma.is_some() {
+                        comma_holds_a_commented_out_member = true;
+                    }
+                    newline_indent(&mut out, indent);
+                    pending_break = false;
+                } else if !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                need_space = false;
+                in_block_comment = true;
+                saw_newline_gap = false;
+                out.push(ch);
+            } else if (ch == '/' && raw[item.position..].starts_with("//")) || ch == '#' {
+                if saw_newline_gap {
+                    if dangling_comma.is_some() {
+                        comma_holds_a_commented_out_member = true;
+                    }
+                    newline_indent(&mut out, indent);
+                } else if !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                need_space = false;
+                pending_break = false;
+                saw_newline_gap = false;
+                if ch == '#' {
+                    out.push_str("//");
+                } else {
+                    out.push(ch);
+                }
+            } else if ch == '\n' {
                 saw_newline_gap = true;
                 pending_break = false;
             } else if ch != '\r' {
@@ -306,17 +321,15 @@ fn format_json_with_comments(raw: &str) -> Vec<String> {
             continue;
         }
 
-        if in_block_comment {
-            out.push(ch);
-            if ch == '*' && chars.next_if_eq(&'/').is_some() {
-                out.push('/');
-                in_block_comment = false;
-                need_space = true;
+        if item.state == parser::text_scanner::TextState::InString {
+            if string_quote.is_none() {
+                open_value!();
+                pending_break = false;
+                string_quote = Some(ch);
+                out.push('"');
+                continue;
             }
-            continue;
-        }
-
-        if let Some(quote) = string_quote {
+            let quote = string_quote.expect("string state has a quote");
             saw_newline_gap = false;
             if escaped {
                 escaped = false;
@@ -342,55 +355,11 @@ fn format_json_with_comments(raw: &str) -> Vec<String> {
             continue;
         }
 
-        if ch == '"' || ch == '\'' {
-            open_value!();
-            pending_break = false;
-            string_quote = Some(ch);
-            out.push('"');
-            continue;
-        }
-
-        let slash_comment_kind = if ch == '/' {
-            chars.next_if_map(|next| match next {
-                '/' | '*' => Ok(next),
-                _ => Err(next),
-            })
-        } else {
-            None
-        };
-
-        if ch == '#' || slash_comment_kind.is_some() {
-            if saw_newline_gap {
-                if dangling_comma.is_some() {
-                    comma_holds_a_commented_out_member = true;
-                }
-                newline_indent(&mut out, indent);
-                pending_break = false;
-            } else if !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
-                out.push(' ');
-            }
-
-            need_space = false;
-            let is_block = slash_comment_kind == Some('*');
-            if is_block {
-                out.push('/');
-                out.push('*');
-                in_block_comment = true;
-            } else {
-                out.push('/');
-                out.push('/');
-                in_line_comment = true;
-                pending_break = false;
-            }
-            saw_newline_gap = false;
-            continue;
-        }
-
         match ch {
             '{' | '[' => {
                 open_value!();
                 out.push(ch);
-                indent += 1;
+                indent = item.bracket_depth;
                 pending_break = true;
             }
             '}' | ']' => {
@@ -402,7 +371,7 @@ fn format_json_with_comments(raw: &str) -> Vec<String> {
                 comma_holds_a_commented_out_member = false;
                 let empty = pending_break
                     && ((ch == '}' && out.ends_with('{')) || (ch == ']' && out.ends_with('[')));
-                indent = indent.saturating_sub(1);
+                indent = item.bracket_depth;
                 pending_break = false;
                 saw_newline_gap = false;
                 need_space = false;
@@ -444,19 +413,15 @@ fn format_json_with_comments(raw: &str) -> Vec<String> {
 
                 if ch.is_alphabetic() || ch == '_' || ch == '$' {
                     let mut word = String::from(ch);
-                    while let Some(&next) = chars.peek() {
-                        if next.is_alphanumeric() || next == '_' || next == '$' {
-                            word.push(next);
-                            chars.next();
-                        } else {
-                            break;
+                    while chars.peek().is_some_and(|next| {
+                        next.ch.is_alphanumeric() || next.ch == '_' || next.ch == '$'
+                    }) {
+                        if let Some(next) = chars.next() {
+                            word.push(next.ch);
                         }
                     }
-                    let mut lookahead = chars.clone();
-                    while lookahead.peek().is_some_and(|c| c.is_whitespace()) {
-                        lookahead.next();
-                    }
-                    if lookahead.peek() == Some(&':') {
+                    let next_position = chars.peek().map_or(raw.len(), |next| next.position);
+                    if raw[next_position..].trim_start().starts_with(':') {
                         out.push('"');
                         out.push_str(&word);
                         out.push('"');
@@ -651,11 +616,7 @@ fn format_bench_section(raw: &str) -> Vec<String> {
 fn format_options_section(raw: &str) -> Vec<String> {
     let lines = normalize_lines(raw);
     let (mut blocks, tail) = collect_key_blocks(&lines, |key, value| {
-        let normalized_key = crate::parser::canonical_key_spelling(key);
-        (
-            normalized_key.to_ascii_lowercase(),
-            format!("{}: {}", normalized_key, value),
-        )
+        (key.to_ascii_lowercase(), format!("{}: {}", key, value))
     });
 
     blocks.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
@@ -864,13 +825,10 @@ pub async fn handle_fmt(args: &FmtArgs, cli: &Cli) -> Result<()> {
     let mut has_error = false;
     let mut files_needing_format = 0usize;
     let mut files_written = 0usize;
-    let rhai_plugin_names = crate::commands::check::rhai_plugin_names();
-    apif_optimizer::register_extra_boolean_plugins(
-        crate::commands::check::rhai_boolean_plugin_names(),
-    );
-    crate::parser::register_extra_inline_option_keys(
-        crate::plugins::rhai_plugin::load_all_inline_option_keys(),
-    );
+    let plugin_metadata = crate::plugins::rhai_plugin::configured_plugin_metadata();
+    let rhai_plugin_names = plugin_metadata.plugin_names;
+    apif_optimizer::register_extra_boolean_plugins(plugin_metadata.optimizer_safe_boolean_names);
+    crate::parser::register_extra_inline_option_keys(plugin_metadata.inline_option_keys);
 
     for path in &args.files {
         if path.is_dir() {
@@ -939,15 +897,6 @@ pub async fn handle_fmt(args: &FmtArgs, cli: &Cli) -> Result<()> {
                     unknown.message
                 );
                 chain_has_error = true;
-            }
-            for dep in semantics::collect_deprecated_plugin_calls(&single) {
-                debug!(
-                    "{}:{}: [{}] {}",
-                    file.display(),
-                    dep.line,
-                    dep.rule_id,
-                    dep.message
-                );
             }
             for constant in semantics::collect_constant_assertions(&single) {
                 error!(

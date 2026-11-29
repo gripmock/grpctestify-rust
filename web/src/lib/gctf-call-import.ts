@@ -1,4 +1,5 @@
 import { count } from 'luvo/data/plural';
+import { splitHeader } from './command-header';
 import type { ImportedCommand } from './grpcurl-import';
 import type { WireProtocol } from './types';
 
@@ -37,12 +38,6 @@ export function isGrpctestify(command: string): boolean {
 
 export function grpctestifySubcommand(args: string[]): string {
   return args.slice(1).find(a => !a.startsWith('-')) ?? '';
-}
-
-function splitHeader(raw: string): [string, string] | null {
-  const at = raw.indexOf(':');
-  if (at <= 0) return null;
-  return [raw.slice(0, at).trim(), raw.slice(at + 1).trim()];
 }
 
 export function parseGrpctestifyCall(args: string[]): ImportedCall {

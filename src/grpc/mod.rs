@@ -12,7 +12,9 @@ pub use apif_grpc_transport::config::{
 pub use apif_grpc_transport::error::GrpcError;
 pub use apif_grpc_transport::tonic::client::TonicGrpcClient;
 pub use apif_grpc_transport::transport::{TransportResult, default_address_for};
-pub use apif_grpc_transport::types::{EndpointMeta, GrpcResponse, MethodInfo, RpcMode, StreamItem};
+pub use apif_grpc_transport::types::{
+    EndpointMeta, GrpcResponse, MethodInfo, RequestPayload, RpcMode, StreamItem,
+};
 pub use client::GrpcClient;
 
 use anyhow::Result;
@@ -60,6 +62,37 @@ impl TransportRef {
                 execute_tonic_stream(client, service, method, bodies).await
             }
             TransportRef::Http => {
+                if matches!(rpc_mode, Some(RpcMode::ClientStream | RpcMode::Bidi))
+                    || bodies.len() > 1
+                {
+                    return match client::send_framed_stream(config, service, method, &bodies).await
+                    {
+                        Ok((
+                            messages,
+                            trailers,
+                            error,
+                            headers,
+                            request_payload_bytes,
+                            response_payload_bytes,
+                        )) => TransportResult {
+                            messages,
+                            message_offsets_ms: Vec::new(),
+                            headers,
+                            trailers,
+                            error,
+                            request_payload_bytes,
+                            response_payload_bytes,
+                        },
+                        Err(error) => TransportResult {
+                            messages: Vec::new(),
+                            message_offsets_ms: Vec::new(),
+                            headers: HashMap::new(),
+                            trailers: HashMap::new(),
+                            error: Some(GrpcError::new(2, error.to_string())),
+                            ..Default::default()
+                        },
+                    };
+                }
                 let body = bodies.into_iter().next().unwrap_or(Value::Null);
                 self.execute(config, service, method, body, rpc_mode).await
             }
@@ -85,6 +118,7 @@ impl TransportRef {
                         headers: HashMap::new(),
                         trailers: HashMap::new(),
                         error: Some(GrpcError::new(2, e.to_string())),
+                        ..Default::default()
                     },
                 }
             }
@@ -116,7 +150,9 @@ async fn execute_tonic_stream(
     bodies: Vec<Value>,
 ) -> TransportResult {
     use crate::grpc::StreamItem;
-    let stream = Box::pin(futures::stream::iter(bodies));
+    let stream = Box::pin(futures::stream::iter(
+        bodies.into_iter().map(crate::grpc::RequestPayload::Json),
+    ));
     let (headers, mut response_stream) = match client.call_stream(service, method, stream).await {
         Ok(r) => r,
         Err(e) => {
@@ -126,6 +162,7 @@ async fn execute_tonic_stream(
                 headers: HashMap::new(),
                 trailers: HashMap::new(),
                 error: Some(e),
+                ..Default::default()
             };
         }
     };
@@ -133,6 +170,8 @@ async fn execute_tonic_stream(
     let mut message_offsets_ms = Vec::new();
     let mut trailers = HashMap::new();
     let mut error: Option<GrpcError> = None;
+    let mut request_payload_bytes = 0;
+    let mut response_payload_bytes = 0;
     use futures::StreamExt;
     let started = std::time::Instant::now();
     while let Some(item) = response_stream.next().await {
@@ -150,6 +189,13 @@ async fn execute_tonic_stream(
                     error = Some(GrpcError::new(status.parse::<u32>().unwrap_or(2), msg));
                 }
             }
+            Ok(StreamItem::PayloadMetrics {
+                request_bytes,
+                response_bytes,
+            }) => {
+                request_payload_bytes = request_bytes;
+                response_payload_bytes = response_bytes;
+            }
             Err(s) => error = Some(s),
         }
     }
@@ -159,5 +205,7 @@ async fn execute_tonic_stream(
         headers,
         trailers,
         error,
+        request_payload_bytes,
+        response_payload_bytes,
     }
 }

@@ -64,6 +64,7 @@ export type JobEvent = {
   message?: string;
   assertions?: { line: number; expression: string; passed: boolean; expected?: unknown; actual?: unknown; message?: string; endpoint?: string; elapsedMs?: number; hint?: string }[];
   documents?: number[];
+  steps?: { address?: string | null; duration_ms: number; passed: boolean }[];
   response?: {
     messages?: unknown[];
     headers?: Record<string, string>;
@@ -91,6 +92,7 @@ export type Verdict = {
   message?: string;
   assertions?: JobEvent['assertions'];
   documents?: number[];
+  steps?: JobEvent['steps'];
   response?: JobEvent['response'];
   responseStep?: number;
   address?: string;
@@ -344,6 +346,7 @@ export function applyEvent(state: RunState, e: JobEvent): RunState {
           message: e.message,
           assertions: e.assertions,
           documents: e.documents,
+          steps: e.steps,
           response: e.response,
           ...(typeof e.responseStep === 'number' ? { responseStep: e.responseStep } : {}),
           address: e.address,
@@ -576,13 +579,28 @@ export function failureHeadline(message: string): string {
   return kind ? `${kind}: ${reason}` : reason;
 }
 
-export type StepMark = { state: 'pass' | 'fail' | 'skip' | 'none'; durationMs?: number };
+export type StepMark = { state: 'pass' | 'fail' | 'skip' | 'none'; durationMs?: number; address?: string };
 
 export function stepMarks(verdict: Verdict | undefined, steps: number): StepMark[] {
   const marks: StepMark[] = Array.from({ length: steps }, () => ({ state: 'none' as const }));
   if (!verdict || verdict.state === 'running') return marks;
 
   const durations = verdict.documents ?? [];
+  if (verdict.steps?.length) {
+    for (const [i, step] of verdict.steps.entries()) {
+      if (i >= steps) break;
+      marks[i] = {
+        state: step.passed ? 'pass' : 'fail',
+        durationMs: step.duration_ms,
+        ...(step.address ? { address: step.address } : {}),
+      };
+    }
+    const failedAt = marks.findIndex(mark => mark.state === 'fail');
+    if (failedAt >= 0) {
+      for (let i = failedAt + 1; i < steps; i++) marks[i] = { state: 'skip' };
+    }
+    return marks;
+  }
   const ran = Math.min(durations.length, steps);
   for (let i = 0; i < ran; i++) marks[i] = { state: 'pass', durationMs: durations[i] };
 

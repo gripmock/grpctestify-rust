@@ -146,6 +146,7 @@ export function ChainRail() {
                     }
                   }}
                   aria-expanded={selected}
+                  title={mark.address ? `Dialed ${mark.address}` : undefined}
                 >
                   <span className="mark">
                     {mark.state === 'pass' ? '✓' : mark.state === 'fail' ? '✗' : mark.state === 'skip' ? '∅' : i + 1}
@@ -181,6 +182,7 @@ export function ChainRail() {
 
                   <span className="took">
                     {mark.state === 'skip' ? 'skipped'
+                      : mark.state === 'fail' ? 'failed'
                       : mark.durationMs !== undefined ? durationLabel(mark.durationMs)
                       : doc.asserts.length > 0 ? count(doc.asserts.length, 'assert') : ''}
                   </span>

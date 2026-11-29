@@ -1,5 +1,5 @@
 use super::Reporter;
-use crate::{tool_name, tool_version};
+use crate::{ReportView, tool_name, tool_version};
 use anyhow::{Context, Result};
 use apif_state::TestResults;
 use serde::Serialize;
@@ -26,7 +26,7 @@ struct JsonReportContext {
 #[derive(Serialize)]
 struct JsonReport<'a> {
     #[serde(flatten)]
-    results: &'a TestResults,
+    report: ReportView<'a>,
     report_context: JsonReportContext,
 }
 
@@ -40,7 +40,7 @@ impl Reporter for JsonReporter {
         })?;
 
         let report = JsonReport {
-            results,
+            report: ReportView::from_results(results),
             report_context: JsonReportContext {
                 tool: tool_name().to_string(),
                 version: tool_version().to_string(),
@@ -97,7 +97,7 @@ mod tests {
             generated_at: 1000000,
         };
         let report = JsonReport {
-            results: &results,
+            report: ReportView::from_results(&results),
             report_context: ctx,
         };
         let json = serde_json::to_string(&report).unwrap();

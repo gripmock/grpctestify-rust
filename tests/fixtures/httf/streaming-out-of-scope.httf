@@ -1,0 +1,11 @@
+--- ADDRESS ---
+http://localhost:8080
+
+--- ENDPOINT ---
+GET /events
+
+--- RESPONSE ---
+{"event":"ready"}
+
+--- ASSERTS ---
+.event == "ready"

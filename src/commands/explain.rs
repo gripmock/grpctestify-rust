@@ -137,73 +137,11 @@ struct DocumentPlan {
     bench_resolved: Option<Vec<crate::report::BenchResolvedOption>>,
 }
 
-fn bench_resolved_options(
-    doc: &parser::GctfDocument,
-) -> Option<Vec<crate::report::BenchResolvedOption>> {
-    let bench_section = doc.bench_key_values()?;
-    let config = BenchConfigResolved::from_bench_section(Some(bench_section)).ok()?;
-
-    let mut out = Vec::new();
-    for (internal_key, output_key) in [
-        ("concurrency", "concurrency"),
-        ("load_schedule", "load_schedule"),
-        ("load_start", "load_start"),
-        ("load_step", "load_step"),
-        ("load_end", "load_end"),
-        ("load_step_duration", "load_step_duration"),
-        ("load_max_duration", "load_max_duration"),
-        ("progress_interval", "progress_interval"),
-    ] {
-        let source = config
-            .option_sources
-            .get(internal_key)
-            .copied()
-            .unwrap_or(BenchOptionSource::Default)
-            .as_str()
-            .to_string();
-        let value = match internal_key {
-            "concurrency" => config.concurrency.to_string(),
-            "load_schedule" => config.load_schedule.clone(),
-            "load_start" => config
-                .load_start
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "<none>".to_string()),
-            "load_step" => config
-                .load_step
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "<none>".to_string()),
-            "load_end" => config
-                .load_end
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "<none>".to_string()),
-            "load_step_duration" => config
-                .load_step_duration
-                .map(|v| format!("{}ms", v.as_millis()))
-                .unwrap_or_else(|| "<none>".to_string()),
-            "load_max_duration" => config
-                .load_max_duration
-                .map(|v| format!("{}ms", v.as_millis()))
-                .unwrap_or_else(|| "<none>".to_string()),
-            "progress_interval" => format!("{}ms", config.progress_interval.as_millis()),
-            _ => "<n/a>".to_string(),
-        };
-        out.push(crate::report::BenchResolvedOption {
-            key: output_key.to_string(),
-            value,
-            source,
-        });
-    }
-    Some(out)
-}
-
 pub async fn handle_explain(args: &ExplainArgs) -> Result<()> {
-    apif_semantics::register_extra_plugin_names(crate::commands::check::rhai_plugin_names());
-    apif_optimizer::register_extra_boolean_plugins(
-        crate::commands::check::rhai_boolean_plugin_names(),
-    );
-    crate::parser::register_extra_inline_option_keys(
-        crate::plugins::rhai_plugin::load_all_inline_option_keys(),
-    );
+    let plugin_metadata = crate::plugins::rhai_plugin::configured_plugin_metadata();
+    apif_semantics::register_extra_plugin_names(plugin_metadata.plugin_names);
+    apif_optimizer::register_extra_boolean_plugins(plugin_metadata.optimizer_safe_boolean_names);
+    crate::parser::register_extra_inline_option_keys(plugin_metadata.inline_option_keys);
 
     let file_path = &args.file;
     if !file_path.exists() {
@@ -244,7 +182,7 @@ pub async fn handle_explain(args: &ExplainArgs) -> Result<()> {
             let output = ExplainJsonOutput {
                 plan,
                 optimization_trace,
-                bench_resolved: bench_resolved_options(&doc),
+                bench_resolved: crate::commands::bench::resolved_options(&doc),
                 actual: actual.clone(),
             };
             println!("{}", serde_json::to_string_pretty(&output)?);
@@ -279,7 +217,7 @@ pub async fn handle_explain(args: &ExplainArgs) -> Result<()> {
                     variable_extractions: extractions,
                     has_streaming: workflow.has_streaming(),
                     rpc_mode: workflow.rpc_mode_name().to_string(),
-                    bench_resolved: bench_resolved_options(d),
+                    bench_resolved: crate::commands::bench::resolved_options(d),
                 });
             }
 
@@ -1246,7 +1184,7 @@ fn print_type_optimization_hints(doc: &GctfDocument, file_path: &Path) {
         _ => return,
     };
 
-    let sources: Vec<SourceDefinition> = match serde_yaml_ng::from_str(raw) {
+    let sources: Vec<SourceDefinition> = match yaml_serde::from_str(raw) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -1352,7 +1290,7 @@ fn print_source_hints(doc: &GctfDocument, file_path: &Path) {
         _ => return,
     };
 
-    let sources: Vec<SourceDefinition> = match serde_yaml_ng::from_str(raw) {
+    let sources: Vec<SourceDefinition> = match yaml_serde::from_str(raw) {
         Ok(s) => s,
         Err(_) => return,
     };

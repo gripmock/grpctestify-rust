@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest';
-import { bytesToBase64, protoKindOf, refusalFor } from './proto-files';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { bytesToBase64, protoKindOf, refusalFor, uploadProto } from './proto-files';
 
 describe('protoKindOf', () => {
   it('tells source from a compiled set, whatever the repo calls it', () => {
@@ -35,5 +35,35 @@ describe('refusalFor', () => {
     expect(said).toContain('notes.txt');
     expect(said).toContain('.proto');
     expect(said).toContain('.pb');
+  });
+});
+
+describe('uploadProto', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('posts a .proto file as text', async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response());
+    vi.stubGlobal('fetch', fetch);
+
+    await uploadProto(new File(['syntax = "proto3";'], 'schema.proto'), 'proto');
+
+    expect(fetch).toHaveBeenCalledWith('/api/proto-upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: 'schema.proto', content: 'syntax = "proto3";' }),
+    });
+  });
+
+  it('posts a descriptor set as base64', async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response());
+    vi.stubGlobal('fetch', fetch);
+
+    await uploadProto(new File([new Uint8Array([0x0a, 0x00, 0xff])], 'schema.pb'), 'descriptor');
+
+    expect(fetch).toHaveBeenCalledWith('/api/proto-upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: 'schema.pb', encoding: 'base64', content: 'CgD/' }),
+    });
   });
 });

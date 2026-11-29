@@ -57,8 +57,9 @@ or a fixture's `EXTRACT` wins over both — they are the narrower answer.
 - **Run** reads the file from disk and runs it the way `grpctestify run` does — `OPTIONS`, retries,
   `ASSERTS`, `EXTRACT`, real streaming. Unsaved edits are not in it, and the workbench says so before
   running.
-- **Run over the rail** is the same, over every file the tree is showing, writing the report formats
-  the run menu is set to.
+- **Run from the collection rail** also reads files from disk. Choose **this file**, **this folder**
+  (files beside the active file), or **everything** (all files currently shown in the rail). Unsaved
+  changes to those files are not included. The run menu also selects which report formats to write.
 
 ## Basic workflow
 
@@ -73,11 +74,33 @@ git commit -m "add endpoint tests"
 # → CI runs: grpctestify .grpctestify/collections/
 ```
 
+## Import a request file
+
+From the playground's Import panel, select a `.http` or `.rest` file, or drop one into the window.
+Each supported request becomes an editable, unsaved tab in source order; named requests keep their
+names. `{{NAME}}` placeholders remain intact and use the active playground environment when the call
+runs.
+
+Pre-request and response scripts are never executed; the workbench warns that they were left inert.
+File-backed request bodies are not read from disk and are reported as not imported. Parse errors show
+their source line and column. Repeated header names are rejected because a playground call can hold
+only one value per header. The playground holds at most 50 tabs, and an import that would exceed that
+limit is rejected without changing the tabs already open.
+
 ## Reports
 
-A run writes the formats picked in the run menu into `.grpctestify/reports/<run id>/` — a folder per
-run, the last 20 kept — and offers each file to download while it is still there. `run --log-format`
-writes the same files from the command line.
+A collection run writes the formats picked in the run menu into `.grpctestify/reports/<run id>/` —
+one folder per run, with the last 20 kept. The workbench offers report files for download while they
+remain there. Allure results are a directory; the workbench gives its path for `allure serve`.
+`grpctestify run --log-format` writes the same report formats from the command line.
+
+## History
+
+The History panel separates calls held in this browser from the project history recorded by the
+workbench. Browser history stays in that browser's storage; clearing it does not delete project
+history. In project mode, calls are also appended to `.grpctestify/history/` as one NDJSON file per
+session. Project history is shared with other workbench sessions for that project, and sensitive
+credential header values are redacted there.
 
 ## Sharing a request
 
@@ -94,9 +117,10 @@ By default the workbench binds to loopback and is a local tool: no token, and re
 header is not a loopback name are rejected, so a page on another site cannot reach it through your
 own DNS.
 
-`--host 0.0.0.0` (or any other non-loopback interface) puts it on the network, where it hands every
-file under the project, every value it can read from `.grpctestify/.env.*` and every call it can make
-to whoever reaches the port. In that mode it requires a bearer token on every request:
+`--host 0.0.0.0` (or another non-loopback address) exposes the workbench on the network. Anyone
+with its token can use the project features available through the UI and API, including its
+collections, environment values, and outbound calls. In that mode, API requests require a bearer
+token:
 
 ```bash
 GRPCTESTIFY_PLAY_TOKEN=$(openssl rand -hex 16) grpctestify play --host 0.0.0.0
@@ -107,14 +131,14 @@ Without `GRPCTESTIFY_PLAY_TOKEN` it generates one at startup and prints it as pa
 ```text
 🎨 grpctestify play v1.11.0
    ➜  http://0.0.0.0:4755/?token=16e551d9-19a2-46a7-a612-5e19f55457ce
-   bound to 0.0.0.0 — every request needs this token
    set GRPCTESTIFY_PLAY_TOKEN to keep one across restarts
 ```
 
 Open that link once: the page keeps the token for the browser session, sends it as
 `Authorization: Bearer …` on every request, and takes it back out of the address bar so it is not
-left in a bookmark or a screenshot. A run's event stream cannot carry a header, so its URL carries
-`?token=…` instead; the server accepts either.
+left in a bookmark or a screenshot. API calls send it in the authorization header; a run's event
+stream cannot carry a header, so its URL carries `?token=…` instead. The server accepts either.
 
-Anything without the token gets `401`. The token is the whole of the protection — the connection is
-plain HTTP, so put it on a network you trust, or in front of a proxy that terminates TLS.
+The token protects API requests; the page and its static assets are not a substitute for access
+control. The connection is plain HTTP, so use the workbench only on a trusted network or behind a
+proxy that terminates TLS. Treat the token as a credential.

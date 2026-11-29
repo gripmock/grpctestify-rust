@@ -1,10 +1,28 @@
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(feature = "tonic-transport")]
+use std::sync::Arc;
+
+use crate::error::GrpcError;
+
+#[derive(Debug, Clone)]
+pub enum RequestPayload {
+    Json(Value),
+    Error(GrpcError),
+    #[cfg(feature = "tonic-transport")]
+    Dynamic(Arc<prost_reflect::DynamicMessage>),
+    #[cfg(feature = "tonic-transport")]
+    Bytes(prost::bytes::Bytes),
+}
 
 #[derive(Debug)]
 pub enum StreamItem {
     Message(Value),
     Trailers(HashMap<String, String>),
+    PayloadMetrics {
+        request_bytes: u64,
+        response_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

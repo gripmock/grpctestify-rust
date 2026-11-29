@@ -39,7 +39,7 @@ jobs:
             # Level 0: no apif-* dependencies
             apif-twoq-cache apif-source-error apif-cfg-runtime
             apif-query apif-ast apif-diagnostics apif-utils
-            apif-state apif-grpc-transport apif-http-transport
+            apif-state apif-grpc-transport apif-http-transport apif-request-file
             # Level 1: depend only on Level 0
             apif-assert apif-parser apif-report
             # Level 2

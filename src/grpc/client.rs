@@ -1,11 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use anyhow::Result;
 use apif_grpc_transport::client::GrpcClient as _;
+use apif_grpc_transport::types::RequestPayload;
 use futures::stream::{Stream, StreamExt};
-use prost::Message;
+use prost_reflect::DynamicMessage;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
+
+pub use apif_grpc_transport::error::GrpcError;
+
+type PreparedRequestMessages = Vec<Result<Arc<DynamicMessage>, GrpcError>>;
 
 pub struct GrpcClient {
     inner: ClientInner,
@@ -29,9 +35,14 @@ impl GrpcClient {
             }),
             apif_grpc_transport::config::WireProtocol::GrpcWeb
             | apif_grpc_transport::config::WireProtocol::ConnectRpc => {
-                let pool = match build_pool_from_config(&config) {
-                    Some(pool) => Some(pool),
-                    None => crate::grpc::web_reflection::pool_for(&config).await,
+                let pool = if config.proto_config.is_some() {
+                    Some(
+                        (*apif_grpc_transport::tonic::descriptor::load_descriptors(&config)
+                            .await?)
+                            .clone(),
+                    )
+                } else {
+                    crate::grpc::web_reflection::pool_for(&config).await?
                 };
                 Ok(Self {
                     inner: ClientInner::Http { config, pool },
@@ -44,6 +55,22 @@ impl GrpcClient {
         match &self.inner {
             ClientInner::Tonic(c) => c.descriptor_pool(),
             ClientInner::Http { pool, .. } => pool.as_ref().unwrap_or(&EMPTY_POOL),
+        }
+    }
+
+    pub fn prepare_request_messages(
+        &self,
+        service_name: &str,
+        method_name: &str,
+        requests: Vec<Value>,
+    ) -> std::result::Result<Option<PreparedRequestMessages>, GrpcError> {
+        match &self.inner {
+            ClientInner::Tonic(client) => Ok(Some(client.prepare_request_messages(
+                service_name,
+                method_name,
+                requests,
+            )?)),
+            ClientInner::Http { .. } => Ok(None),
         }
     }
 
@@ -121,7 +148,7 @@ impl GrpcClient {
         &mut self,
         service_name: &str,
         method_name: &str,
-        requests: impl Stream<Item = Value> + Send + 'static,
+        requests: impl Stream<Item = RequestPayload> + Send + 'static,
         rpc_mode: Option<RpcMode>,
     ) -> Result<(
         HashMap<String, String>,
@@ -143,25 +170,41 @@ impl GrpcClient {
                     Some(crate::grpc::RpcMode::ClientStream | crate::grpc::RpcMode::Bidi)
                 );
                 if needs_collect {
-                    let all: Vec<Value> = requests.collect().await;
+                    let all: Vec<RequestPayload> = requests.collect().await;
                     if all.is_empty() {
                         return Ok((HashMap::new(), Box::pin(stream::iter(vec![]))));
                     }
+                    let all = all
+                        .into_iter()
+                        .map(request_payload_to_json)
+                        .collect::<Result<Vec<_>>>()?;
 
-                    let (messages, trailers, error, headers) =
-                        send_framed_stream(config, service_name, method_name, &all).await?;
+                    let (
+                        messages,
+                        trailers,
+                        error,
+                        headers,
+                        request_payload_bytes,
+                        response_payload_bytes,
+                    ) = send_framed_stream(config, service_name, method_name, &all).await?;
 
-                    return Ok((
-                        headers.clone(),
-                        Box::pin(stream::iter(Self::convert_result(
-                            messages, trailers, error, headers,
-                        ))),
-                    ));
+                    let mut items =
+                        Self::convert_result(messages, trailers, error, headers.clone());
+                    items.push(Ok(StreamItem::PayloadMetrics {
+                        request_bytes: request_payload_bytes,
+                        response_bytes: response_payload_bytes,
+                    }));
+                    return Ok((headers.clone(), Box::pin(stream::iter(items))));
                 }
 
                 let request_body = {
                     let mut pinned = Box::pin(requests);
-                    pinned.next().await.unwrap_or(Value::Null)
+                    pinned
+                        .next()
+                        .await
+                        .map(request_payload_to_json)
+                        .transpose()?
+                        .unwrap_or(Value::Null)
                 };
 
                 let mut transport = TransportRef::new(config).await?;
@@ -173,8 +216,14 @@ impl GrpcClient {
                 let messages = result.messages;
                 let trailers = result.trailers;
                 let error = result.error;
+                let request_payload_bytes = result.request_payload_bytes;
+                let response_payload_bytes = result.response_payload_bytes;
 
-                let items = Self::convert_result(messages, trailers, error, headers.clone());
+                let mut items = Self::convert_result(messages, trailers, error, headers.clone());
+                items.push(Ok(StreamItem::PayloadMetrics {
+                    request_bytes: request_payload_bytes,
+                    response_bytes: response_payload_bytes,
+                }));
                 Ok((headers, Box::pin(stream::iter(items))))
             }
         }
@@ -186,7 +235,7 @@ impl GrpcClient {
         method_name: &str,
         requests: Vec<Value>,
     ) -> Result<TestResponse> {
-        let stream = futures::stream::iter(requests);
+        let stream = futures::stream::iter(requests.into_iter().map(RequestPayload::Json));
         let (headers, mut stream) = self
             .call_stream(service_name, method_name, stream, None)
             .await?;
@@ -196,6 +245,7 @@ impl GrpcClient {
             match item.map_err(|e| anyhow::anyhow!("gRPC error: {} {}", e.code, e.message))? {
                 StreamItem::Message(m) => messages.push(m),
                 StreamItem::Trailers(t) => trailers.extend(t),
+                StreamItem::PayloadMetrics { .. } => {}
             }
         }
         Ok(TestResponse {
@@ -237,9 +287,62 @@ impl GrpcClient {
     }
 }
 
+fn request_payload_to_json(payload: RequestPayload) -> Result<Value> {
+    match payload {
+        RequestPayload::Json(value) => Ok(value),
+        RequestPayload::Error(error) => Err(anyhow::anyhow!(error.to_string())),
+        RequestPayload::Dynamic(_) => {
+            anyhow::bail!("prebuilt protobuf messages are only supported by tonic transport")
+        }
+        RequestPayload::Bytes(_) => {
+            anyhow::bail!("pre-encoded protobuf messages are only supported by tonic transport")
+        }
+    }
+}
+
 #[cfg(test)]
 mod convert_result_tests {
     use super::*;
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn http_client_loads_editions_proto_without_reflection() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let proto = workspace.path().join("service.proto");
+        std::fs::write(
+            &proto,
+            "edition = \"2024\";\npackage editions;\nmessage Request { int32 value = 1; }\nmessage Reply {}\nservice Service { rpc Call(Request) returns (Reply); }\n",
+        )
+        .expect("write proto");
+        let config = GrpcClientConfig {
+            address: "127.0.0.1:1".to_string(),
+            protocol: WireProtocol::ConnectRpc,
+            proto_config: Some(Arc::new(ProtoConfig {
+                files: vec![proto.to_string_lossy().into_owned()],
+                import_paths: vec![workspace.path().to_string_lossy().into_owned()],
+                descriptor: None,
+                descriptor_set_bytes: None,
+            })),
+            ..Default::default()
+        };
+
+        let client = GrpcClient::new(config).await.expect("create HTTP client");
+
+        let method = client
+            .descriptor_pool()
+            .get_service_by_name("editions.Service")
+            .expect("local service")
+            .methods()
+            .next()
+            .expect("method");
+        assert!(
+            method
+                .input()
+                .get_field_by_name("value")
+                .expect("field")
+                .supports_presence()
+        );
+    }
 
     #[cfg_attr(miri, ignore)]
     #[test]
@@ -286,13 +389,6 @@ pub struct TestResponse {
     pub trailers: HashMap<String, String>,
 }
 
-fn build_pool_from_config(config: &GrpcClientConfig) -> Option<prost_reflect::DescriptorPool> {
-    let desc_path = config.proto_config.as_ref()?.descriptor.as_ref()?;
-    let desc_bytes = std::fs::read(desc_path).ok()?;
-    let fds = prost_types::FileDescriptorSet::decode(&*desc_bytes).ok()?;
-    prost_reflect::DescriptorPool::from_file_descriptor_set(fds).ok()
-}
-
 static EMPTY_POOL: std::sync::LazyLock<prost_reflect::DescriptorPool> =
     std::sync::LazyLock::new(|| {
         prost_reflect::DescriptorPool::from_file_descriptor_set(
@@ -304,10 +400,9 @@ static EMPTY_POOL: std::sync::LazyLock<prost_reflect::DescriptorPool> =
 pub use apif_grpc_transport::config::{
     CompressionMode, GrpcClientConfig, ProtoConfig, TlsConfig, WireProtocol,
 };
-pub use apif_grpc_transport::error::GrpcError;
 pub use apif_grpc_transport::types::{RpcMode, StreamItem};
 
-async fn send_framed_stream(
+pub(crate) async fn send_framed_stream(
     config: &apif_grpc_transport::config::GrpcClientConfig,
     service_name: &str,
     method_name: &str,
@@ -317,6 +412,8 @@ async fn send_framed_stream(
     HashMap<String, String>,
     Option<apif_grpc_transport::GrpcError>,
     HashMap<String, String>,
+    u64,
+    u64,
 )> {
     if config.protocol == crate::grpc::WireProtocol::GrpcWeb {
         let body = crate::grpc::web::encode_multi_request_grpc_web(all);
@@ -334,7 +431,14 @@ async fn send_framed_stream(
             crate::grpc::web::parse_grpc_web_framed_json_public(&response_bytes);
         crate::grpc::web::enrich_grpc_web_error(&mut m, &mut e);
 
-        return Ok((m, t, e, headers));
+        return Ok((
+            m,
+            t,
+            e,
+            headers,
+            crate::grpc::web::framed_application_payload_bytes(&body),
+            crate::grpc::web::framed_application_payload_bytes(&response_bytes),
+        ));
     }
 
     let body = crate::grpc::web::encode_multi_request(all);
@@ -350,5 +454,12 @@ async fn send_framed_stream(
 
     let (m, t, e) = crate::grpc::web::parse_connect_framed_public(&response_bytes, None, &headers);
 
-    Ok((m, t, e, headers))
+    Ok((
+        m,
+        t,
+        e,
+        headers,
+        crate::grpc::web::framed_application_payload_bytes(&body),
+        crate::grpc::web::framed_application_payload_bytes(&response_bytes),
+    ))
 }
