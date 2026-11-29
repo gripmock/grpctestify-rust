@@ -4532,6 +4532,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn http_runner_redacts_request_header_secrets_from_responses() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -4599,6 +4600,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn http_sse_options_expose_ordered_events_to_assertions() {
         let result = run_http_stream(
             "sse",
@@ -4622,6 +4624,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn http_ndjson_options_expose_records_to_assertions() {
         let result = run_http_stream(
             "ndjson",
@@ -4640,6 +4643,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn an_http_stream_retention_limit_fails_the_test() {
         let result = run_http_stream(
             "ndjson",
@@ -4763,6 +4767,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn an_eventual_http_assertion_retries_until_a_response_passes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -4809,6 +4814,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn an_eventual_http_assertion_reports_first_poll_success() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -4877,6 +4883,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn an_eventual_http_assertion_times_out_with_the_last_failure() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -4946,6 +4953,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(miri, ignore)]
     async fn cancelling_an_eventual_http_check_cancels_its_in_flight_call() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

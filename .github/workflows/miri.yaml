@@ -28,4 +28,6 @@ jobs:
         # One process for the whole suite: `miri nextest` spawns a process per
         # test and each pays Miri's start-up again. Measured on 76 tests:
         # 101 s under nextest, 38.7 s here.
+        env:
+          MIRIFLAGS: -Zmiri-env-set=PATH=/miri-test
         run: cargo miri test --lib --all-features

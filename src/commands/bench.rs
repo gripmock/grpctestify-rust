@@ -3495,6 +3495,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        all(miri, target_os = "macos"),
+        ignore = "Miri does not support Tokio's kqueue I/O driver on macOS"
+    )]
     async fn open_admission_waits_for_capacity_before_spawning() {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         let held = Arc::clone(&semaphore).acquire_owned().await.unwrap();
@@ -3517,6 +3521,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(
+        all(miri, target_os = "macos"),
+        ignore = "Miri does not support Tokio's kqueue I/O driver on macOS"
+    )]
     async fn a_scheduled_arrival_waits_for_capacity_past_the_duration_deadline() {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
         let held = Arc::clone(&semaphore).acquire_owned().await.unwrap();
@@ -3752,6 +3760,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri is too slow for repeated large chart rebinning")]
     fn chart_samples_coalesce_repeatedly_without_losing_metrics_or_order() {
         let mut metrics = BenchMetrics::default();
         let sample_count = if cfg!(miri) { 1201 } else { 1300 };
@@ -3814,6 +3823,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri is too slow for large worker sample merges")]
     fn merging_workers_rebins_samples_to_one_shared_resolution() {
         let mut fine = BenchMetrics::default();
         let mut coarse = BenchMetrics::default();

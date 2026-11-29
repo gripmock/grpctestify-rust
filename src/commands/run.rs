@@ -4470,15 +4470,14 @@ mod tests {
     #[test]
     fn request_call_input_resolves_process_variables_and_rejects_missing_ones() {
         let file = Path::new("requests.http");
-        let (name, value) = std::env::vars().next().unwrap();
-        let placeholder = format!("$env.{name}");
+        let value = std::env::var("PATH").unwrap();
         let parsed =
-            apif_request_file::parse(&format!("GET https://example.test/{{{{{placeholder}}}}}\n"));
+            apif_request_file::parse("GET https://example.test/\nX-Environment: {{$env.PATH}}\n");
         let request = &parsed.requests[0];
 
         let input = request_call_input(file, request, &HashMap::new(), 9, "grpc").unwrap();
 
-        assert_eq!(input.endpoint, format!("https://example.test/{value}"));
+        assert_eq!(input.headers, [("X-Environment".into(), value)]);
         let missing = apif_request_file::parse(
             "GET https://example.test/{{$env.GRPCTESTIFY_MISSING_REQUEST_ENV}}\n",
         )

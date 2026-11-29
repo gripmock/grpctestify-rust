@@ -1741,6 +1741,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        all(miri, target_os = "macos"),
+        ignore = "Miri does not support Tokio's kqueue I/O driver on macOS"
+    )]
     async fn batch_work_item_execution_keeps_item_errors_as_results() {
         let WorkItemRun::Executed(execution) = execute_work_item(
             &TestRunner::new(false, 30, false, false, false, None),
