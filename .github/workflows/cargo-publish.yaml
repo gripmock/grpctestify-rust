@@ -31,9 +31,7 @@ jobs:
         with:
           tool: cargo-nextest
       - name: Test
-        run: >-
-          cargo nextest run --workspace --all-targets --all-features
-          --no-tests=pass
+        run: cargo nextest run --workspace --all-targets --all-features --no-tests=pass
       - name: Publish workspace crates
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
