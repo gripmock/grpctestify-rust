@@ -526,6 +526,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri execution exceeds the JavaScript hook's real-time deadline"
+    )]
     fn awaits_response_hooks_and_exposes_content_type_and_header_accessors() {
         let response = response_value(
             200,
@@ -675,6 +679,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "Miri executes the 100,000-iteration JavaScript loop too slowly"
+    )]
     fn stops_at_loop_limit() {
         let mut variables = HashMap::new();
         assert!(
