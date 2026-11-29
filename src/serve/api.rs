@@ -7485,6 +7485,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "serializing the 1 MiB response fixture exceeds the Miri runtime budget"
+    )]
     fn a_heavy_stream_is_cut_by_size() {
         let heavy: Vec<serde_json::Value> = (0..40)
             .map(|_| serde_json::json!({ "blob": "x".repeat(64 * 1024) }))
