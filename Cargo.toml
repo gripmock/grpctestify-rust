@@ -122,7 +122,7 @@ jaq-json = "2.0"
 crc32fast = "1.5"
 
 # JSON Schema
-jsonschema = "0.62"
+jsonschema = "0.63"
 
 # Fake data generation
 fake = "5.1"
