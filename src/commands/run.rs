@@ -902,8 +902,47 @@ fn interpolate_request_variables(
             serde_json::Value::String(value.clone()),
         )
     }));
+    #[cfg(windows)]
+    {
+        let mut cursor = 0;
+        while let Some(open_relative) = text[cursor..].find("{{") {
+            let open = cursor + open_relative + 2;
+            let Some(close_relative) = text[open..].find("}}") else {
+                break;
+            };
+            let close = open + close_relative;
+            if let Some(name) = text[open..close].trim().strip_prefix("$env.")
+                && let Some(value) = process_environment_value(process_environment, name)
+            {
+                resolved.insert(
+                    format!("$env.{name}"),
+                    serde_json::Value::String(value.clone()),
+                );
+            }
+            cursor = close + 2;
+        }
+    }
     crate::execution::runner_helpers::interpolate_variables(text, &resolved)
         .unwrap_or_else(|| text.to_string())
+}
+
+fn process_environment_value<'a>(
+    process_environment: &'a HashMap<String, String>,
+    name: &str,
+) -> Option<&'a String> {
+    #[cfg(windows)]
+    {
+        process_environment.get(name).or_else(|| {
+            process_environment
+                .iter()
+                .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        process_environment.get(name)
+    }
 }
 
 fn dynamic_integer(name: &str, arguments: Option<&str>) -> anyhow::Result<serde_json::Value> {
@@ -1245,7 +1284,7 @@ fn find_unresolved_process_variables(
         let close = open + close_relative;
         let name = text[open..close].trim();
         if let Some(name) = name.strip_prefix("$env.")
-            && !process_environment.contains_key(name)
+            && process_environment_value(process_environment, name).is_none()
             && !unresolved
                 .iter()
                 .any(|unresolved| unresolved == &format!("$env.{name}"))
@@ -2411,6 +2450,21 @@ mod tests {
         let mut unresolved = Vec::new();
         find_unresolved_process_variables("{{$env.MISSING}}", &process, &mut unresolved);
         assert_eq!(unresolved, ["$env.MISSING"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn request_process_environment_placeholders_ignore_case_on_windows() {
+        let variables = HashMap::new();
+        let process = HashMap::from([("Path".to_string(), "C:\\Windows".to_string())]);
+
+        assert_eq!(
+            interpolate_request_variables("{{$env.PATH}}", &variables, &process),
+            "C:\\Windows"
+        );
+        let mut unresolved = Vec::new();
+        find_unresolved_process_variables("{{$env.PATH}}", &process, &mut unresolved);
+        assert!(unresolved.is_empty());
     }
 
     #[test]
