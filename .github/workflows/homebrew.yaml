@@ -153,28 +153,24 @@ jobs:
 
             on_macos do
               on_intel do
-                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-macos-amd64.tar.gz",
-                  verified: "github.com/gripmock/grpctestify-rust"
+                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-macos-amd64.tar.gz"
                 sha256 "${MACOS_AMD64_CHECKSUM}"
               end
 
               on_arm do
-                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-macos-arm64.tar.gz",
-                  verified: "github.com/gripmock/grpctestify-rust"
+                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-macos-arm64.tar.gz"
                 sha256 "${MACOS_ARM64_CHECKSUM}"
               end
             end
 
             on_linux do
               on_intel do
-                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-linux-amd64.tar.gz",
-                  verified: "github.com/gripmock/grpctestify-rust"
+                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-linux-amd64.tar.gz"
                 sha256 "${LINUX_AMD64_CHECKSUM}"
               end
 
               on_arm do
-                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-linux-arm64.tar.gz",
-                  verified: "github.com/gripmock/grpctestify-rust"
+                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-linux-arm64.tar.gz"
                 sha256 "${LINUX_ARM64_CHECKSUM}"
               end
             end
