@@ -2740,7 +2740,7 @@ dependencies = [
  "apif-utils",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "boa_engine",
  "clap",
  "clap_complete",
