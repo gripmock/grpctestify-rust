@@ -2719,7 +2719,7 @@ dependencies = [
 
 [[package]]
 name = "grpctestify"
-version = "1.11.2"
+version = "1.11.3"
 dependencies = [
  "anyhow",
  "apif-assert",
@@ -2740,7 +2740,7 @@ dependencies = [
  "apif-utils",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "boa_engine",
  "clap",
  "clap_complete",
