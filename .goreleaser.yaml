@@ -1,6 +1,5 @@
 version: 2
 project_name: grpctestify
-
 builds:
   - id: linux-gnu
     builder: rust
@@ -38,7 +37,6 @@ builds:
       - --locked
       - --package=grpctestify
       - --bin=grpctestify
-
 archives:
   - id: gnu
     ids:
@@ -53,7 +51,6 @@ archives:
     formats:
       - tar.gz
     name_template: "grpctestify-linux-{{ .Arch }}-musl"
-
 nfpms:
   - id: deb-rpm
     ids:
@@ -69,7 +66,6 @@ nfpms:
     description: gRPC testing utility written in Rust
 checksum:
   disable: true
-
 brews:
   - name: grpctestify
     ids:
@@ -102,7 +98,6 @@ brews:
         format: openpgp
     commit_msg_template: "chore: update grpctestify ({{ .Version }})"
     skip_upload: auto
-
 homebrew_casks:
   - name: grpctestify
     ids:
