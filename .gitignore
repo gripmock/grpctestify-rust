@@ -17,6 +17,7 @@ Thumbs.db
 
 # Generated
 src/proto/
+/dist/
 
 # Docs
 node_modules/

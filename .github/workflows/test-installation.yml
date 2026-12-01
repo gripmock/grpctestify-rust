@@ -1,0 +1,81 @@
+name: Test installation scripts
+
+on:
+  pull_request:
+    paths:
+      - setup.sh
+      - setup.ps1
+      - .goreleaser.yaml
+      - .github/workflows/release.yaml
+      - .github/workflows/test-installation.yml
+      - .github/workflows/freebsd-installation.yml
+      - docs/guides/getting-started/installation.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-installation:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-15-intel
+          - macos-latest
+          - windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Check shell syntax
+        if: runner.os != 'Windows'
+        run: sh -n setup.sh
+      - name: Test install and reinstall
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          sh ./setup.sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/grpctestify" --version
+          "$HOME/.local/bin/grpctestify" --help >/dev/null
+          sh ./setup.sh
+          "$HOME/.local/bin/grpctestify" --version
+      - name: Parse PowerShell script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PWD "setup.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            throw ($errors | Out-String)
+          }
+      - name: Test Windows install and reinstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP "grpctestify-bin"
+          $binary = Join-Path $installDir "grpctestify.exe"
+          .\setup.ps1 -InstallDir $installDir -NoPathUpdate
+          & $binary --version
+          if ($LASTEXITCODE -ne 0) { throw "grpctestify --version failed" }
+          & $binary --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "grpctestify --help failed" }
+          .\setup.ps1 -InstallDir $installDir -NoPathUpdate
+          & $binary --version
+          if ($LASTEXITCODE -ne 0) { throw "grpctestify reinstall check failed" }

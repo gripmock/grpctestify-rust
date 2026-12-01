@@ -1,0 +1,140 @@
+version: 2
+project_name: grpctestify
+
+builds:
+  - id: linux-gnu
+    builder: rust
+    binary: grpctestify
+    command: zigbuild
+    targets:
+      - x86_64-unknown-linux-gnu.2.17
+      - aarch64-unknown-linux-gnu.2.17
+    flags:
+      - --release
+      - --locked
+      - --package=grpctestify
+      - --bin=grpctestify
+  - id: linux-musl
+    builder: rust
+    binary: grpctestify
+    command: zigbuild
+    targets:
+      - x86_64-unknown-linux-musl
+      - aarch64-unknown-linux-musl
+    flags:
+      - --release
+      - --locked
+      - --package=grpctestify
+      - --bin=grpctestify
+  - id: macos
+    builder: rust
+    binary: grpctestify
+    command: build
+    targets:
+      - x86_64-apple-darwin
+      - aarch64-apple-darwin
+    flags:
+      - --release
+      - --locked
+      - --package=grpctestify
+      - --bin=grpctestify
+
+archives:
+  - id: gnu
+    ids:
+      - linux-gnu
+      - macos
+    formats:
+      - tar.gz
+    name_template: "{{ if eq .Os \"darwin\" }}grpctestify-macos-{{ .Arch }}{{ else }}grpctestify-linux-{{ .Arch }}{{ end }}"
+  - id: musl
+    ids:
+      - linux-musl
+    formats:
+      - tar.gz
+    name_template: "grpctestify-linux-{{ .Arch }}-musl"
+
+nfpms:
+  - id: deb-rpm
+    ids:
+      - linux-gnu
+    package_name: grpctestify
+    file_name_template: "{{ .ConventionalFileName }}"
+    formats:
+      - deb
+      - rpm
+    maintainer: Babichev Maxim <info@babichev.net>
+    license: MIT
+    homepage: https://github.com/gripmock/grpctestify-rust
+    description: gRPC testing utility written in Rust
+checksum:
+  disable: true
+
+brews:
+  - name: grpctestify
+    ids:
+      - gnu
+    repository:
+      owner: gripmock
+      name: homebrew-tap
+      branch: master
+      token: "{{ .Env.HOMEBREW_TOKEN }}"
+    directory: Formula
+    description: gRPC testing utility written in Rust
+    homepage: https://github.com/gripmock/grpctestify-rust
+    license: MIT
+    caveats: |
+      The 'grpctestify' formula is deprecated and will be removed in future versions.
+      Please migrate to the cask version:
+        brew uninstall grpctestify
+        brew install --cask grpctestify
+    custom_block: |
+      deprecate! date: "2027-12-31", because: "moved to cask. Please run `brew install --cask grpctestify`"
+    test: |
+      assert_match version.to_s, shell_output("#{bin}/grpctestify --version")
+    commit_author:
+      name: Github bot
+      email: bot@gripmock.org
+      signing:
+        enabled: true
+        key: "{{ .Env.GPG_FINGERPRINT }}"
+        program: gpg
+        format: openpgp
+    commit_msg_template: "chore: update grpctestify ({{ .Version }})"
+    skip_upload: auto
+
+homebrew_casks:
+  - name: grpctestify
+    ids:
+      - gnu
+    binaries:
+      - grpctestify
+    repository:
+      owner: gripmock
+      name: homebrew-tap
+      branch: master
+      token: "{{ .Env.HOMEBREW_TOKEN }}"
+    directory: Casks
+    description: gRPC testing utility written in Rust
+    homepage: https://github.com/gripmock/grpctestify-rust
+    license: MIT
+    custom_block: |
+      livecheck do
+        skip "Auto-generated on release."
+      end
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/grpctestify"]
+          end
+    commit_author:
+      name: Github bot
+      email: bot@gripmock.org
+      signing:
+        enabled: true
+        key: "{{ .Env.GPG_FINGERPRINT }}"
+        program: gpg
+        format: openpgp
+    commit_msg_template: "Update grpctestify to {{ .Version }}"
+    skip_upload: auto

@@ -3,6 +3,33 @@
 Install the latest `grpctestify` release for your operating system, then check
 that the executable is on your `PATH`.
 
+## Install scripts
+
+The Unix installer supports Linux, macOS, and FreeBSD amd64. It detects the
+architecture and Linux libc, verifies the downloaded archive against
+`checksums.txt`, and installs to `$HOME/.local/bin` by default:
+
+```bash
+curl -fsSLo setup.sh https://raw.githubusercontent.com/gripmock/grpctestify-rust/master/setup.sh
+sh setup.sh
+```
+
+Choose another install directory with `sh setup.sh --install-dir "$HOME/bin"`.
+Add the install directory to `PATH` if it is not already there.
+
+On Windows, download and run the PowerShell installer. It supports x64 and
+ARM64, verifies the archive checksum, and adds its default user install
+directory to the user `PATH`:
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/gripmock/grpctestify-rust/master/setup.ps1 -OutFile .\setup.ps1
+Unblock-File .\setup.ps1
+.\setup.ps1
+```
+
+Choose another directory with `.\setup.ps1 -InstallDir "$HOME\bin"`; pass
+`-NoPathUpdate` to leave the user `PATH` unchanged.
+
 ## macOS
 
 ### Homebrew
@@ -23,12 +50,13 @@ The release includes `checksums.txt` for verifying downloaded assets.
 
 ## Linux
 
-The release provides GNU/Linux x86-64 and ARM64 archives. It also provides
-x86-64 `.deb` and `.rpm` packages.
+The release provides GNU/Linux archives for x86-64 and ARM64, targeting glibc
+2.17 or newer. It also provides musl archives for Alpine and other musl-based
+systems, plus `.deb` and `.rpm` packages for x86-64 and ARM64.
 
-### Debian or Ubuntu (x86-64)
+### Debian or Ubuntu
 
-Download the `.deb` package from the
+Download the `.deb` package matching your architecture from the
 [latest release](https://github.com/gripmock/grpctestify-rust/releases/latest),
 then install the downloaded file:
 
@@ -36,9 +64,9 @@ then install the downloaded file:
 sudo apt install ./grpctestify_*.deb
 ```
 
-### RPM-based distributions (x86-64)
+### RPM-based distributions
 
-Download the `.rpm` package from the
+Download the `.rpm` package matching your architecture from the
 [latest release](https://github.com/gripmock/grpctestify-rust/releases/latest),
 then install it with your distribution's package manager. For example:
 
@@ -46,11 +74,13 @@ then install it with your distribution's package manager. For example:
 sudo dnf install ./grpctestify-*.rpm
 ```
 
-### Other supported Linux targets
+### Other Linux systems
 
-For x86-64 or ARM64 systems, download the matching
-`grpctestify-linux-amd64.tar.gz` or `grpctestify-linux-arm64.tar.gz` archive.
-Extract it and place `grpctestify` in a directory on your `PATH`.
+For glibc-based x86-64 or ARM64 systems, download
+`grpctestify-linux-amd64.tar.gz` or `grpctestify-linux-arm64.tar.gz`.
+For Alpine or another musl-based system, use the matching archive with the
+`-musl` suffix. Extract the archive and place `grpctestify` in a directory on
+your `PATH`.
 
 ## Windows
 

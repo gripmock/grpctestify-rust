@@ -1,0 +1,36 @@
+name: Test FreeBSD installation
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+concurrency:
+  group: freebsd-install-${{ github.event.workflow_run.id }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Install and test on FreeBSD
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15"
+          prepare: |
+            pkg install -y curl
+          run: |
+            chmod +x ./setup.sh
+            ./setup.sh
+            export PATH="$HOME/.local/bin:$PATH"
+            grpctestify --version
+            grpctestify --help >/dev/null
+            ./setup.sh
+            grpctestify --version
