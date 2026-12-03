@@ -19,13 +19,18 @@ rand = "0.10"
 crc32fast = { workspace = true }
 tracing = { workspace = true }
 memmap2 = { workspace = true }
-sysinfo = { workspace = true }
 
 apif-source-error = { path = "../apif-source-error", version = "0.1.0" }
 apif-twoq-cache = { path = "../apif-twoq-cache", version = "0.1.0" }
 apif-utils = { path = "../apif-utils", version = "0.2.0" }
 apif-ast = { path = "../apif-ast", version = "0.4.0" }
 apif-parser = { path = "../apif-parser", version = "0.2.0" }
+
+[target.'cfg(not(target_os = "freebsd"))'.dependencies]
+sysinfo = { workspace = true, default-features = false, features = ["system"] }
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.27"

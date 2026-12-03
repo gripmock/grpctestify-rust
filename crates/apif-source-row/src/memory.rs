@@ -144,7 +144,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(miri))]
+    #[cfg(all(not(miri), not(target_os = "freebsd")))]
     fn rss_bytes() -> usize {
         let mut system = sysinfo::System::new().unwrap();
         let pid = sysinfo::get_current_pid().unwrap();
@@ -154,6 +154,19 @@ mod tests {
             sysinfo::ProcessRefreshKind::nothing().with_memory(),
         );
         system.process(pid).unwrap().memory() as usize
+    }
+
+    #[cfg(all(not(miri), target_os = "freebsd"))]
+    fn rss_bytes() -> usize {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: `usage` points to writable storage for `libc::rusage`.
+        assert_eq!(
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: getrusage initialized the value on success.
+        let usage = unsafe { usage.assume_init() };
+        usage.ru_maxrss as usize * 1024
     }
 
     #[test]
