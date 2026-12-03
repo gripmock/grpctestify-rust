@@ -29,7 +29,7 @@ jobs:
             x86_64-unknown-linux-musl \
             aarch64-unknown-linux-musl
       - name: Install Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Install Zig and cargo-zigbuild
@@ -59,7 +59,7 @@ jobs:
           fpm -s dir -t rpm -n grpctestify -v "$release_version" -a x86_64 --license MIT --url "https://github.com/gripmock/grpctestify-rust" --description "gRPC testing utility written in Rust" -C pkg usr/bin/grpctestify
           mv grpctestify_*.deb grpctestify-*.rpm release-binaries/
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux
           path: release-binaries/*
@@ -83,7 +83,7 @@ jobs:
           cp target/x86_64-apple-darwin/release/grpctestify release-binaries/grpctestify-macos-amd64-v1
           cp target/aarch64-apple-darwin/release/grpctestify release-binaries/grpctestify-macos-arm64
       - name: Upload macOS binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos
           path: release-binaries/*
@@ -101,7 +101,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Download platform binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: release-binaries
@@ -185,7 +185,7 @@ jobs:
           if ("${{ matrix.arch }}" -eq "amd64") { $binary += "-v1" }
           Copy-Item "target/${{ matrix.target }}/release/grpctestify.exe" "$binary.exe"
       - name: Upload Windows binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-${{ matrix.arch }}
           path: release-binaries/*
@@ -210,7 +210,7 @@ jobs:
           mkdir -p release-binaries
           cp target/x86_64-unknown-freebsd/release/grpctestify release-binaries/grpctestify-freebsd-amd64-v1
       - name: Upload FreeBSD binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-freebsd
           path: release-binaries/*
