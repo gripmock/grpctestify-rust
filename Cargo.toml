@@ -122,7 +122,7 @@ jaq-json = "2.0"
 crc32fast = "1.5"
 
 # JSON Schema
-jsonschema = { version = "0.63", default-features = false, features = [
+jsonschema = { version = "0.64", default-features = false, features = [
   "resolve-http",
   "resolve-file",
   "idna",
