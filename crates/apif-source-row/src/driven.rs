@@ -31,17 +31,47 @@ fn resolve_dimension_budget() -> u64 {
         return bytes;
     }
 
-    let Ok(mut sys) = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing()) else {
+    let Some(available) = available_memory() else {
         return MIN_DIMENSION_MEMORY_BUDGET;
     };
-    sys.refresh_memory();
-    let available = sys.available_memory();
 
     if available == 0 {
         return MIN_DIMENSION_MEMORY_BUDGET;
     }
 
     (available / 2).clamp(MIN_DIMENSION_MEMORY_BUDGET, MAX_DIMENSION_MEMORY_BUDGET)
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn available_memory() -> Option<u64> {
+    let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing()).ok()?;
+    system.refresh_memory();
+    Some(system.available_memory())
+}
+
+#[cfg(target_os = "freebsd")]
+fn available_memory() -> Option<u64> {
+    let mut free_pages = 0_u32;
+    let mut size = std::mem::size_of_val(&free_pages);
+    // SAFETY: The buffer and length describe writable storage for one u32.
+    if unsafe {
+        libc::sysctlbyname(
+            c"vm.stats.vm.v_free_count".as_ptr(),
+            (&raw mut free_pages).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    // SAFETY: _SC_PAGESIZE is a valid FreeBSD sysconf name.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if size != std::mem::size_of_val(&free_pages) || page_size <= 0 {
+        return None;
+    }
+    Some(u64::from(free_pages).saturating_mul(page_size as u64))
 }
 
 fn task_budget(def: &SourceDefinition, default_budget: u64) -> u64 {

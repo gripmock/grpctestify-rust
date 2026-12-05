@@ -158,12 +158,15 @@ fn default_connections(concurrency: u32) -> u32 {
 }
 
 struct ClientCpuSampler {
+    #[cfg(not(target_os = "freebsd"))]
     system: sysinfo::System,
+    #[cfg(not(target_os = "freebsd"))]
     pid: sysinfo::Pid,
     start_ms: u64,
 }
 
 impl ClientCpuSampler {
+    #[cfg(not(target_os = "freebsd"))]
     fn start() -> Option<Self> {
         let pid = sysinfo::get_current_pid().ok()?;
         let system = sysinfo::System::new().ok()?;
@@ -176,6 +179,14 @@ impl ClientCpuSampler {
         Some(sampler)
     }
 
+    #[cfg(target_os = "freebsd")]
+    fn start() -> Option<Self> {
+        let mut sampler = Self { start_ms: 0 };
+        sampler.start_ms = sampler.read_ms()?;
+        Some(sampler)
+    }
+
+    #[cfg(not(target_os = "freebsd"))]
     fn read_ms(&mut self) -> Option<u64> {
         self.system.refresh_processes_specifics(
             sysinfo::ProcessesToUpdate::Some(&[self.pid]),
@@ -183,6 +194,28 @@ impl ClientCpuSampler {
             sysinfo::ProcessRefreshKind::nothing().with_cpu(),
         );
         Some(self.system.process(self.pid)?.accumulated_cpu_time())
+    }
+
+    #[cfg(target_os = "freebsd")]
+    fn read_ms(&mut self) -> Option<u64> {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: `usage` points to writable storage for `libc::rusage`.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: getrusage initialized the value on success.
+        let usage = unsafe { usage.assume_init() };
+        let user_ms = usage
+            .ru_utime
+            .tv_sec
+            .saturating_mul(1000)
+            .saturating_add(usage.ru_utime.tv_usec / 1000);
+        let system_ms = usage
+            .ru_stime
+            .tv_sec
+            .saturating_mul(1000)
+            .saturating_add(usage.ru_stime.tv_usec / 1000);
+        u64::try_from(user_ms.saturating_add(system_ms)).ok()
     }
 
     fn elapsed_cpu_seconds(&mut self) -> Option<f64> {

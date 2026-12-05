@@ -291,8 +291,6 @@ console = "0.16.6"
 walkdir = { workspace = true }
 ignore = { workspace = true }
 
-# Client-side CPU accounting for the bench self-measurement block.
-sysinfo = { workspace = true }
 apif-source-row = { path = "crates/apif-source-row", version = "0.2.0" }
 apif-cfg-runtime = { path = "crates/apif-cfg-runtime", version = "0.1.1" }
 apif-diagnostics = { path = "crates/apif-diagnostics", version = "0.1.0" }
@@ -323,6 +321,14 @@ fake = { workspace = true }
 tower-http = { workspace = true }
 rust-embed = { workspace = true }
 mime_guess = { workspace = true }
+
+[target.'cfg(not(target_os = "freebsd"))'.dependencies]
+# FreeBSD's sysinfo backend links libgeom even when only process CPU accounting
+# is enabled. The FreeBSD bench path uses getrusage directly instead.
+sysinfo = { workspace = true, default-features = false, features = ["system"] }
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+libc = "0.2"
 
 
 [[test]]

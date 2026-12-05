@@ -20,7 +20,7 @@ WORKDIR /grpctestify-src
 
 COPY --from=planner /grpctestify-src/recipe.json recipe.json
 
-RUN cargo chef cook --release --bin grpctestify --locked --recipe-path recipe.json
+RUN cargo chef cook --release --bin grpctestify --recipe-path recipe.json
 
 COPY . .
 
