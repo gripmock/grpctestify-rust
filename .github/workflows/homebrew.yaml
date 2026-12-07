@@ -149,35 +149,30 @@ jobs:
             version "${VERSION}"
 
             on_macos do
-              on_intel do
-                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-macos-amd64.tar.gz",
-                  verified: "github.com/gripmock/grpctestify-rust"
-                sha256 "${MACOS_AMD64_CHECKSUM}"
+              on_arm do
+                sha256 "${MACOS_ARM64_CHECKSUM}"
+                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-macos-arm64.tar.gz"
               end
 
-              on_arm do
-                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-macos-arm64.tar.gz",
-                  verified: "github.com/gripmock/grpctestify-rust"
-                sha256 "${MACOS_ARM64_CHECKSUM}"
+              on_intel do
+                sha256 "${MACOS_AMD64_CHECKSUM}"
+                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-macos-amd64.tar.gz"
               end
             end
-
             on_linux do
-              on_intel do
-                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-linux-amd64.tar.gz",
-                  verified: "github.com/gripmock/grpctestify-rust"
-                sha256 "${LINUX_AMD64_CHECKSUM}"
+              on_arm do
+                sha256 "${LINUX_ARM64_CHECKSUM}"
+                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-linux-arm64.tar.gz"
               end
 
-              on_arm do
-                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-linux-arm64.tar.gz",
-                  verified: "github.com/gripmock/grpctestify-rust"
-                sha256 "${LINUX_ARM64_CHECKSUM}"
+              on_intel do
+                sha256 "${LINUX_AMD64_CHECKSUM}"
+                url "https://github.com/gripmock/grpctestify-rust/releases/download/v#{version}/grpctestify-linux-amd64.tar.gz"
               end
             end
 
             name "grpctestify"
-            desc "gRPC testing utility written in Rust"
+            desc "Rust-based gRPC testing utility"
             homepage "https://github.com/gripmock/grpctestify-rust"
 
             livecheck do
@@ -192,7 +187,7 @@ jobs:
               end
             end
 
-            # No zap stanza required
+            zap :not_required
           end
           EOF
       - name: Commit tap updates
