@@ -64,7 +64,7 @@ fn main() -> Result<std::process::ExitCode> {
 }
 
 async fn run() -> Result<std::process::ExitCode> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let disable_color = std::env::var_os("NO_COLOR").is_some();
     if disable_color {

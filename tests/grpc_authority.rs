@@ -73,7 +73,7 @@ where
 
 #[tokio::test]
 async fn tonic_requests_use_the_configured_authority() {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("install rustls crypto provider");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
