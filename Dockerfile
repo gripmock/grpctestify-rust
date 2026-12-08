@@ -31,7 +31,7 @@ RUN cargo build --release --locked --bin grpctestify \
     && chmod +x /usr/local/bin/grpctestify \
     && rm -rf /root/.cargo /root/.rustup /grpctestify-src/target /grpctestify-src/node_modules /var/cache/*
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 LABEL org.opencontainers.image.title="gRPC Testify"
 LABEL org.opencontainers.image.description="Native CLI for gRPC testing with .gctf files — zero runtime dependencies"
