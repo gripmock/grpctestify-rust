@@ -2700,7 +2700,7 @@ dependencies = [
 
 [[package]]
 name = "grpctestify"
-version = "1.11.9"
+version = "1.11.10"
 dependencies = [
  "anyhow",
  "apif-assert",

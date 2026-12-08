@@ -12,8 +12,42 @@ env:
   CARGO_TERM_COLOR: always
 jobs:
   build-linux:
-    name: Build (Linux)
+    name: Build (Linux ${{ matrix.name }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gnu-amd64
+            target: x86_64-unknown-linux-gnu
+            zig_target: x86_64-unknown-linux-gnu.2.17
+            binary: grpctestify-linux-gnu-amd64-v1
+            archive: grpctestify-linux-amd64.tar.gz
+            cache_key: linux-gnu-amd64
+            packages: true
+          - name: gnu-arm64
+            target: aarch64-unknown-linux-gnu
+            zig_target: aarch64-unknown-linux-gnu.2.17
+            binary: grpctestify-linux-gnu-arm64
+            archive: grpctestify-linux-arm64.tar.gz
+            cache_key: linux-gnu-arm64
+            packages: false
+          - name: musl-amd64
+            target: x86_64-unknown-linux-musl
+            zig_target: x86_64-unknown-linux-musl
+            binary: grpctestify-linux-musl-amd64-v1
+            archive: grpctestify-linux-amd64-musl.tar.gz
+            cache_key: linux-musl-amd64
+            packages: false
+          - name: musl-arm64
+            target: aarch64-unknown-linux-musl
+            zig_target: aarch64-unknown-linux-musl
+            binary: grpctestify-linux-musl-arm64
+            archive: grpctestify-linux-arm64-musl.tar.gz
+            cache_key: linux-musl-arm64
+            packages: false
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -21,13 +55,10 @@ jobs:
           fetch-depth: 0
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-key: ${{ matrix.cache_key }}
       - name: Install Rust targets
-        run: |
-          rustup target add \
-            x86_64-unknown-linux-gnu \
-            aarch64-unknown-linux-gnu \
-            x86_64-unknown-linux-musl \
-            aarch64-unknown-linux-musl
+        run: rustup target add "${{ matrix.target }}"
       - name: Install Python
         uses: actions/setup-python@v7
         with:
@@ -36,61 +67,104 @@ jobs:
         run: python -m pip install --disable-pip-version-check cargo-zigbuild==0.24.1 ziglang==0.15.2
       - name: Build Linux targets
         run: |
-          mkdir -p release-binaries
-          cargo zigbuild --release --locked --package=grpctestify --bin=grpctestify --target x86_64-unknown-linux-gnu.2.17
-          cargo zigbuild --release --locked --package=grpctestify --bin=grpctestify --target aarch64-unknown-linux-gnu.2.17
-          cargo zigbuild --release --locked --package=grpctestify --bin=grpctestify --target x86_64-unknown-linux-musl
-          cargo zigbuild --release --locked --package=grpctestify --bin=grpctestify --target aarch64-unknown-linux-musl
-          cp target/x86_64-unknown-linux-gnu/release/grpctestify release-binaries/grpctestify-linux-gnu-amd64-v1
-          cp target/aarch64-unknown-linux-gnu/release/grpctestify release-binaries/grpctestify-linux-gnu-arm64
-          cp target/x86_64-unknown-linux-musl/release/grpctestify release-binaries/grpctestify-linux-musl-amd64-v1
-          cp target/aarch64-unknown-linux-musl/release/grpctestify release-binaries/grpctestify-linux-musl-arm64
+          mkdir -p build-output release-binaries
+          cargo zigbuild --release --locked --package=grpctestify --bin=grpctestify --target "${{ matrix.zig_target }}"
+          cp "target/${{ matrix.target }}/release/grpctestify" "build-output/${{ matrix.binary }}"
       - name: Build Linux packages
+        if: matrix.packages
         env:
           VERSION: ${{ github.event.release.tag_name }}
         run: |
           sudo apt-get update
           sudo apt-get install -y rpm
           sudo gem install --no-document fpm
-          mkdir -p pkg/usr/bin
-          install -m 0755 target/x86_64-unknown-linux-gnu/release/grpctestify pkg/usr/bin/grpctestify
+          mkdir -p pkg/usr/bin release-binaries
+          install -m 0755 build-output/grpctestify-linux-gnu-amd64-v1 pkg/usr/bin/grpctestify
           release_version="${VERSION#v}"
           fpm -s dir -t deb -n grpctestify -v "$release_version" -a amd64 --license MIT --url "https://github.com/gripmock/grpctestify-rust" --description "gRPC testing utility written in Rust" -C pkg usr/bin/grpctestify
           fpm -s dir -t rpm -n grpctestify -v "$release_version" -a x86_64 --license MIT --url "https://github.com/gripmock/grpctestify-rust" --description "gRPC testing utility written in Rust" -C pkg usr/bin/grpctestify
           mv grpctestify_*.deb grpctestify-*.rpm release-binaries/
-      - name: Upload Linux artifacts
+      - name: Package Linux binary
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          mkdir -p .release-packages
+          cp "build-output/$BINARY" .release-packages/grpctestify
+          cp README.md LICENSE .release-packages/
+          tar -C .release-packages -czf "release-binaries/$ARCHIVE" grpctestify README.md LICENSE
+      - name: Attach Linux release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: release-binaries/*
+      - name: Upload Linux workflow artifact
         uses: actions/upload-artifact@v7
         with:
-          name: release-linux
+          name: release-linux-${{ matrix.name }}
           path: release-binaries/*
           if-no-files-found: error
           retention-days: 1
   build-macos:
-    name: Build (macOS)
+    name: Build (macOS ${{ matrix.arch }})
     runs-on: macos-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            arch: amd64
+            binary: grpctestify-macos-amd64-v1
+            archive: grpctestify-macos-amd64.tar.gz
+            cache_key: macos-amd64
+          - target: aarch64-apple-darwin
+            arch: arm64
+            binary: grpctestify-macos-arm64
+            archive: grpctestify-macos-arm64.tar.gz
+            cache_key: macos-arm64
     steps:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          cache-key: ${{ matrix.cache_key }}
       - name: Install Rust targets
-        run: rustup target add x86_64-apple-darwin aarch64-apple-darwin
-      - name: Build macOS targets
+        run: rustup target add "${{ matrix.target }}"
+      - name: Build macOS target
         run: |
-          mkdir -p release-binaries
-          cargo build --release --locked --package=grpctestify --bin=grpctestify --target x86_64-apple-darwin
-          cargo build --release --locked --package=grpctestify --bin=grpctestify --target aarch64-apple-darwin
-          cp target/x86_64-apple-darwin/release/grpctestify release-binaries/grpctestify-macos-amd64-v1
-          cp target/aarch64-apple-darwin/release/grpctestify release-binaries/grpctestify-macos-arm64
-      - name: Upload macOS binaries
+          mkdir -p build-output release-binaries
+          cargo build --release --locked --package=grpctestify --bin=grpctestify --target "${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/grpctestify" "build-output/${{ matrix.binary }}"
+      - name: Package macOS binary
+        env:
+          BINARY: ${{ matrix.binary }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          mkdir -p .release-packages
+          cp "build-output/$BINARY" .release-packages/grpctestify
+          cp README.md LICENSE .release-packages/
+          tar -C .release-packages -czf "release-binaries/$ARCHIVE" grpctestify README.md LICENSE
+      - name: Attach macOS release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: release-binaries/*.tar.gz
+      - name: Upload macOS workflow artifact
         uses: actions/upload-artifact@v7
         with:
-          name: release-macos
+          name: release-macos-${{ matrix.arch }}
           path: release-binaries/*
           if-no-files-found: error
           retention-days: 1
   publish-release:
-    name: Package and publish release
+    name: Finalize release
     runs-on: ubuntu-latest
     needs: [build-linux, build-macos, build-windows, build-freebsd]
     permissions:
@@ -106,56 +180,22 @@ jobs:
           pattern: release-*
           path: release-binaries
           merge-multiple: true
-      - name: Package release archives
-        run: |
-          set -euo pipefail
-          package_tar() {
-            source="$1"
-            archive="$2"
-            directory=".release-packages/${archive%.tar.gz}"
-            mkdir -p "$directory"
-            cp "$source" "$directory/grpctestify"
-            cp README.md LICENSE "$directory/"
-            tar -C "$directory" -czf "$archive" grpctestify README.md LICENSE
-          }
-          package_tar release-binaries/grpctestify-linux-gnu-amd64-v1 grpctestify-linux-amd64.tar.gz
-          package_tar release-binaries/grpctestify-linux-gnu-arm64 grpctestify-linux-arm64.tar.gz
-          package_tar release-binaries/grpctestify-linux-musl-amd64-v1 grpctestify-linux-amd64-musl.tar.gz
-          package_tar release-binaries/grpctestify-linux-musl-arm64 grpctestify-linux-arm64-musl.tar.gz
-          package_tar release-binaries/grpctestify-macos-amd64-v1 grpctestify-macos-amd64.tar.gz
-          package_tar release-binaries/grpctestify-macos-arm64 grpctestify-macos-arm64.tar.gz
-          package_tar release-binaries/grpctestify-freebsd-amd64-v1 grpctestify-freebsd-amd64.tar.gz
-          mkdir -p windows-amd64 windows-arm64
-          cp release-binaries/grpctestify-windows-amd64-v1.exe windows-amd64/grpctestify.exe
-          cp release-binaries/grpctestify-windows-arm64.exe windows-arm64/grpctestify.exe
-          cp README.md LICENSE windows-amd64/
-          cp README.md LICENSE windows-arm64/
-          (cd windows-amd64 && zip -q -r ../grpctestify-windows-amd64.zip .)
-          (cd windows-arm64 && zip -q -r ../grpctestify-windows-arm64.zip .)
-          mv release-binaries/grpctestify_*.deb release-binaries/grpctestify-*.rpm .
       - name: Create checksums
         run: |
-          shopt -s nullglob
-          files=(grpctestify-* grpctestify_*.deb)
-          sha256sum "${files[@]}" > checksums.txt
+          (cd release-binaries && sha256sum grpctestify-* grpctestify_*.deb) > checksums.txt
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
-            grpctestify-*
-            grpctestify_*.deb
+            release-binaries/grpctestify-*
+            release-binaries/grpctestify_*.deb
             checksums.txt
       - name: Upload release assets
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.release.tag_name }}
           overwrite_files: true
-          files: |
-            grpctestify-*.tar.gz
-            grpctestify-*.zip
-            grpctestify_*.deb
-            grpctestify-*.rpm
-            checksums.txt
+          files: checksums.txt
   build-windows:
     name: Build (${{ matrix.target }})
     runs-on: windows-latest
@@ -167,6 +207,8 @@ jobs:
             arch: amd64
           - target: aarch64-pc-windows-msvc
             arch: arm64
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -180,11 +222,26 @@ jobs:
       - name: Stage binary
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path release-binaries | Out-Null
-          $binary = "release-binaries/grpctestify-windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Path build-output, release-binaries | Out-Null
+          $binary = "build-output/grpctestify-windows-${{ matrix.arch }}"
           if ("${{ matrix.arch }}" -eq "amd64") { $binary += "-v1" }
           Copy-Item "target/${{ matrix.target }}/release/grpctestify.exe" "$binary.exe"
-      - name: Upload Windows binary
+      - name: Package Windows binary
+        shell: pwsh
+        run: |
+          $package = "windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Path $package | Out-Null
+          Copy-Item "build-output/grpctestify-windows-${{ matrix.arch }}*" "$package/grpctestify.exe"
+          Copy-Item README.md, LICENSE $package/
+          Compress-Archive -Path "$package/*" -DestinationPath "release-binaries/grpctestify-windows-${{ matrix.arch }}.zip"
+      - name: Attach Windows release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: release-binaries/*.zip
+      - name: Upload Windows workflow artifact
         uses: actions/upload-artifact@v7
         with:
           name: release-windows-${{ matrix.arch }}
@@ -194,6 +251,8 @@ jobs:
   build-freebsd:
     name: Build (x86_64-unknown-freebsd)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -207,9 +266,22 @@ jobs:
         run: cross build --release --locked --package=grpctestify --bin=grpctestify --target x86_64-unknown-freebsd
       - name: Stage binary
         run: |
-          mkdir -p release-binaries
-          cp target/x86_64-unknown-freebsd/release/grpctestify release-binaries/grpctestify-freebsd-amd64-v1
-      - name: Upload FreeBSD binary
+          mkdir -p build-output release-binaries
+          cp target/x86_64-unknown-freebsd/release/grpctestify build-output/grpctestify-freebsd-amd64-v1
+      - name: Package FreeBSD binary
+        run: |
+          mkdir -p .release-packages
+          cp build-output/grpctestify-freebsd-amd64-v1 .release-packages/grpctestify
+          cp README.md LICENSE .release-packages/
+          tar -C .release-packages -czf release-binaries/grpctestify-freebsd-amd64.tar.gz grpctestify README.md LICENSE
+      - name: Attach FreeBSD release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          files: release-binaries/*.tar.gz
+      - name: Upload FreeBSD workflow artifact
         uses: actions/upload-artifact@v7
         with:
           name: release-freebsd
