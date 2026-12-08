@@ -59,13 +59,14 @@ jobs:
           git_commit_gpgsign: true
           git_committer_name: Github bot
           git_committer_email: bot@gripmock.org
-      - name: Clone tap repo
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TOKEN }}
-        run: |
-          : "${GH_TOKEN:?HOMEBREW_TOKEN secret is required}"
-          gh auth setup-git
-          git clone --branch master --depth 1 https://github.com/gripmock/homebrew-tap.git homebrew-tap
+      - name: Checkout tap repo
+        uses: actions/checkout@v7
+        with:
+          repository: gripmock/homebrew-tap
+          ref: master
+          token: ${{ secrets.HOMEBREW_TOKEN }}
+          path: homebrew-tap
+          persist-credentials: true
       - name: Update formula and cask
         run: |
           VERSION="${{ steps.version.outputs.VERSION }}"
@@ -192,8 +193,6 @@ jobs:
           EOF
       - name: Commit tap updates
         working-directory: homebrew-tap
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TOKEN }}
         run: |
           git add Formula/grpctestify.rb Casks/grpctestify.rb
           if ! git diff --cached --quiet; then
