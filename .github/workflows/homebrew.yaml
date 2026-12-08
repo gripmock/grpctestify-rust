@@ -126,7 +126,7 @@ jobs:
               end
             end
 
-            deprecate! date: "${DEADLINE}", because: "moved to cask. Please run `brew install --cask grpctestify`"
+            deprecate! date: "${DEADLINE}", because: "moved to cask. Please run \`brew install --cask grpctestify\`"
 
             def caveats
               <<~EOS
